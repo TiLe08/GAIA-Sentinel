@@ -175,6 +175,25 @@ interface BlsOutcome {
   foldProfile8: number[];
 }
 
+// Minimum evidence a box must contain before it can count as a periodic transit.
+// Gaia epoch photometry is very sparse (~40-80 points over ~1000 days), so a box
+// holding one or two low points from a single visit is noise, not a transit.
+const BLS_MIN_IN_TRANSIT_POINTS = 3;
+const BLS_MIN_DISTINCT_TRANSITS = 2;
+const BLS_PHASE_BINS = 40;
+const BLS_MAX_WIDTH_BINS = 5;
+// Box SNR a periodic transit must reach to count as a detection. Because the search now
+// tries ~100k trial periods, pure noise regularly reaches SNR 5-7 by chance (the old 4.2
+// threshold flagged most quiet stars as planets). Calibrated on simulated Gaia-cadence
+// light curves: quiet stars stay below ~8, a hot Jupiter with 3+ in-transit points is 15-40.
+export const BLS_DETECTION_SNR = 9;
+
+// Scratch buffers reused across the (up to ~150k) trial periods to avoid allocation churn
+const blsBinSum = new Float64Array(BLS_PHASE_BINS);
+const blsBinCount = new Int32Array(BLS_PHASE_BINS);
+const blsBinMinCycle = new Float64Array(BLS_PHASE_BINS);
+const blsBinMaxCycle = new Float64Array(BLS_PHASE_BINS);
+
 function evaluateTrialPeriodBls(
   times: number[],
   fluxes: number[],
@@ -188,16 +207,28 @@ function evaluateTrialPeriodBls(
   centerPhase: number;
 } {
   const n = times.length;
-  const numBins = 40;
-  const binSum = new Float64Array(numBins);
-  const binCount = new Int32Array(numBins);
+  const numBins = BLS_PHASE_BINS;
+  const binSum = blsBinSum;
+  const binCount = blsBinCount;
+  // Track which orbital cycles land in each bin so that a "transit" seen during a
+  // single Gaia visit (one event) is not mistaken for a repeating signal.
+  const binMinCycle = blsBinMinCycle;
+  const binMaxCycle = blsBinMaxCycle;
+  binSum.fill(0);
+  binCount.fill(0);
+  binMinCycle.fill(Number.POSITIVE_INFINITY);
+  binMaxCycle.fill(Number.NEGATIVE_INFINITY);
 
   const t0Ref = times[0];
   for (let i = 0; i < n; i++) {
-    const ph = (((times[i] - t0Ref) / period) % 1 + 1) % 1;
+    const cyc = (times[i] - t0Ref) / period;
+    const cycleIdx = Math.floor(cyc);
+    const ph = cyc - cycleIdx;
     const b = Math.min(numBins - 1, Math.floor(ph * numBins));
     binSum[b] += fluxes[i] - 1.0;
     binCount[b] += 1;
+    if (cycleIdx < binMinCycle[b]) binMinCycle[b] = cycleIdx;
+    if (cycleIdx > binMaxCycle[b]) binMaxCycle[b] = cycleIdx;
   }
 
   let bestSnr = 0;
@@ -205,18 +236,25 @@ function evaluateTrialPeriodBls(
   let bestStartBin = 0;
   let bestWidthBins = 2;
 
-  for (let w = 1; w <= 5; w++) {
-    for (let start = 0; start < numBins; start++) {
-      let inSum = 0;
-      let inCnt = 0;
-      for (let k = 0; k < w; k++) {
-        const idx = (start + k) % numBins;
-        inSum += binSum[idx];
-        inCnt += binCount[idx];
+  for (let start = 0; start < numBins; start++) {
+    let inSum = 0;
+    let inCnt = 0;
+    let minCyc = Number.POSITIVE_INFINITY;
+    let maxCyc = Number.NEGATIVE_INFINITY;
+    // Grow the box one bin at a time from this start bin (widths 1..BLS_MAX_WIDTH_BINS)
+    for (let w = 1; w <= BLS_MAX_WIDTH_BINS; w++) {
+      const idx = (start + w - 1) % numBins;
+      inSum += binSum[idx];
+      inCnt += binCount[idx];
+      if (binCount[idx] > 0) {
+        if (binMinCycle[idx] < minCyc) minCyc = binMinCycle[idx];
+        if (binMaxCycle[idx] > maxCyc) maxCyc = binMaxCycle[idx];
       }
-      if (inCnt < 2) continue;
-      const outCnt = n - inCnt;
-      if (outCnt < 6) continue;
+      if (inCnt < BLS_MIN_IN_TRANSIT_POINTS) continue;
+      // A box that wraps past phase 1.0 shifts the cycle count by one; that does not
+      // matter here because we only need to know whether more than one event is present.
+      if (BLS_MIN_DISTINCT_TRANSITS > 1 && !(maxCyc > minCyc)) continue;
+      if (n - inCnt < 6) continue;
 
       const meanIn = inSum / inCnt;
       if (meanIn >= -0.0004) continue;
@@ -274,7 +312,14 @@ function runBlsSearch(
 
   const fMin = 1 / pMax;
   const fMax = 1 / pMin;
-  const numGrid = 260;
+  // The frequency step must be fine enough that, across the whole observing baseline,
+  // a real transit does not drift out of its phase bin. With Gaia's ~1000-day baseline
+  // the old fixed 260-step grid was ~100x too coarse, so real periods fell *between*
+  // grid points and were never found. Step = (half a phase bin) / baseline.
+  const baseline = Math.max(1, times[times.length - 1] - times[0]);
+  const idealDf = (0.5 / BLS_PHASE_BINS) / baseline;
+  const maxGrid = 150000;
+  const numGrid = Math.max(260, Math.min(maxGrid, Math.ceil((fMax - fMin) / idealDf)));
   const df = (fMax - fMin) / numGrid;
 
   const candidatePeriods: number[] = [];
@@ -294,15 +339,18 @@ function runBlsSearch(
 
   for (const period of candidatePeriods) {
     const res = evaluateTrialPeriodBls(times, fluxes, scatter, period);
-    rawPeaks.push({ periodDays: Number(period.toFixed(5)), power: Number(res.snr.toFixed(3)) });
+    rawPeaks.push({ periodDays: period, power: res.snr });
     if (res.snr > best.snr) {
       best = { ...res, period };
     }
   }
 
-  const coarsePeriod = best.period;
-  for (let k = -25; k <= 25; k++) {
-    const p = coarsePeriod * (1 + k * 0.0004);
+  // Refine around the best peak at 1/10 of the grid step
+  const coarseFreq = 1 / best.period;
+  for (let k = -20; k <= 20; k++) {
+    const f = coarseFreq + k * df * 0.1;
+    if (f <= 0) continue;
+    const p = 1 / f;
     if (p <= 0.1) continue;
     const res = evaluateTrialPeriodBls(times, fluxes, scatter, p);
     if (res.snr > best.snr) {
@@ -318,7 +366,10 @@ function runBlsSearch(
     for (let j = i; j < Math.min(i + stride, rawPeaks.length); j++) {
       if (rawPeaks[j].power > localMax.power) localMax = rawPeaks[j];
     }
-    periodogram.push(localMax);
+    periodogram.push({
+      periodDays: Number(localMax.periodDays.toFixed(5)),
+      power: Number(localMax.power.toFixed(3)),
+    });
   }
 
   const durationDays = Math.max(best.period * best.durationFrac, 0.02);
@@ -374,11 +425,21 @@ function runBlsSearch(
   const wingMean = inWingFlux.length > 0 ? median(inWingFlux) : coreMean * 0.7;
   const vShapeRatio = coreMean > 0.0005 ? Math.min(1, Math.max(0, 1 - wingMean / coreMean)) : 0;
 
+  // Odd/even depth test. With sparse Gaia sampling the transit window also catches points
+  // on the shoulders of the transit, so the in-window depths vary far more than the
+  // photometric noise alone. Using only `scatter` as the error made real planets look like
+  // binaries (odd/even > 8 sigma). Use the measured spread of the depths instead.
   let oddEvenSigma = 0;
-  if (oddDepths.length >= 2 && evenDepths.length >= 2) {
-    const diff = Math.abs(median(oddDepths) - median(evenDepths));
-    const se = scatter * Math.sqrt(1 / oddDepths.length + 1 / evenDepths.length);
-    oddEvenSigma = se > 0 ? diff / se : 0;
+  if (oddDepths.length >= 3 && evenDepths.length >= 3) {
+    const mean = (arr: number[]) => arr.reduce((acc, v) => acc + v, 0) / arr.length;
+    const variance = (arr: number[], m: number) =>
+      arr.reduce((acc, v) => acc + (v - m) ** 2, 0) / Math.max(1, arr.length - 1);
+    const mOdd = mean(oddDepths);
+    const mEven = mean(evenDepths);
+    const varOdd = Math.max(variance(oddDepths, mOdd), scatter * scatter);
+    const varEven = Math.max(variance(evenDepths, mEven), scatter * scatter);
+    const se = Math.sqrt(varOdd / oddDepths.length + varEven / evenDepths.length);
+    oddEvenSigma = se > 0 ? Math.abs(mOdd - mEven) / se : 0;
   }
 
   let secondarySnr = 0;
@@ -998,7 +1059,7 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     verdict = 'compact_binary_elevated';
   } else if (isPhotometricEb) {
     verdict = 'ordinary_binary_rejected';
-  } else if (bls.bestSnr >= 4.2 || (m2 !== null && m2 < 0.08)) {
+  } else if (bls.bestSnr >= BLS_DETECTION_SNR || (m2 !== null && m2 < 0.08)) {
     verdict = 'planet_consistent';
     if (vettingNotes.length === 0) {
       vettingNotes.push('No secondary eclipse, odd/even mismatch, or oversized stellar radius detected.');
@@ -1031,12 +1092,12 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   const detectedCategories: AnomalyClass[] = [];
 
   const isCompactHit = compactCandidate && Boolean(star.nssOrbit?.periodDays);
-  const isEbHit = !isCompactHit && isPhotometricEb && bls.bestSnr >= 4.0;
+  const isEbHit = !isCompactHit && isPhotometricEb && bls.bestSnr >= BLS_DETECTION_SNR;
   const isTransitPlanetHit =
     !isCompactHit &&
     !isEbHit &&
     params.channels.photometry &&
-    (bls.bestSnr >= 4.2 || (Boolean(star.gaiaTransitHint) && bls.bestDepth > 0.0015)) &&
+    (bls.bestSnr >= BLS_DETECTION_SNR || (Boolean(star.gaiaTransitHint) && bls.bestDepth > 0.0015)) &&
     transitRpEarth !== null &&
     transitRpEarth <= 27;
 
@@ -1059,8 +1120,13 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   const isMultipleSystemHit =
     params.channels.multipleSystems !== false && multipleSystem.multiplicityOrder >= 3;
 
+  // Dips that a periodic eclipse or transit already explains are not aperiodic dust dips
   const isDustDipperHit =
-    params.channels.photometry && dipper.dipScore >= 42 && dipper.deepestDipPercent >= 2.0;
+    params.channels.photometry &&
+    !isEbHit &&
+    !isTransitPlanetHit &&
+    dipper.dipScore >= 42 &&
+    dipper.deepestDipPercent >= 2.0;
 
   const isSpectralHit = params.channels.spectra && spectral.spectralAnomalyScore >= 42;
 

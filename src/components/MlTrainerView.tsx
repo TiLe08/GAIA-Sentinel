@@ -51,8 +51,12 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
       const res = await api.seedMlDataset(mode);
       setSamples(res.samples);
       const b = res.summary.breakdown;
+      const lc =
+        typeof res.summary.withLightCurveCount === 'number'
+          ? ` ${res.summary.withLightCurveCount}/${res.summary.addedCount} have a Gaia light curve.`
+          : '';
       setNotice(
-        `Seeded ${res.summary.addedCount} live Gaia DR3 + NASA stars (${b.confirmedPlanets} planets/transits · ${b.compactBinaries} BH binaries · ${b.eclipsingBinaries} EBs · ${b.variableDecoys} variable decoys · ${b.quietControls} quiet controls).`
+        `Seeded ${res.summary.addedCount} live Gaia DR3 + NASA stars (${b.confirmedPlanets} planets/transits · ${b.compactBinaries} BH binaries · ${b.eclipsingBinaries} EBs · ${b.variableDecoys} variable decoys · ${b.quietControls} quiet controls).${lc}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Dataset seeding failed');

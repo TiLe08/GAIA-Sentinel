@@ -612,6 +612,7 @@ class ScanOrchestrator extends EventEmitter {
     addedCount: number;
     positiveCount: number;
     negativeCount: number;
+    withLightCurveCount: number;
     breakdown: {
       confirmedPlanets: number;
       compactBinaries: number;
@@ -799,6 +800,7 @@ class ScanOrchestrator extends EventEmitter {
     }
 
     let added = 0;
+    let withLightCurve = 0;
     let positives = 0;
     let negatives = 0;
     const breakdown = {
@@ -831,6 +833,7 @@ class ScanOrchestrator extends EventEmitter {
             features: dsp.featureVector,
           });
           added++;
+          if (enriched.epochPhotometry.length >= 12) withLightCurve++;
           if (task.label === 'planet_or_exotic') positives++;
           else negatives++;
           breakdown[task.bucket]++;
@@ -843,7 +846,13 @@ class ScanOrchestrator extends EventEmitter {
 
     await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
 
-    return { addedCount: added, positiveCount: positives, negativeCount: negatives, breakdown };
+    return {
+      addedCount: added,
+      positiveCount: positives,
+      negativeCount: negatives,
+      withLightCurveCount: withLightCurve,
+      breakdown,
+    };
   }
 }
 
