@@ -7,6 +7,7 @@ import type {
   PhotometryPoint,
   ScanConfig,
   SpectrumPoint,
+  StellarCompanionComponent,
 } from '../shared/types.ts';
 
 const ALLOWED_GAIA_HOST = 'gea.esac.esa.int';
@@ -115,7 +116,7 @@ async function fetchWithRetry(
         ...init,
         signal: controller.signal,
         headers: {
-          'User-Agent': 'GaiaSentinel/1.0 (Astronomical Research Client)',
+          'User-Agent': 'GaiaSentinel/1.1 (Astronomical Research Client)',
           ...(init.headers ?? {}),
         },
       });
@@ -196,13 +197,32 @@ function toBool(v: unknown): boolean {
   return Boolean(v);
 }
 
+function estimateTeffFromBpRp(bpRp: number | null): number | null {
+  if (bpRp === null || !Number.isFinite(bpRp)) return null;
+  const clamped = Math.min(Math.max(bpRp, -0.3), 4.2);
+  // Smooth empirical Gaia BP-RP -> Teff relation
+  const teff = 5600 / (0.62 + 0.36 * clamped + 0.04 * clamped * clamped);
+  return Math.round(Math.min(22000, Math.max(2600, teff)));
+}
+
+function estimateMassFromTeff(teff: number | null): number | null {
+  if (!teff) return null;
+  if (teff >= 9000) return 2.2;
+  if (teff >= 7200) return 1.6;
+  if (teff >= 6200) return 1.25;
+  if (teff >= 5400) return 1.0;
+  if (teff >= 4500) return 0.78;
+  if (teff >= 3600) return 0.52;
+  return 0.28;
+}
+
 function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease): GaiaStarRecord {
   const sourceId = String(row.source_id);
   const parallax = toNum(row.parallax);
   const distancePc = parallax !== null && parallax > 0.05 ? Number((1000 / parallax).toFixed(2)) : null;
 
   let nssOrbit: NssOrbitData | null = null;
-  if (row.nss_solution_type || row.nss_period !== null && row.nss_period !== undefined) {
+  if (row.nss_solution_type || (row.nss_period !== null && row.nss_period !== undefined)) {
     const p = toNum(row.nss_period);
     if (p !== null && p > 0) {
       nssOrbit = {
@@ -234,7 +254,8 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     }
   }
 
-  const teff = toNum(row.teff_gspphot) ?? toNum(row.teff_gspspec);
+  const bpRp = toNum(row.bp_rp);
+  const teff = toNum(row.teff_gspphot) ?? toNum(row.teff_gspspec) ?? estimateTeffFromBpRp(bpRp);
   const radius = toNum(row.radius_flame) ?? toNum(row.radius_gspphot);
   const mass = toNum(row.mass_flame);
 
@@ -244,9 +265,14 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     ra: toNum(row.ra) ?? 0,
     dec: toNum(row.dec) ?? 0,
     parallaxMas: parallax,
+    parallaxErrorMas: toNum(row.parallax_error),
+    pmRaMasYr: toNum(row.pmra),
+    pmDecMasYr: toNum(row.pmdec),
+    pmRaErrorMasYr: toNum(row.pmra_error),
+    pmDecErrorMasYr: toNum(row.pmdec_error),
     distancePc,
     photGMeanMag: toNum(row.phot_g_mean_mag),
-    bpRp: toNum(row.bp_rp),
+    bpRp,
     ruwe: toNum(row.ruwe),
     teffK: teff,
     logg: toNum(row.logg_gspphot),
@@ -262,6 +288,7 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     hasRvs: toBool(row.has_rvs),
     nssOrbit,
     gaiaTransitHint,
+    coMovingCompanions: [],
     epochPhotometry: [],
     xpSpectrum: [],
     rvsSpectrum: [],
@@ -370,15 +397,121 @@ function parseSpectrumRows(rows: Array<Record<string, string>>): SpectrumPoint[]
   return points;
 }
 
+function angularSeparationArcsec(ra1Deg: number, dec1Deg: number, ra2Deg: number, dec2Deg: number): number {
+  const dRa = (ra2Deg - ra1Deg) * Math.cos(((dec1Deg + dec2Deg) * 0.5 * Math.PI) / 180);
+  const dDec = dec2Deg - dec1Deg;
+  return Math.sqrt(dRa * dRa + dDec * dDec) * 3600;
+}
+
+// Queries ESA Gaia TAP for gravitationally bound co-moving, co-distant stellar companions (binaries up to octuple+ hierarchies!)
+export async function fetchCoMovingCompanions(
+  star: GaiaStarRecord
+): Promise<StellarCompanionComponent[]> {
+  if (
+    star.parallaxMas === null ||
+    star.parallaxMas < 0.5 ||
+    star.pmRaMasYr === null ||
+    star.pmRaMasYr === undefined ||
+    star.pmDecMasYr === null ||
+    star.pmDecMasYr === undefined
+  ) {
+    return [];
+  }
+
+  const release = validateRelease(star.release);
+  const safeId = validateSourceId(star.sourceId);
+  const ra = clampFinite(star.ra, 0, 360, 0);
+  const dec = clampFinite(star.dec, -90, 90, 0);
+  const plx = star.parallaxMas;
+  const plxErr = Math.max(star.parallaxErrorMas ?? 0.1, 0.05);
+
+  // Search up to 50,000 AU projected separation, bounded between 0.015 deg and 0.18 deg
+  const maxRadiusDeg = Math.min(0.18, Math.max(0.015, (50000 * plx) / 3_600_000));
+  const plxTol = Math.max(0.45, 3.2 * Math.sqrt(plxErr * plxErr + 0.15 * 0.15));
+  // Bound orbital tangential velocity < ~6 km/s -> delta_pm < 6 * plx / 4.74 + 2.0 mas/yr
+  const pmTol = Math.min(18, (6.0 * plx) / 4.74 + 2.0);
+  const teffSelect = release === 'gaiadr3' ? 'gs.teff_gspphot,' : '';
+
+  const adql = `
+    SELECT TOP 12
+      gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+      gs.pmra, gs.pmdec, gs.phot_g_mean_mag, gs.bp_rp, ${teffSelect} gs.ruwe
+    FROM ${release}.gaia_source AS gs
+    WHERE 1 = CONTAINS(POINT('ICRS', gs.ra, gs.dec), CIRCLE('ICRS', ${ra}, ${dec}, ${maxRadiusDeg.toFixed(5)}))
+      AND gs.source_id != ${safeId}
+      AND gs.parallax BETWEEN ${(plx - plxTol).toFixed(4)} AND ${(plx + plxTol).toFixed(4)}
+      AND gs.pmra BETWEEN ${(star.pmRaMasYr - pmTol).toFixed(4)} AND ${(star.pmRaMasYr + pmTol).toFixed(4)}
+      AND gs.pmdec BETWEEN ${(star.pmDecMasYr - pmTol).toFixed(4)} AND ${(star.pmDecMasYr + pmTol).toFixed(4)}
+  `;
+
+  try {
+    const rows = await runGaiaTapQuery(adql);
+    const companions: StellarCompanionComponent[] = [];
+    const distPc = 1000 / plx;
+    const labels = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
+
+    for (const row of rows) {
+      const cRa = toNum(row.ra);
+      const cDec = toNum(row.dec);
+      const cPlx = toNum(row.parallax);
+      const cPmRa = toNum(row.pmra);
+      const cPmDec = toNum(row.pmdec);
+      if (cRa === null || cDec === null || cPlx === null || cPmRa === null || cPmDec === null) continue;
+
+      const pmDiff = Math.hypot(cPmRa - star.pmRaMasYr, cPmDec - star.pmDecMasYr);
+      if (pmDiff > pmTol) continue;
+
+      const cPlxErr = Math.max(toNum(row.parallax_error) ?? 0.15, 0.05);
+      const pairPlxTol = Math.max(0.4, 3.2 * Math.hypot(plxErr, cPlxErr));
+      const plxDiff = Math.abs(cPlx - plx);
+      if (plxDiff > pairPlxTol) continue;
+
+      const sepArcsec = angularSeparationArcsec(ra, dec, cRa, cDec);
+      const sepAu = sepArcsec * distPc;
+      if (sepAu > 60000) continue;
+
+      const bpRp = toNum(row.bp_rp);
+      const teffK = toNum(row.teff_gspphot) ?? estimateTeffFromBpRp(bpRp);
+      const massSolar = estimateMassFromTeff(teffK);
+
+      companions.push({
+        sourceId: String(row.source_id),
+        label: `Component ${labels[companions.length] ?? String(companions.length + 2)}`,
+        componentType: 'resolved_comoving',
+        separationArcsec: Number(sepArcsec.toFixed(2)),
+        projectedSepAu: Math.round(sepAu),
+        photGMeanMag: toNum(row.phot_g_mean_mag),
+        bpRp,
+        teffK,
+        massSolar,
+        pmDiffMasYr: Number(pmDiff.toFixed(2)),
+        parallaxDiffMas: Number(plxDiff.toFixed(3)),
+      });
+    }
+
+    companions.sort((a, b) => a.projectedSepAu - b.projectedSepAu);
+    companions.forEach((c, idx) => {
+      c.label = `Component ${labels[idx] ?? String(idx + 2)}`;
+    });
+    return companions;
+  } catch {
+    return [];
+  }
+}
+
 export async function enrichStarWithDataLink(
   star: GaiaStarRecord,
-  options: { fetchPhotometry: boolean; fetchSpectra: boolean }
+  options: { fetchPhotometry: boolean; fetchSpectra: boolean; fetchCompanions?: boolean }
 ): Promise<GaiaStarRecord> {
   const cached = getCachedStar(star.sourceId);
+  const needsCompanions = Boolean(options.fetchCompanions);
+  const cachedHasCompanions = cached !== null && Array.isArray(cached.coMovingCompanions);
+
   if (
     cached &&
     (!options.fetchPhotometry || !star.hasEpochPhotometry || cached.epochPhotometry.length > 0) &&
-    (!options.fetchSpectra || !star.hasXpSampled || cached.xpSpectrum.length > 0)
+    (!options.fetchSpectra || !star.hasXpSampled || cached.xpSpectrum.length > 0) &&
+    (!needsCompanions || cachedHasCompanions)
   ) {
     return {
       ...cached,
@@ -387,10 +520,20 @@ export async function enrichStarWithDataLink(
     };
   }
 
-  const enriched: GaiaStarRecord = { ...star };
+  const enriched: GaiaStarRecord = cached
+    ? {
+        ...cached,
+        pmRaMasYr: cached.pmRaMasYr ?? star.pmRaMasYr,
+        pmDecMasYr: cached.pmDecMasYr ?? star.pmDecMasYr,
+        parallaxErrorMas: cached.parallaxErrorMas ?? star.parallaxErrorMas,
+        nssOrbit: cached.nssOrbit ?? star.nssOrbit,
+        gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
+      }
+    : { ...star };
+
   const tasks: Array<Promise<void>> = [];
 
-  if (options.fetchPhotometry && (star.hasEpochPhotometry || star.release === 'gaiadr4')) {
+  if (options.fetchPhotometry && (star.hasEpochPhotometry || star.release === 'gaiadr4') && enriched.epochPhotometry.length === 0) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'EPOCH_PHOTOMETRY').then((rows) => {
         enriched.epochPhotometry = parseEpochPhotometryRows(rows);
@@ -398,7 +541,7 @@ export async function enrichStarWithDataLink(
     );
   }
 
-  if (options.fetchSpectra && (star.hasXpSampled || star.release === 'gaiadr4')) {
+  if (options.fetchSpectra && (star.hasXpSampled || star.release === 'gaiadr4') && enriched.xpSpectrum.length === 0) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'XP_SAMPLED').then((rows) => {
         enriched.xpSpectrum = parseSpectrumRows(rows);
@@ -406,10 +549,18 @@ export async function enrichStarWithDataLink(
     );
   }
 
-  if (options.fetchSpectra && star.hasRvs) {
+  if (options.fetchSpectra && star.hasRvs && enriched.rvsSpectrum.length === 0) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'RVS').then((rows) => {
         enriched.rvsSpectrum = parseSpectrumRows(rows);
+      })
+    );
+  }
+
+  if (needsCompanions) {
+    tasks.push(
+      fetchCoMovingCompanions(enriched).then((comps) => {
+        enriched.coMovingCompanions = comps;
       })
     );
   }
@@ -423,13 +574,17 @@ export async function enrichStarWithDataLink(
 function getCoreSelectColumns(release: GaiaRelease): string {
   if (release === 'gaiadr4') {
     return `
-      gs.source_id, gs.ra, gs.dec, gs.parallax, gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+      gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+      gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
+      gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
       gs.radial_velocity, gs.radial_velocity_error,
       'True' AS has_epoch_photometry, 'True' AS has_xp_sampled, 'False' AS has_rvs
     `;
   }
   return `
-    gs.source_id, gs.ra, gs.dec, gs.parallax, gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+    gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+    gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
+    gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
     gs.teff_gspphot, gs.logg_gspphot, gs.mh_gspphot, gs.radial_velocity,
     gs.radial_velocity_error, gs.rv_amplitude_robust,
     gs.has_epoch_photometry, gs.has_xp_sampled, gs.has_rvs,
@@ -488,14 +643,43 @@ export async function fetchGaiaBatchMetadata(
       WHERE gs.source_id IN (${validIds.join(',')})
       ORDER BY gs.source_id ASC
     `;
+  } else if (config.cohort === 'multi_sweep') {
+    // All-in-One Multi-Target Sweep: rich nearby stars with epoch photometry, XP spectra, NSS orbits, transits & proper motions
+    const dataFilter =
+      release === 'gaiadr3'
+        ? `AND (gs.has_epoch_photometry = 'True' OR gs.has_xp_sampled = 'True')`
+        : '';
+    adql = `
+      SELECT TOP ${batchSize}
+        ${coreCols},
+        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
+        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
+        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
+        nss.significance AS nss_significance,
+        vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
+      FROM ${release}.gaia_source AS gs
+      ${astroJoin}
+      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
+      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
+      WHERE gs.source_id > ${cursorId}
+        AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
+        AND gs.parallax > 2.5
+        ${dataFilter}
+      ORDER BY gs.source_id ASC
+    `;
   } else if (config.cohort === 'planetary_transit') {
     adql = `
       SELECT TOP ${batchSize}
         ${coreCols},
+        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
+        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
+        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
+        nss.significance AS nss_significance,
         vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
       FROM ${release}.vari_planetary_transit AS vpt
       JOIN ${release}.gaia_source AS gs ON vpt.source_id = gs.source_id
       ${astroJoin}
+      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
       WHERE gs.source_id > ${cursorId}
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
       ORDER BY gs.source_id ASC
@@ -507,10 +691,12 @@ export async function fetchGaiaBatchMetadata(
         nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
         nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
         nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance
+        nss.significance AS nss_significance,
+        vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
       FROM ${release}.nss_two_body_orbit AS nss
       JOIN ${release}.gaia_source AS gs ON nss.source_id = gs.source_id
       ${astroJoin}
+      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
       WHERE gs.source_id > ${cursorId}
         AND nss.period IS NOT NULL
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
@@ -520,9 +706,14 @@ export async function fetchGaiaBatchMetadata(
     const xpFilter = release === 'gaiadr3' ? `AND gs.has_xp_sampled = 'True'` : '';
     adql = `
       SELECT TOP ${batchSize}
-        ${coreCols}
+        ${coreCols},
+        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
+        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
+        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
+        nss.significance AS nss_significance
       FROM ${release}.gaia_source AS gs
       ${astroJoin}
+      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
       WHERE gs.source_id > ${cursorId}
         ${xpFilter}
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}

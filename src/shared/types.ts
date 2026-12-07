@@ -1,6 +1,7 @@
 export type GaiaRelease = 'gaiadr3' | 'gaiadr4';
 
 export type ScanCohort =
+  | 'multi_sweep'
   | 'planetary_transit'
   | 'nss_orbits'
   | 'sky_cone'
@@ -13,6 +14,7 @@ export type ScanStatus = 'idle' | 'running' | 'paused' | 'completed' | 'error';
 export type AnomalyClass =
   | 'transit_planet'
   | 'rv_astrometric_planet'
+  | 'multiple_system'
   | 'dust_dipper'
   | 'spectral_anomaly'
   | 'compact_binary'
@@ -60,12 +62,41 @@ export interface GaiaTransitHint {
   numInTransit: number | null;
 }
 
+export interface StellarCompanionComponent {
+  sourceId: string;
+  label: string;
+  componentType: 'resolved_comoving' | 'unresolved_nss' | 'compact_remnant' | 'eclipsing_inner' | 'ruwe_unresolved';
+  separationArcsec: number;
+  projectedSepAu: number;
+  photGMeanMag: number | null;
+  bpRp: number | null;
+  teffK: number | null;
+  massSolar: number | null;
+  pmDiffMasYr: number | null;
+  parallaxDiffMas: number | null;
+}
+
+export interface MultipleSystemAnalysis {
+  multiplicityOrder: number; // 1 = Single, 2 = Binary, 3 = Triple, ..., 8+ = Octuple+
+  multiplicityLabel: string; // 'Single' | 'Binary' | 'Triple' | ... | 'Octuple+'
+  resolvedCompanions: StellarCompanionComponent[];
+  innerSubsystemsCount: number;
+  maxSeparationAu: number;
+  champagneAlert: boolean; // True when multiplicityOrder >= 8 (Octuple+ system!)
+  summary: string;
+}
+
 export interface GaiaStarRecord {
   sourceId: string;
   release: GaiaRelease;
   ra: number;
   dec: number;
   parallaxMas: number | null;
+  parallaxErrorMas?: number | null;
+  pmRaMasYr?: number | null;
+  pmDecMasYr?: number | null;
+  pmRaErrorMasYr?: number | null;
+  pmDecErrorMasYr?: number | null;
   distancePc: number | null;
   photGMeanMag: number | null;
   bpRp: number | null;
@@ -84,6 +115,7 @@ export interface GaiaStarRecord {
   hasRvs: boolean;
   nssOrbit: NssOrbitData | null;
   gaiaTransitHint: GaiaTransitHint | null;
+  coMovingCompanions?: StellarCompanionComponent[];
   epochPhotometry: PhotometryPoint[];
   xpSpectrum: SpectrumPoint[];
   rvsSpectrum: SpectrumPoint[];
@@ -162,9 +194,11 @@ export interface DspAnalysisResult {
   dipAsymmetryIndex: number; // > 0.35 indicates dust-cloud / comet-like asymmetric ingress/egress
   binaryVetting: BinaryVettingMetrics;
   spectralAnalysis: SpectralAnalysisResult;
+  multipleSystem: MultipleSystemAnalysis;
   physicalEstimates: PhysicalEstimates;
   dspAnomalyScore: number; // 0..100
   primaryClass: AnomalyClass;
+  detectedCategories: AnomalyClass[];
   summaryHypothesis: string;
   featureVector: number[]; // 24-dim normalized vector for MLP
 }
@@ -201,6 +235,9 @@ export interface CandidateSummary {
   jobId: string;
   release: GaiaRelease;
   primaryClass: AnomalyClass;
+  detectedCategories: AnomalyClass[];
+  multiplicityOrder: number;
+  multiplicityLabel: string;
   noveltyStatus: NoveltyStatus;
   triageStatus: TriageStatus;
   dspScore: number;
@@ -253,6 +290,7 @@ export interface ScanConfig {
     rvAndOrbits: boolean;
     spectra: boolean;
     compactBinaries: boolean;
+    multipleSystems: boolean;
   };
   autoGeminiTopScore: boolean;
 }
@@ -284,6 +322,8 @@ export interface ScanStreamEvent {
   knownMatches?: number;
   lastSourceId?: string;
   candidateClass?: AnomalyClass;
+  detectedCategories?: AnomalyClass[];
+  multiplicityOrder?: number;
   combinedScore?: number;
 }
 

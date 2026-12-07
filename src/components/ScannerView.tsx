@@ -18,16 +18,16 @@ interface ScannerViewProps {
 }
 
 const DEFAULT_CONFIG: ScanConfig = {
-  name: 'Gaia DR3 Transit Stream',
+  name: 'Gaia DR3 All-in-One Multi-Target Sweep',
   release: 'gaiadr3',
-  cohort: 'planetary_transit',
+  cohort: 'multi_sweep',
   batchSize: 6,
   maxStars: 24,
   raDeg: 290.667,
   decDeg: 44.5,
   radiusDeg: 0.75,
-  minMag: 8,
-  maxMag: 15,
+  minMag: 7,
+  maxMag: 14.5,
   customSourceIds: [],
   detrendSigma: 3.5,
   detrendWindow: 35,
@@ -38,6 +38,7 @@ const DEFAULT_CONFIG: ScanConfig = {
     rvAndOrbits: true,
     spectra: true,
     compactBinaries: true,
+    multipleSystems: true,
   },
   autoGeminiTopScore: false,
 };
@@ -63,6 +64,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const handleCohortChange = (cohort: ScanCohort) => {
     const names: Record<ScanCohort, string> = {
+      multi_sweep: 'Gaia All-in-One Multi-Target Sweep',
       planetary_transit: 'Gaia Transit Candidate Stream',
       nss_orbits: 'NSS Orbits & Compact Binary Sweep',
       sky_cone: 'Kepler / Cygnus Sky Cone Sweep',
@@ -182,6 +184,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               onChange={(e) => handleCohortChange(e.target.value as ScanCohort)}
               className="w-full border border-[#1C2633] bg-[#05070A] px-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
             >
+              <option value="multi_sweep">All-in-One Multi-Target Sweep (Planets + Multiples + Spectra + BH)</option>
               <option value="planetary_transit">Planetary Transit Candidates (vari_planetary_transit)</option>
               <option value="nss_orbits">Non-Single-Star Orbits & Compact Binaries (nss_two_body_orbit)</option>
               <option value="sky_cone">Sky Cone Search (ICRS RA / Dec)</option>
@@ -326,6 +329,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 />
                 <span>Compact Binaries</span>
               </label>
+              <label className="col-span-2 flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.channels.multipleSystems}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      channels: { ...config.channels, multipleSystems: e.target.checked },
+                    })
+                  }
+                  className="accent-amber-500"
+                />
+                <span>Multiple Systems (Triple → Octuple+ Co-Moving Finder)</span>
+              </label>
             </div>
           </div>
 
@@ -448,12 +465,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             </div>
           </div>
           <div className="border border-[#1C2633] bg-[#0B1016] p-4">
-            <p className="text-xs text-slate-400">Compact Binary Alerts</p>
+            <p className="text-xs text-slate-400">Multiple Systems (3+★)</p>
             <div className="mt-1.5 flex items-baseline">
               <span className="font-mono text-2xl font-semibold tabular-nums text-amber-400">
-                {stats?.compactBinaryCandidates ?? 0}
+                {stats?.multipleSystemsFound ?? 0}
               </span>
-              <span className="ml-1.5 font-mono text-xs text-slate-500">BH / NS</span>
+              <span className="ml-1.5 font-mono text-xs text-slate-500">
+                max {stats?.maxMultiplicityOrder ?? 1}★ · BH/NS {stats?.compactBinaryCandidates ?? 0}
+              </span>
             </div>
           </div>
         </section>

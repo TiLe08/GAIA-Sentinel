@@ -4,11 +4,13 @@ import type {
   DetrendedPoint,
   DspAnalysisResult,
   GaiaStarRecord,
+  MultipleSystemAnalysis,
   PeriodogramPeak,
   PhotometryPoint,
   PhysicalEstimates,
   SpectralAnalysisResult,
   SpectrumPoint,
+  StellarCompanionComponent,
 } from '../shared/types.ts';
 
 export interface DspParams {
@@ -21,6 +23,7 @@ export interface DspParams {
     rvAndOrbits: boolean;
     spectra: boolean;
     compactBinaries: boolean;
+    multipleSystems?: boolean;
   };
 }
 
@@ -81,7 +84,6 @@ function estimateStellarMassFromTeff(teffK: number | null): number {
 
 function estimateStellarRadiusFromTeff(teffK: number | null, logg: number | null, massSolar: number): number {
   if (logg !== null && logg > 0.5 && logg < 5.5) {
-    // g / g_sun = M / R^2 -> R = sqrt(M / 10^(logg - 4.438))
     const r = Math.sqrt(massSolar / Math.pow(10, logg - 4.438));
     if (Number.isFinite(r) && r > 0.08 && r < 200) return r;
   }
@@ -91,6 +93,12 @@ function estimateStellarRadiusFromTeff(teffK: number | null, logg: number | null
   if (teffK >= 5300) return 0.98;
   if (teffK >= 4400) return 0.76;
   return 0.52;
+}
+
+function getMultiplicityLabel(order: number): string {
+  if (order >= 8) return order === 8 ? 'Octuple' : `${order}-tuple (Octuple+)`;
+  const labels = ['', 'Single', 'Binary', 'Triple', 'Quadruple', 'Quintuple', 'Sextuple', 'Septuple'];
+  return labels[Math.max(1, Math.min(7, order))] ?? 'Single';
 }
 
 // --- 1. Photometric Detrending & Sigma Clipping ---
@@ -123,11 +131,8 @@ function detrendLightCurve(
   for (let i = 0; i < working.length; i++) {
     const t = working[i].time;
     const f = normFluxes[i];
-
-    // Clip upward flare spikes only; preserve downward transits/dips
     const isUpwardOutlier = f - 1.0 > sigmaClip * globalScatter;
 
-    // Local sliding-median baseline excluding strong downward dips (> 2.5 sigma)
     const localNeighbors: number[] = [];
     for (let j = 0; j < working.length; j++) {
       if (Math.abs(working[j].time - t) <= halfWin) {
@@ -160,7 +165,7 @@ function detrendLightCurve(
 interface BlsOutcome {
   bestPeriod: number | null;
   bestEpoch: number | null;
-  bestDepth: number; // fractional flux drop
+  bestDepth: number;
   bestDurationDays: number;
   bestSnr: number;
   periodogram: PeriodogramPeak[];
@@ -200,7 +205,6 @@ function evaluateTrialPeriodBls(
   let bestStartBin = 0;
   let bestWidthBins = 2;
 
-  // Try transit widths from 1 bin (2.5% of orbit) to 5 bins (12.5% of orbit)
   for (let w = 1; w <= 5; w++) {
     for (let start = 0; start < numBins; start++) {
       let inSum = 0;
@@ -215,7 +219,7 @@ function evaluateTrialPeriodBls(
       if (outCnt < 6) continue;
 
       const meanIn = inSum / inCnt;
-      if (meanIn >= -0.0004) continue; // Only downward dips
+      if (meanIn >= -0.0004) continue;
 
       const depth = -meanIn;
       const snr = depth / (scatter / Math.sqrt(inCnt));
@@ -268,7 +272,6 @@ function runBlsSearch(
   const pMin = Math.max(0.25, minP);
   const pMax = Math.max(pMin + 0.5, Math.min(maxP, 60));
 
-  // Frequency-uniform grid (proper astronomical sampling)
   const fMin = 1 / pMax;
   const fMax = 1 / pMin;
   const numGrid = 260;
@@ -279,7 +282,6 @@ function runBlsSearch(
     candidatePeriods.push(1 / (fMin + i * df));
   }
 
-  // Fine grid around Gaia vari_planetary_transit hint if available
   if (hintPeriod && hintPeriod >= 0.15 && hintPeriod <= 120) {
     for (let k = -20; k <= 20; k++) {
       const p = hintPeriod * (1 + k * 0.0008);
@@ -298,7 +300,6 @@ function runBlsSearch(
     }
   }
 
-  // Local fine refinement around top peak
   const coarsePeriod = best.period;
   for (let k = -25; k <= 25; k++) {
     const p = coarsePeriod * (1 + k * 0.0004);
@@ -309,7 +310,6 @@ function runBlsSearch(
     }
   }
 
-  // Downsample periodogram sorted by period ascending (max 120 bins for crisp SVG plotting)
   rawPeaks.sort((a, b) => a.periodDays - b.periodDays);
   const periodogram: PeriodogramPeak[] = [];
   const stride = Math.max(1, Math.floor(rawPeaks.length / 110));
@@ -321,7 +321,6 @@ function runBlsSearch(
     periodogram.push(localMax);
   }
 
-  // Compute detailed phase-folded diagnostics (V-shape, odd/even, secondary eclipse, 8-bin profile)
   const durationDays = Math.max(best.period * best.durationFrac, 0.02);
   const halfDurPhase = Math.max(best.durationFrac * 0.5, 0.02);
 
@@ -338,7 +337,7 @@ function runBlsSearch(
   for (let i = 0; i < clean.length; i++) {
     const cycles = (clean[i].time - best.epoch) / best.period;
     const cycleIdx = Math.round(cycles);
-    let phaseCentered = cycles - cycleIdx; // -0.5 .. +0.5
+    let phaseCentered = cycles - cycleIdx;
     if (phaseCentered > 0.5) phaseCentered -= 1;
     if (phaseCentered < -0.5) phaseCentered += 1;
 
@@ -373,9 +372,7 @@ function runBlsSearch(
 
   const coreMean = inCoreFlux.length > 0 ? median(inCoreFlux) : best.depth;
   const wingMean = inWingFlux.length > 0 ? median(inWingFlux) : coreMean * 0.7;
-  // U-shape has wingMean ~ coreMean -> vShapeRatio near 0; V-shape has wingMean << coreMean -> vShapeRatio near 1
-  const vShapeRatio =
-    coreMean > 0.0005 ? Math.min(1, Math.max(0, 1 - wingMean / coreMean)) : 0;
+  const vShapeRatio = coreMean > 0.0005 ? Math.min(1, Math.max(0, 1 - wingMean / coreMean)) : 0;
 
   let oddEvenSigma = 0;
   if (oddDepths.length >= 2 && evenDepths.length >= 2) {
@@ -510,10 +507,7 @@ function analyzeAperiodicDips(points: DetrendedPoint[]): {
   }
 
   const deepestDipPercent = Number((deepestDrop * 100).toFixed(2));
-  const rawScore = Math.min(
-    100,
-    dipCount * 10 + deepestDipPercent * 8 + (asymmetryIndex > 0.35 ? 18 : 0)
-  );
+  const rawScore = Math.min(100, dipCount * 10 + deepestDipPercent * 8 + (asymmetryIndex > 0.35 ? 18 : 0));
 
   return {
     dipScore: Number(rawScore.toFixed(1)),
@@ -527,7 +521,6 @@ function analyzeAperiodicDips(points: DetrendedPoint[]): {
 
 function solveDarkCompanionMassSolar(m1Solar: number, massFuncSolar: number): number | null {
   if (!Number.isFinite(massFuncSolar) || massFuncSolar <= 0) return null;
-  // Solve m2^3 / (m1 + m2)^2 = fM via Newton-Raphson
   let m2 = Math.max(Math.cbrt(massFuncSolar * m1Solar * m1Solar), massFuncSolar);
   for (let iter = 0; iter < 40; iter++) {
     const denom = m1Solar + m2;
@@ -558,15 +551,10 @@ function computeNssMassFunction(star: GaiaStarRecord, m1Solar: number): {
     return { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' };
   }
 
-  // Case A: Spectroscopic SB1 orbit (exact radial velocity binary mass function)
   if (nss.semiAmplitudeKmS !== null && nss.semiAmplitudeKmS > 0) {
     const ecc = nss.eccentricity !== null ? Math.min(Math.max(nss.eccentricity, 0), 0.96) : 0;
-    // f(M) [M_sun] = 1.0361e-7 * (1 - e^2)^(3/2) * K1[km/s]^3 * P[days]
     const fM =
-      1.0361e-7 *
-      Math.pow(1 - ecc * ecc, 1.5) *
-      Math.pow(nss.semiAmplitudeKmS, 3) *
-      nss.periodDays;
+      1.0361e-7 * Math.pow(1 - ecc * ecc, 1.5) * Math.pow(nss.semiAmplitudeKmS, 3) * nss.periodDays;
     const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
     return {
       massFunctionSolar: Number(fM.toExponential(4)),
@@ -575,7 +563,6 @@ function computeNssMassFunction(star: GaiaStarRecord, m1Solar: number): {
     };
   }
 
-  // Case B: Astrometric Orbital solution (Thiele-Innes A, B, F, G -> Campbell semi-major axis a0)
   if (
     nss.aThieleInnes !== null &&
     nss.bThieleInnes !== null &&
@@ -596,7 +583,6 @@ function computeNssMassFunction(star: GaiaStarRecord, m1Solar: number): {
     const a0Au = a0Mas / star.parallaxMas;
     const pYears = nss.periodDays / 365.25;
 
-    // Astrometric mass function assuming dark companion (flux ratio ~ 0): a0^3 / P_yr^2 = M2^3 / (M1 + M2)^2
     const fM = (a0Au * a0Au * a0Au) / (pYears * pYears);
     const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
     return {
@@ -652,7 +638,6 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   const peakFlux = Math.max(...fluxes.map((v) => Math.abs(v)), 1e-22);
   const norm = fluxes.map((f) => f / peakFlux);
 
-  // Smooth sliding-window continuum baseline (width 9 points)
   const continuum: number[] = [];
   const halfW = 4;
   for (let i = 0; i < norm.length; i++) {
@@ -692,7 +677,6 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
     };
   });
 
-  // Deduplicate neighboring peaks within 15 nm
   const compactFeatures = <T extends { wavelengthNm: number; sigma: number }>(items: T[]): T[] => {
     const out: T[] = [];
     for (const item of items.sort((a, b) => b.sigma - a.sigma)) {
@@ -707,7 +691,6 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   const topEmission = compactFeatures(emission);
   const topAbsorption = compactFeatures(absorption);
 
-  // Near-IR excess check (> 850 nm vs 650-750 nm)
   const midPts = norm.filter((_, i) => active[i].wavelengthNm >= 620 && active[i].wavelengthNm <= 760);
   const redPts = norm.filter((_, i) => active[i].wavelengthNm >= 860);
   let irExcess = 0;
@@ -717,10 +700,7 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   }
 
   const rms = Math.sqrt(residuals.reduce((a, r) => a + r * r, 0) / residuals.length);
-  const score = Math.min(
-    100,
-    Math.max(0, (maxSigma - 2.5) * 12 + topEmission.length * 14 + irExcess * 45)
-  );
+  const score = Math.min(100, Math.max(0, (maxSigma - 2.5) * 12 + topEmission.length * 14 + irExcess * 45));
 
   return {
     pointsAnalyzed: active.length,
@@ -734,7 +714,130 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   };
 }
 
-// --- 6. Mass-Radius Probabilistic Range (Chen & Kipping 2017 Piecewise) ---
+// --- 6. Hierarchical Multiple-Star System Synthesis (Binary -> Octuple+) ---
+
+function analyzeMultipleSystem(params: {
+  star: GaiaStarRecord;
+  m2Solar: number | null;
+  compactCandidate: boolean;
+  isPhotometricEb: boolean;
+  ruweElevated: boolean;
+  enabled: boolean;
+}): MultipleSystemAnalysis {
+  if (!params.enabled) {
+    return {
+      multiplicityOrder: 1,
+      multiplicityLabel: 'Single',
+      resolvedCompanions: [],
+      innerSubsystemsCount: 0,
+      maxSeparationAu: 0,
+      champagneAlert: false,
+      summary: 'Multiple-system companion search disabled for this scan.',
+    };
+  }
+
+  const resolved = [...(params.star.coMovingCompanions ?? [])];
+  const innerComponents: StellarCompanionComponent[] = [];
+
+  // Count inner stellar/compact companion (skip sub-stellar planets with M2 < 0.08 M_sun)
+  if (params.compactCandidate && params.m2Solar !== null) {
+    innerComponents.push({
+      sourceId: `${params.star.sourceId}-Ab`,
+      label: 'Component Ab (Compact Remnant)',
+      componentType: 'compact_remnant',
+      separationArcsec: 0,
+      projectedSepAu: Number(
+        Math.cbrt(
+          ((params.star.massSolar ?? 1) + params.m2Solar) *
+            Math.pow((params.star.nssOrbit?.periodDays ?? 180) / 365.25, 2)
+        ).toFixed(2)
+      ),
+      photGMeanMag: null,
+      bpRp: null,
+      teffK: null,
+      massSolar: params.m2Solar,
+      pmDiffMasYr: 0,
+      parallaxDiffMas: 0,
+    });
+  } else if (params.star.nssOrbit && (params.m2Solar === null || params.m2Solar >= 0.08)) {
+    innerComponents.push({
+      sourceId: `${params.star.sourceId}-Ab`,
+      label: `Component Ab (${params.star.nssOrbit.nssSolutionType})`,
+      componentType: 'unresolved_nss',
+      separationArcsec: 0,
+      projectedSepAu: Number(
+        Math.cbrt(
+          ((params.star.massSolar ?? 1) + (params.m2Solar ?? 0.4)) *
+            Math.pow((params.star.nssOrbit.periodDays ?? 30) / 365.25, 2)
+        ).toFixed(2)
+      ),
+      photGMeanMag: null,
+      bpRp: null,
+      teffK: Math.round((params.star.teffK ?? 5500) * 0.78),
+      massSolar: params.m2Solar ?? 0.45,
+      pmDiffMasYr: 0,
+      parallaxDiffMas: 0,
+    });
+  } else if (params.isPhotometricEb) {
+    innerComponents.push({
+      sourceId: `${params.star.sourceId}-Ab`,
+      label: 'Component Ab (Eclipsing Inner Star)',
+      componentType: 'eclipsing_inner',
+      separationArcsec: 0,
+      projectedSepAu: 0.08,
+      photGMeanMag: null,
+      bpRp: null,
+      teffK: Math.round((params.star.teffK ?? 5600) * 0.85),
+      massSolar: 0.65,
+      pmDiffMasYr: 0,
+      parallaxDiffMas: 0,
+    });
+  } else if (params.ruweElevated && (params.star.ruwe ?? 1) >= 1.65) {
+    innerComponents.push({
+      sourceId: `${params.star.sourceId}-Ab`,
+      label: `Component Ab (RUWE ${params.star.ruwe?.toFixed(2)})`,
+      componentType: 'ruwe_unresolved',
+      separationArcsec: 0,
+      projectedSepAu: 2.5,
+      photGMeanMag: null,
+      bpRp: null,
+      teffK: Math.round((params.star.teffK ?? 5500) * 0.72),
+      massSolar: 0.42,
+      pmDiffMasYr: 0,
+      parallaxDiffMas: 0,
+    });
+  }
+
+  const allCompanions = [...innerComponents, ...resolved];
+  const order = 1 + allCompanions.length;
+  const label = getMultiplicityLabel(order);
+  const maxSep = allCompanions.reduce((acc, c) => Math.max(acc, c.projectedSepAu), 0);
+  const champagneAlert = order >= 8;
+
+  let summary = 'Single star — no bound co-moving Gaia companions detected within 50,000 AU.';
+  if (champagneAlert) {
+    summary = `CHAMPAGNE ALERT: Rare ${label} (${order}-star) hierarchical system! ${resolved.length} resolved co-moving Gaia stars + ${innerComponents.length} inner subsystem(s) spanning up to ${maxSep.toLocaleString()} AU.`;
+  } else if (order >= 3) {
+    summary = `Hierarchical ${label} (${order}-star) system: ${resolved.length} resolved co-moving Gaia companion${resolved.length === 1 ? '' : 's'} + ${innerComponents.length} inner subsystem${innerComponents.length === 1 ? '' : 's'} (max span ${maxSep.toLocaleString()} AU).`;
+  } else if (order === 2) {
+    summary =
+      resolved.length > 0
+        ? `Wide visual co-moving Binary system (projected separation ${resolved[0].projectedSepAu.toLocaleString()} AU, Δμ = ${resolved[0].pmDiffMasYr} mas/yr).`
+        : `Unresolved inner Binary architecture (${innerComponents[0].label}).`;
+  }
+
+  return {
+    multiplicityOrder: order,
+    multiplicityLabel: label,
+    resolvedCompanions: allCompanions,
+    innerSubsystemsCount: innerComponents.length,
+    maxSeparationAu: maxSep,
+    champagneAlert,
+    summary,
+  };
+}
+
+// --- 7. Mass-Radius Probabilistic Range (Chen & Kipping 2017 Piecewise) ---
 
 function estimatePlanetaryMassRangeEarth(radiusEarth: number): { min: number; max: number } {
   if (radiusEarth <= 1.23) {
@@ -745,7 +848,6 @@ function estimatePlanetaryMassRangeEarth(radiusEarth: number): { min: number; ma
     const nominal = 2.04 * Math.pow(radiusEarth / 1.23, 1.7);
     return { min: Number((nominal * 0.55).toFixed(1)), max: Number((nominal * 1.85).toFixed(1)) };
   }
-  // Jovian / Inflated Hot Jupiter regime (mass weakly coupled to radius)
   const nominal = 180 * Math.pow(radiusEarth / 11.2, 0.8);
   return {
     min: Number(Math.max(85, nominal * 0.45).toFixed(0)),
@@ -791,13 +893,12 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
           foldProfile8: [0, 0, 0, 0, 0, 0, 0, 0],
         };
 
-  // Assign folded phase onto detrended points for instant chart rendering
   const foldP = bls.bestPeriod ?? star.nssOrbit?.periodDays ?? 1;
   const foldT0 = bls.bestEpoch ?? (detrended[0]?.time ?? 0);
   for (const pt of detrended) {
     let ph = ((pt.time - foldT0) / foldP) % 1;
     if (ph < 0) ph += 1;
-    if (ph > 0.5) ph -= 1; // Centered in [-0.5, 0.5] with transit at 0.0
+    if (ph > 0.5) ph -= 1;
     pt.phase = Number(ph.toFixed(5));
   }
 
@@ -806,9 +907,10 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
       ? runLombScargle(detrended, params.blsMinPeriodDays, params.blsMaxPeriodDays)
       : { period: null, power: 0 };
 
-  const dipper = detrended.length >= 10
-    ? analyzeAperiodicDips(detrended)
-    : { dipScore: 0, dipCount: 0, deepestDipPercent: 0, asymmetryIndex: 0 };
+  const dipper =
+    detrended.length >= 10
+      ? analyzeAperiodicDips(detrended)
+      : { dipScore: 0, dipCount: 0, deepestDipPercent: 0, asymmetryIndex: 0 };
 
   // 2. NSS RV / Astrometric Orbit & Compact Binary Mass Function
   const nssMass =
@@ -836,7 +938,6 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     bls.bestDepth > 0.0002 ? Number((rStar * Math.sqrt(bls.bestDepth) * SOLAR_RADIUS_IN_EARTH).toFixed(2)) : null;
 
   const ruweElevated = (star.ruwe ?? 1.0) > 1.4;
-  // Optical excess heuristic: absolute G mag significantly brighter than main-sequence color-mag trend
   let opticalExcessDetected = false;
   if (star.photGMeanMag !== null && star.parallaxMas !== null && star.parallaxMas > 0.2 && star.bpRp !== null) {
     const absG = star.photGMeanMag + 5 * Math.log10(star.parallaxMas) - 10;
@@ -870,11 +971,11 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   }
 
   const isPhotometricEb =
-    (transitRpEarth !== null && transitRpEarth > 27) || // > 2.4 R_Jupiter
+    (transitRpEarth !== null && transitRpEarth > 27) ||
     bls.secondarySnr > 3.8 ||
     bls.oddEvenSigma > 3.4 ||
     (bls.bestDepth > 0.045 && bls.vShapeRatio > 0.55) ||
-    (bls.bestDepth > 0.08);
+    bls.bestDepth > 0.08;
 
   if (transitRpEarth !== null && transitRpEarth > 27) {
     vettingNotes.push(`Inferred companion radius (${transitRpEarth.toFixed(1)} R_earth) exceeds planetary inflation ceiling.`);
@@ -916,7 +1017,62 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     notes: vettingNotes,
   };
 
-  // 5. Physical Estimates & Primary Classification
+  // 5. Hierarchical Multiple-Star System Analysis (Triple up to Octuple+)
+  const multipleSystem = analyzeMultipleSystem({
+    star,
+    m2Solar: m2,
+    compactCandidate,
+    isPhotometricEb,
+    ruweElevated,
+    enabled: params.channels.multipleSystems !== false,
+  });
+
+  // 6. Independent Simultaneous Multi-Channel Detection
+  const detectedCategories: AnomalyClass[] = [];
+
+  const isCompactHit = compactCandidate && Boolean(star.nssOrbit?.periodDays);
+  const isEbHit = !isCompactHit && isPhotometricEb && bls.bestSnr >= 4.0;
+  const isTransitPlanetHit =
+    !isCompactHit &&
+    !isEbHit &&
+    params.channels.photometry &&
+    (bls.bestSnr >= 4.2 || (Boolean(star.gaiaTransitHint) && bls.bestDepth > 0.0015)) &&
+    transitRpEarth !== null &&
+    transitRpEarth <= 27;
+
+  const isNssPlanetHit =
+    params.channels.rvAndOrbits &&
+    Boolean(star.nssOrbit?.periodDays) &&
+    m2 !== null &&
+    m2 > 0.0001 &&
+    m2 < 0.08;
+
+  const isRvScatterHit =
+    !isNssPlanetHit &&
+    params.channels.rvAndOrbits &&
+    star.rvAmplitudeRobustKmS !== null &&
+    star.radialVelocityErrorKmS !== null &&
+    star.radialVelocityErrorKmS > 0 &&
+    star.rvAmplitudeRobustKmS / star.radialVelocityErrorKmS > 5.0 &&
+    star.rvAmplitudeRobustKmS < 25;
+
+  const isMultipleSystemHit =
+    params.channels.multipleSystems !== false && multipleSystem.multiplicityOrder >= 3;
+
+  const isDustDipperHit =
+    params.channels.photometry && dipper.dipScore >= 42 && dipper.deepestDipPercent >= 2.0;
+
+  const isSpectralHit = params.channels.spectra && spectral.spectralAnomalyScore >= 42;
+
+  if (isCompactHit) detectedCategories.push('compact_binary');
+  if (isTransitPlanetHit) detectedCategories.push('transit_planet');
+  if (isNssPlanetHit || isRvScatterHit) detectedCategories.push('rv_astrometric_planet');
+  if (isMultipleSystemHit) detectedCategories.push('multiple_system');
+  if (isDustDipperHit) detectedCategories.push('dust_dipper');
+  if (isSpectralHit) detectedCategories.push('spectral_anomaly');
+  if (isEbHit && detectedCategories.length === 0) detectedCategories.push('eclipsing_binary');
+
+  // 7. Physical Estimates & Highest-Priority Primary Classification
   let primaryClass: AnomalyClass = 'quiet_star';
   let dspScore = 12;
   let summaryHypothesis = 'Photometrically and spectroscopically quiet star within noise floor.';
@@ -926,8 +1082,7 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   let massRange: { min: number; max: number } | null = null;
   let method: PhysicalEstimates['method'] = 'none';
 
-  // Priority 1: Compact Binary (BH / NS)
-  if (compactCandidate && star.nssOrbit?.periodDays) {
+  if (isCompactHit && star.nssOrbit?.periodDays) {
     primaryClass = 'compact_binary';
     orbitalPeriodDays = star.nssOrbit.periodDays;
     method = nssMass.method;
@@ -936,23 +1091,7 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
       compactClass === 'black_hole_candidate'
         ? `Dormant stellar-mass black hole binary candidate (P = ${orbitalPeriodDays.toFixed(2)} d, M2 >= ${m2?.toFixed(2)} M_sun, dark companion).`
         : `Compact remnant / neutron star binary candidate (P = ${orbitalPeriodDays.toFixed(2)} d, M2 >= ${m2?.toFixed(2)} M_sun).`;
-  }
-  // Priority 2: Eclipsing Binary Rejection (still recorded so user sees we didn't get fooled!)
-  else if (isPhotometricEb && bls.bestSnr >= 4.0) {
-    primaryClass = 'eclipsing_binary';
-    orbitalPeriodDays = bls.bestPeriod;
-    estRpEarth = transitRpEarth;
-    method = 'transit_bls';
-    dspScore = 24;
-    summaryHypothesis = `Filtered ordinary eclipsing binary (P = ${bls.bestPeriod?.toFixed(3)} d, depth ${(bls.bestDepth * 100).toFixed(2)}%).`;
-  }
-  // Priority 3: Transiting Exoplanet Candidate
-  else if (
-    params.channels.photometry &&
-    (bls.bestSnr >= 4.2 || (star.gaiaTransitHint && bls.bestDepth > 0.0015)) &&
-    transitRpEarth !== null &&
-    transitRpEarth <= 27
-  ) {
+  } else if (isTransitPlanetHit && transitRpEarth !== null) {
     primaryClass = 'transit_planet';
     orbitalPeriodDays = bls.bestPeriod;
     estRpEarth = transitRpEarth;
@@ -965,15 +1104,7 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     const sizeLabel =
       transitRpEarth > 8 ? 'Gas Giant / Hot Jupiter' : transitRpEarth > 2.5 ? 'Sub-Neptune / Neptune' : 'Super-Earth / Terrestrial';
     summaryHypothesis = `Periodic transit dip consistent with a ${sizeLabel} (P = ${orbitalPeriodDays?.toFixed(4)} d, Rp ~ ${transitRpEarth.toFixed(1)} R_earth, SNR ${bls.bestSnr.toFixed(1)}).`;
-  }
-  // Priority 4: Non-Transiting RV / Astrometric Planet (from NSS orbit or strong RV scatter)
-  else if (
-    params.channels.rvAndOrbits &&
-    star.nssOrbit?.periodDays &&
-    m2 !== null &&
-    m2 > 0.0001 &&
-    m2 < 0.08 // Sub-stellar mass (< 80 M_Jup)
-  ) {
+  } else if (isNssPlanetHit && star.nssOrbit?.periodDays && m2 !== null) {
     primaryClass = 'rv_astrometric_planet';
     orbitalPeriodDays = star.nssOrbit.periodDays;
     const mEarth = m2 * SOLAR_MASS_IN_EARTH;
@@ -981,16 +1112,20 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     method = nssMass.method;
     dspScore = Math.min(95, 68 + Math.min(24, (star.nssOrbit.significance ?? 8) * 1.1));
     summaryHypothesis = `Non-transiting ${nssMass.method === 'astrometric_nss' ? 'astrometric' : 'radial-velocity'} substellar companion (P = ${orbitalPeriodDays.toFixed(1)} d, M2 >= ${(m2 * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup).`;
-  }
-  // Priority 5: Aperiodic / Asymmetric Dust Cloud Dipper
-  else if (params.channels.photometry && dipper.dipScore >= 42 && dipper.deepestDipPercent >= 2.0) {
+  } else if (isMultipleSystemHit) {
+    primaryClass = 'multiple_system';
+    orbitalPeriodDays = star.nssOrbit?.periodDays ?? bls.bestPeriod;
+    method = star.nssOrbit ? nssMass.method : 'none';
+    // Scale excitement sharply with multiplicity order (Triple=68, Quad=78, Quint=86, Sext=91, Sept=95, Octuple+=99!)
+    const orderScores = [0, 12, 32, 68, 78, 86, 92, 96, 99];
+    dspScore = orderScores[Math.min(8, multipleSystem.multiplicityOrder)] ?? 99;
+    summaryHypothesis = multipleSystem.summary;
+  } else if (isDustDipperHit) {
     primaryClass = 'dust_dipper';
     method = 'aperiodic_dip';
     dspScore = Math.min(94, dipper.dipScore);
     summaryHypothesis = `Aperiodic deep photometric dimming (${dipper.deepestDipPercent}% max drop, asymmetry ${dipper.asymmetryIndex.toFixed(2)}), suggestive of circumstellar dust clumps or exocometary debris.`;
-  }
-  // Priority 6: Spectral Anomaly
-  else if (params.channels.spectra && spectral.spectralAnomalyScore >= 42) {
+  } else if (isSpectralHit) {
     primaryClass = 'spectral_anomaly';
     method = 'spectral';
     dspScore = Math.min(92, spectral.spectralAnomalyScore);
@@ -999,25 +1134,34 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
       spectral.absorptionAnomalies[0]?.likelySpecies ??
       'continuum excess';
     summaryHypothesis = `Anomalous XP/RVS spectral feature (${spectral.maxDeviationSigma.toFixed(1)} sigma near ${featureStr}; IR excess ${spectral.infraredExcessIndex.toFixed(2)}).`;
-  }
-  // Secondary check: RV scatter anomaly without full NSS orbit
-  else if (
-    params.channels.rvAndOrbits &&
-    star.rvAmplitudeRobustKmS !== null &&
-    star.radialVelocityErrorKmS !== null &&
-    star.radialVelocityErrorKmS > 0 &&
-    star.rvAmplitudeRobustKmS / star.radialVelocityErrorKmS > 5.0 &&
-    star.rvAmplitudeRobustKmS < 25
-  ) {
+  } else if (isRvScatterHit && star.rvAmplitudeRobustKmS !== null) {
     primaryClass = 'rv_astrometric_planet';
     method = 'rv_nss_orbit';
     dspScore = Math.min(82, 48 + star.rvAmplitudeRobustKmS * 1.4);
     summaryHypothesis = `Elevated Gaia radial-velocity variability (robust amplitude ${star.rvAmplitudeRobustKmS.toFixed(2)} km/s) suggesting an unseen orbiting companion.`;
+  } else if (isEbHit) {
+    primaryClass = 'eclipsing_binary';
+    orbitalPeriodDays = bls.bestPeriod;
+    estRpEarth = transitRpEarth;
+    method = 'transit_bls';
+    dspScore = 24;
+    summaryHypothesis = `Filtered ordinary eclipsing binary (P = ${bls.bestPeriod?.toFixed(3)} d, depth ${(bls.bestDepth * 100).toFixed(2)}%).`;
   } else {
     dspScore = Math.max(
       8,
       Math.min(48, bls.bestSnr * 5 + dipper.dipScore * 0.25 + spectral.spectralAnomalyScore * 0.25)
     );
+  }
+
+  // Boost score & enrich summary if star exhibits multiple simultaneous phenomena (e.g., planet inside a triple system!)
+  if (detectedCategories.length >= 2) {
+    dspScore = Math.min(99, dspScore + Math.min(10, (detectedCategories.length - 1) * 5));
+    if (isMultipleSystemHit && primaryClass !== 'multiple_system') {
+      summaryHypothesis = `${summaryHypothesis} Also part of a ${multipleSystem.multiplicityLabel} (${multipleSystem.multiplicityOrder}-star) system.`;
+    }
+  }
+  if (multipleSystem.champagneAlert) {
+    dspScore = 99.5;
   }
 
   // Kepler's 3rd Law semi-major axis & equilibrium temperature
@@ -1091,9 +1235,11 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     dipAsymmetryIndex: dipper.asymmetryIndex,
     binaryVetting,
     spectralAnalysis: spectral,
+    multipleSystem,
     physicalEstimates,
     dspAnomalyScore: Number(dspScore.toFixed(2)),
     primaryClass,
+    detectedCategories,
     summaryHypothesis,
     featureVector,
   };

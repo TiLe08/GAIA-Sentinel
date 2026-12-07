@@ -1,24 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BenchmarkView } from './components/BenchmarkView.tsx';
 import { DiscoveriesView } from './components/DiscoveriesView.tsx';
+import { GuideView } from './components/GuideView.tsx';
 import { InspectorView } from './components/InspectorView.tsx';
 import { MlTrainerView } from './components/MlTrainerView.tsx';
 import { ScannerView } from './components/ScannerView.tsx';
 import { api, type DashboardStats, type JobCheckpointRow } from './lib/api.ts';
 import type { ScanJobRecord, ScanStreamEvent } from './shared/types.ts';
 
-type WorkspaceTab = 'scanner' | 'discoveries' | 'inspector' | 'ml' | 'benchmark';
+type WorkspaceTab = 'scanner' | 'discoveries' | 'inspector' | 'calibration' | 'guide';
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'scanner', label: 'Scanner' },
   { id: 'discoveries', label: 'Discoveries' },
   { id: 'inspector', label: 'Inspector' },
-  { id: 'ml', label: 'ML Trainer' },
-  { id: 'benchmark', label: 'Benchmark' },
+  { id: 'calibration', label: 'Calibration' },
+  { id: 'guide', label: 'Guide' },
 ];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('scanner');
+  const [calibrationSubTab, setCalibrationSubTab] = useState<'benchmark' | 'ml'>('benchmark');
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [jobs, setJobs] = useState<ScanJobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -98,13 +100,20 @@ export default function App() {
       return;
     }
 
-    // No job exists yet: spin up a default live Gaia DR3 planetary transit batch scan
+    // No job exists yet: spin up a default live Gaia DR3 All-in-One Multi-Target Sweep
     const { job } = await api.createScan({
-      name: 'Gaia DR3 Transit Stream',
+      name: 'Gaia DR3 All-in-One Multi-Target Sweep',
       release: 'gaiadr3',
-      cohort: 'planetary_transit',
+      cohort: 'multi_sweep',
       batchSize: 6,
-      maxStars: 18,
+      maxStars: 24,
+      channels: {
+        photometry: true,
+        rvAndOrbits: true,
+        spectra: true,
+        compactBinaries: true,
+        multipleSystems: true,
+      },
     });
     const { job: started } = await api.startScan(job.id);
     setActiveJobId(started.id);
@@ -187,7 +196,10 @@ export default function App() {
               if (activeJobId) void refreshActiveJob(activeJobId);
             }}
             onNavigateDiscoveries={() => setActiveTab('discoveries')}
-            onNavigateBenchmark={() => setActiveTab('benchmark')}
+            onNavigateBenchmark={() => {
+              setCalibrationSubTab('benchmark');
+              setActiveTab('calibration');
+            }}
           />
         )}
 
@@ -207,14 +219,55 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'ml' && (
-          <MlTrainerView onModelsUpdated={() => void refreshGlobalState()} />
+        {activeTab === 'calibration' && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between border-b border-[#1C2633] pb-3">
+              <div className="inline-flex border border-[#1C2633] bg-[#0B1016] p-1">
+                <button
+                  onClick={() => setCalibrationSubTab('benchmark')}
+                  className={`px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                    calibrationSubTab === 'benchmark'
+                      ? 'bg-emerald-600 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  Ground-Truth Benchmark
+                </button>
+                <button
+                  onClick={() => setCalibrationSubTab('ml')}
+                  className={`px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                    calibrationSubTab === 'ml'
+                      ? 'bg-emerald-600 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  Neural ML Trainer
+                </button>
+              </div>
+              <span className="font-mono text-xs text-slate-400">
+                Live ESA Gaia DR3 Calibration & Model Training
+              </span>
+            </div>
+
+            {calibrationSubTab === 'benchmark' ? (
+              <BenchmarkView
+                onInspectCandidate={handleInspectCandidate}
+                onBenchmarkCompleted={() => void refreshGlobalState()}
+              />
+            ) : (
+              <MlTrainerView onModelsUpdated={() => void refreshGlobalState()} />
+            )}
+          </div>
         )}
 
-        {activeTab === 'benchmark' && (
-          <BenchmarkView
-            onInspectCandidate={handleInspectCandidate}
-            onBenchmarkCompleted={() => void refreshGlobalState()}
+        {activeTab === 'guide' && (
+          <GuideView
+            onNavigateScanner={() => setActiveTab('scanner')}
+            onNavigateDiscoveries={() => setActiveTab('discoveries')}
+            onNavigateCalibration={() => {
+              setCalibrationSubTab('benchmark');
+              setActiveTab('calibration');
+            }}
           />
         )}
       </main>

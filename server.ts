@@ -32,8 +32,9 @@ import { scanOrchestrator } from './src/server/scanManager.ts';
 import type { ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
 
 function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
-  const cohortRaw = String(body.cohort ?? 'planetary_transit');
+  const cohortRaw = String(body.cohort ?? 'multi_sweep');
   const allowedCohorts = [
+    'multi_sweep',
     'planetary_transit',
     'nss_orbits',
     'sky_cone',
@@ -43,7 +44,7 @@ function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
   ] as const;
   const cohort = (allowedCohorts as readonly string[]).includes(cohortRaw)
     ? (cohortRaw as ScanConfig['cohort'])
-    : 'planetary_transit';
+    : 'multi_sweep';
 
   const customIdsRaw = Array.isArray(body.customSourceIds)
     ? body.customSourceIds.map((v) => String(v).trim()).filter(Boolean)
@@ -87,6 +88,7 @@ function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
       rvAndOrbits: channelsObj.rvAndOrbits !== false,
       spectra: channelsObj.spectra !== false,
       compactBinaries: channelsObj.compactBinaries !== false,
+      multipleSystems: channelsObj.multipleSystems !== false,
     },
     autoGeminiTopScore: Boolean(body.autoGeminiTopScore),
   };
@@ -194,11 +196,15 @@ async function startServer() {
   // --- Curated Discoveries & Candidate Inspector ---
   app.get('/api/candidates', (req, res) => {
     const minScoreParam = req.query.minScore ? Number(req.query.minScore) : undefined;
+    const minMultParam = req.query.minMultiplicity ? Number(req.query.minMultiplicity) : undefined;
+    const multiHitOnly = req.query.multiHitOnly === 'true' || req.query.multiHitOnly === '1';
     const candidates = listCandidates({
       primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
       noveltyStatus: req.query.noveltyStatus ? String(req.query.noveltyStatus) : undefined,
       triageStatus: req.query.triageStatus ? String(req.query.triageStatus) : undefined,
       minScore: minScoreParam,
+      minMultiplicity: minMultParam,
+      multiHitOnly,
       search: req.query.search ? String(req.query.search) : undefined,
       sortBy: req.query.sortBy ? String(req.query.sortBy) : 'score',
       limit: req.query.limit ? Number(req.query.limit) : 250,
@@ -212,6 +218,8 @@ async function startServer() {
       primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
       noveltyStatus: req.query.noveltyStatus ? String(req.query.noveltyStatus) : undefined,
       triageStatus: req.query.triageStatus ? String(req.query.triageStatus) : undefined,
+      minMultiplicity: req.query.minMultiplicity ? Number(req.query.minMultiplicity) : undefined,
+      multiHitOnly: req.query.multiHitOnly === 'true' || req.query.multiHitOnly === '1',
       limit: 1000,
     });
 
@@ -227,6 +235,9 @@ async function startServer() {
       'sourceId',
       'release',
       'primaryClass',
+      'detectedCategories',
+      'multiplicityOrder',
+      'multiplicityLabel',
       'noveltyStatus',
       'triageStatus',
       'combinedScore',
@@ -317,6 +328,7 @@ async function startServer() {
         rvAndOrbits: true,
         spectra: true,
         compactBinaries: true,
+        multipleSystems: true,
       },
     });
     const mlScore = predictWithActiveModel(dsp.featureVector);

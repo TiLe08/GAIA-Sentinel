@@ -10,6 +10,8 @@ interface DiscoveriesViewProps {
 
 const CLASS_FILTERS = [
   { id: 'all', label: 'All Classes' },
+  { id: 'planets_all', label: 'Possible Planets' },
+  { id: 'multiple_system', label: 'Multiple Systems (3+★)' },
   { id: 'transit_planet', label: 'Transit Planet' },
   { id: 'rv_astrometric_planet', label: 'RV / Astrometric' },
   { id: 'compact_binary', label: 'Compact Binary' },
@@ -29,6 +31,8 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
   const [primaryClass, setPrimaryClass] = useState('all');
   const [noveltyStatus, setNoveltyStatus] = useState('all');
   const [triageStatus, setTriageStatus] = useState('all');
+  const [minMultiplicity, setMinMultiplicity] = useState(1);
+  const [multiHitOnly, setMultiHitOnly] = useState(false);
   const [minScore, setMinScore] = useState(0);
   const [sortBy, setSortBy] = useState('score');
   const [search, setSearch] = useState('');
@@ -41,6 +45,8 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
         primaryClass,
         noveltyStatus,
         triageStatus,
+        minMultiplicity: minMultiplicity > 1 ? minMultiplicity : undefined,
+        multiHitOnly,
         minScore,
         sortBy,
         search,
@@ -51,7 +57,7 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [primaryClass, noveltyStatus, triageStatus, minScore, sortBy, search]);
+  }, [primaryClass, noveltyStatus, triageStatus, minMultiplicity, multiHitOnly, minScore, sortBy, search]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -75,6 +81,8 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
     if (primaryClass !== 'all') qs.set('primaryClass', primaryClass);
     if (noveltyStatus !== 'all') qs.set('noveltyStatus', noveltyStatus);
     if (triageStatus !== 'all') qs.set('triageStatus', triageStatus);
+    if (minMultiplicity > 1) qs.set('minMultiplicity', String(minMultiplicity));
+    if (multiHitOnly) qs.set('multiHitOnly', 'true');
     return `/api/candidates/export?${qs.toString()}`;
   };
 
@@ -85,10 +93,10 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1C2633] pb-4">
           <div>
             <h2 className="font-display text-lg font-semibold text-slate-100">
-              Curated Anomaly & Exoplanet Discoveries
+              Curated Anomaly, Exoplanet & Multiple-System Discoveries
             </h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              Ranked multi-modal candidates cross-matched against the NASA Exoplanet Archive.
+              Sort and slice multi-category targets across planets, hierarchical N-tuple systems, compact binaries, dust dippers, and spectral anomalies.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -111,7 +119,7 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
           </div>
         </div>
 
-        {/* Interactive Class Filter Tabs */}
+        {/* Interactive Category Filter Buttons */}
         <div className="mt-4 flex flex-wrap items-center gap-1.5">
           {CLASS_FILTERS.map((f) => (
             <button
@@ -126,17 +134,27 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
               {f.label}
             </button>
           ))}
+          <button
+            onClick={() => setMultiHitOnly((v) => !v)}
+            className={`px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              multiHitOnly
+                ? 'bg-amber-500 text-slate-950 font-semibold'
+                : 'border border-[#1C2633] bg-[#070B10] text-amber-300 hover:border-amber-500/60'
+            }`}
+          >
+            Multi-Hit Only (2+ Flags)
+          </button>
         </div>
 
-        {/* Search, Novelty, Triage, Score & Sort Controls */}
-        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-5">
+        {/* Search, Novelty, Multiplicity, Triage & Sort Controls */}
+        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-6">
           <div className="relative md:col-span-2">
             <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search Gaia source_id, NASA planet, or hypothesis..."
+              placeholder="Search Gaia source_id, NASA planet, Triple/Octuple, or hypothesis..."
               className="w-full border border-[#1C2633] bg-[#05070A] py-2 pl-8 pr-3 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -153,6 +171,19 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
           </select>
 
           <select
+            value={minMultiplicity}
+            onChange={(e) => setMinMultiplicity(Number(e.target.value))}
+            className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+          >
+            <option value={1}>Multiplicity: Any (1+★)</option>
+            <option value={2}>Binary+ (2+★)</option>
+            <option value={3}>Triple+ (3+★)</option>
+            <option value={4}>Quadruple+ (4+★)</option>
+            <option value={5}>Quintuple+ (5+★)</option>
+            <option value={8}>Octuple+ (8+★ Champagne!)</option>
+          </select>
+
+          <select
             value={triageStatus}
             onChange={(e) => setTriageStatus(e.target.value)}
             className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
@@ -163,18 +194,18 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
             <option value="dismissed">Dismissed</option>
           </select>
 
-          <div className="flex items-center gap-2">
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="score">Sort: Combined Score</option>
-              <option value="snr">Sort: BLS SNR</option>
-              <option value="period">Sort: Orbital Period</option>
-              <option value="newest">Sort: Most Recent</option>
-            </select>
-          </div>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+          >
+            <option value="score">Sort: Combined Score</option>
+            <option value="planets_first">Sort: Possible Planets First</option>
+            <option value="multiplicity">Sort: Highest Multiplicity (N★)</option>
+            <option value="snr">Sort: BLS SNR</option>
+            <option value="period">Sort: Orbital Period</option>
+            <option value="newest">Sort: Most Recent</option>
+          </select>
         </div>
 
         <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
@@ -210,145 +241,159 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
           <div className="p-10 text-center">
             <p className="text-sm text-slate-300">No candidates match the active filter criteria.</p>
             <p className="mt-1 text-xs text-slate-500">
-              Run a Batch Scan or Ground-Truth Benchmark to populate live ESA Gaia targets.
+              Run an All-in-One Multi-Target Sweep or Ground-Truth Benchmark to populate live ESA Gaia targets.
             </p>
           </div>
         ) : (
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#1C2633] bg-[#070B10] font-mono text-[11px] text-slate-400">
               <tr>
-                <th className="px-4 py-3">Gaia Source & Classification</th>
+                <th className="px-4 py-3">Gaia Source & Detected Categories</th>
                 <th className="px-3 py-3 text-right">Score / ML</th>
-                <th className="px-3 py-3 text-right">Period (d)</th>
+                <th className="px-3 py-3 text-right">Multiplicity</th>
+                <th className="px-3 py-3 text-right">Period / SNR</th>
                 <th className="px-3 py-3 text-right">Rp (R⊕) / M2 (M☉)</th>
-                <th className="px-3 py-3 text-right">G Mag / Dist</th>
                 <th className="px-3 py-3">NASA Cross-Match</th>
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#161E29]">
-              {candidates.map((c) => (
-                <tr
-                  key={c.id}
-                  className="transition-colors hover:bg-[#101720]"
-                >
-                  <td className="max-w-md px-4 py-3">
-                    <button
-                      onClick={() => onInspectCandidate(c.id)}
-                      className="font-mono text-xs font-semibold tabular-nums text-slate-100 hover:text-emerald-400"
-                    >
-                      Gaia {c.release.toUpperCase()} {c.sourceId}
-                    </button>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <span className={`font-medium ${classToneText(c.primaryClass)}`}>
-                        {formatClassLabel(c.primaryClass)}
-                      </span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span
-                        className={
-                          c.noveltyStatus === 'known_planet'
-                            ? 'text-emerald-300'
-                            : c.noveltyStatus === 'known_binary'
-                              ? 'text-rose-300'
-                              : 'text-amber-300'
-                        }
-                      >
-                        {formatNoveltyLabel(c.noveltyStatus)}
-                      </span>
-                      {c.hasGeminiReview && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span className="text-slate-300">Gemini Reviewed</span>
-                        </>
-                      )}
-                      {c.triageStatus !== 'unreviewed' && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span className="text-slate-400 capitalize">{c.triageStatus}</span>
-                        </>
-                      )}
-                    </div>
-                    <p className="mt-1 line-clamp-1 text-[11px] text-slate-400">{c.summaryHypothesis}</p>
-                  </td>
-
-                  <td className="px-3 py-3 text-right font-mono tabular-nums">
-                    <div className="text-sm font-semibold text-slate-100">{c.combinedScore.toFixed(1)}</div>
-                    <div className="text-[11px] text-slate-500">
-                      DSP {c.dspScore.toFixed(0)} · ML {c.mlScore !== null ? `${(c.mlScore * 100).toFixed(0)}%` : '—'}
-                    </div>
-                  </td>
-
-                  <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-200">
-                    <div>{fmt(c.orbitalPeriodDays, 4)}</div>
-                    <div className="text-[11px] text-slate-500">SNR {c.blsSnr.toFixed(1)}</div>
-                  </td>
-
-                  <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-200">
-                    {c.companionMinMassSolar !== null ? (
-                      <span className="text-amber-400">{c.companionMinMassSolar.toFixed(3)} M☉</span>
-                    ) : (
-                      <span>{fmt(c.planetRadiusEarth, 2, ' R⊕')}</span>
-                    )}
-                    <div className="text-[11px] text-slate-500">
-                      {c.transitDepthPpm ? `${c.transitDepthPpm.toLocaleString()} ppm` : 'Non-transit'}
-                    </div>
-                  </td>
-
-                  <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-300">
-                    <div>{fmt(c.photGMeanMag, 2, ' mag')}</div>
-                    <div className="text-[11px] text-slate-500">{fmt(c.distancePc, 1, ' pc')}</div>
-                  </td>
-
-                  <td className="px-3 py-3">
-                    {c.nasaPlanetName ? (
-                      <div>
-                        <div className="font-medium text-emerald-400">{c.nasaPlanetName}</div>
-                        <div className="text-[11px] text-slate-400">{c.nasaDiscoveryMethod ?? 'Confirmed'}</div>
-                      </div>
-                    ) : (
-                      <span className="text-[11px] text-slate-500">No NASA pscomppars match</span>
-                    )}
-                  </td>
-
-                  <td className="px-4 py-3 text-right">
-                    <div className="inline-flex items-center gap-1.5">
+              {candidates.map((c) => {
+                const extraCats = (c.detectedCategories ?? []).filter((cat) => cat !== c.primaryClass);
+                return (
+                  <tr key={c.id} className="transition-colors hover:bg-[#101720]">
+                    <td className="max-w-md px-4 py-3">
                       <button
                         onClick={() => onInspectCandidate(c.id)}
-                        className="inline-flex items-center gap-1 border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                        className="font-mono text-xs font-semibold tabular-nums text-slate-100 hover:text-emerald-400"
                       >
-                        <Eye className="h-3 w-3" />
-                        <span>Inspect</span>
+                        Gaia {c.release.toUpperCase()} {c.sourceId}
                       </button>
-                      <button
-                        onClick={() =>
-                          handleSetTriage(c.id, c.triageStatus === 'watchlist' ? 'unreviewed' : 'watchlist')
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className={`font-medium ${classToneText(c.primaryClass)}`}>
+                          {formatClassLabel(c.primaryClass)}
+                        </span>
+                        {extraCats.map((ec) => (
+                          <React.Fragment key={ec}>
+                            <span className="text-slate-600" aria-hidden="true">+</span>
+                            <span className={classToneText(ec)}>{formatClassLabel(ec)}</span>
+                          </React.Fragment>
+                        ))}
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span
+                          className={
+                            c.noveltyStatus === 'known_planet'
+                              ? 'text-emerald-300'
+                              : c.noveltyStatus === 'known_binary'
+                                ? 'text-rose-300'
+                                : 'text-amber-300'
+                          }
+                        >
+                          {formatNoveltyLabel(c.noveltyStatus)}
+                        </span>
+                        {c.hasGeminiReview && (
+                          <>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="text-slate-300">Gemini Reviewed</span>
+                          </>
+                        )}
+                      </div>
+                      <p className="mt-1 line-clamp-1 text-[11px] text-slate-400">{c.summaryHypothesis}</p>
+                    </td>
+
+                    <td className="px-3 py-3 text-right font-mono tabular-nums">
+                      <div className="text-sm font-semibold text-slate-100">{c.combinedScore.toFixed(1)}</div>
+                      <div className="text-[11px] text-slate-500">
+                        DSP {c.dspScore.toFixed(0)} · ML {c.mlScore !== null ? `${(c.mlScore * 100).toFixed(0)}%` : '—'}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3 text-right font-mono tabular-nums">
+                      <div
+                        className={
+                          c.multiplicityOrder >= 8
+                            ? 'font-bold text-amber-300'
+                            : c.multiplicityOrder >= 3
+                              ? 'font-semibold text-amber-400'
+                              : c.multiplicityOrder === 2
+                                ? 'text-slate-200'
+                                : 'text-slate-500'
                         }
-                        title="Toggle Watchlist"
-                        className={`border p-1.5 transition-colors ${
-                          c.triageStatus === 'watchlist'
-                            ? 'border-amber-500/70 bg-amber-500/15 text-amber-400'
-                            : 'border-[#1C2633] bg-[#070B10] text-slate-400 hover:text-amber-400'
-                        }`}
                       >
-                        <Bookmark className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() =>
-                          handleSetTriage(c.id, c.triageStatus === 'dismissed' ? 'unreviewed' : 'dismissed')
-                        }
-                        title="Toggle Dismissed"
-                        className={`border p-1.5 transition-colors ${
-                          c.triageStatus === 'dismissed'
-                            ? 'border-rose-500/70 bg-rose-500/15 text-rose-400'
-                            : 'border-[#1C2633] bg-[#070B10] text-slate-400 hover:text-rose-400'
-                        }`}
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        {c.multiplicityLabel}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {c.multiplicityOrder}★ · {fmt(c.distancePc, 0, ' pc')}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-200">
+                      <div>{fmt(c.orbitalPeriodDays, 4, ' d')}</div>
+                      <div className="text-[11px] text-slate-500">SNR {c.blsSnr.toFixed(1)}</div>
+                    </td>
+
+                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-200">
+                      {c.companionMinMassSolar !== null ? (
+                        <span className="text-amber-400">{c.companionMinMassSolar.toFixed(3)} M☉</span>
+                      ) : (
+                        <span>{fmt(c.planetRadiusEarth, 2, ' R⊕')}</span>
+                      )}
+                      <div className="text-[11px] text-slate-500">
+                        {c.transitDepthPpm ? `${c.transitDepthPpm.toLocaleString()} ppm` : fmt(c.photGMeanMag, 2, ' mag')}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3">
+                      {c.nasaPlanetName ? (
+                        <div>
+                          <div className="font-medium text-emerald-400">{c.nasaPlanetName}</div>
+                          <div className="text-[11px] text-slate-400">{c.nasaDiscoveryMethod ?? 'Confirmed'}</div>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-500">Uncataloged</span>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          onClick={() => onInspectCandidate(c.id)}
+                          className="inline-flex items-center gap-1 border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                        >
+                          <Eye className="h-3 w-3" />
+                          <span>Inspect</span>
+                        </button>
+                        <button
+                          onClick={() =>
+                            handleSetTriage(c.id, c.triageStatus === 'watchlist' ? 'unreviewed' : 'watchlist')
+                          }
+                          title="Toggle Watchlist"
+                          className={`border p-1.5 transition-colors ${
+                            c.triageStatus === 'watchlist'
+                              ? 'border-amber-500/70 bg-amber-500/15 text-amber-400'
+                              : 'border-[#1C2633] bg-[#070B10] text-slate-400 hover:text-amber-400'
+                          }`}
+                        >
+                          <Bookmark className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          onClick={() =>
+                            handleSetTriage(c.id, c.triageStatus === 'dismissed' ? 'unreviewed' : 'dismissed')
+                          }
+                          title="Toggle Dismissed"
+                          className={`border p-1.5 transition-colors ${
+                            c.triageStatus === 'dismissed'
+                              ? 'border-rose-500/70 bg-rose-500/15 text-rose-400'
+                              : 'border-[#1C2633] bg-[#070B10] text-slate-400 hover:text-rose-400'
+                          }`}
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

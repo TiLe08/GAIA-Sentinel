@@ -1,8 +1,20 @@
-import React, { useEffect, useState } from 'react';
-import { RefreshCw, Save, Sparkles, PlusCircle, Bookmark, XCircle } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  RefreshCw,
+  Save,
+  Sparkles,
+  PlusCircle,
+  Bookmark,
+  XCircle,
+  FileText,
+  Image as ImageIcon,
+  Film,
+} from 'lucide-react';
 import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
+import { exportCandidatePdf, exportSystemGif, exportTwitterJpeg } from '../lib/exportStudio.ts';
 import type { CandidateDetail, CandidateSummary } from '../shared/types.ts';
 import { LightCurvePlot, SpectrumPlot } from './ScientificPlots.tsx';
+import { SystemPreview3D, type SystemPreview3DHandle } from './SystemPreview3D.tsx';
 
 interface InspectorViewProps {
   candidateId: number | null;
@@ -17,6 +29,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   onNavigateDiscoveries,
   onStatsChanged,
 }) => {
+  const preview3dRef = useRef<SystemPreview3DHandle | null>(null);
+
   const [recentList, setRecentList] = useState<CandidateSummary[]>([]);
   const [detail, setDetail] = useState<CandidateDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -32,12 +46,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [blsMaxP, setBlsMaxP] = useState(20);
   const [reanalyzing, setReanalyzing] = useState(false);
 
-  // Notes, ML labeling & Gemini AI review
+  // Notes, ML labeling, Exports & Gemini AI review
   const [notes, setNotes] = useState('');
   const [savingNotes, setSavingNotes] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [exportingMode, setExportingMode] = useState<'pdf' | 'jpeg' | 'gif' | null>(null);
+  const [gifProgress, setGifProgress] = useState(0);
 
   useEffect(() => {
     void api.listCandidates({ limit: 50 }).then(({ candidates }) => {
@@ -81,7 +97,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         blsMaxPeriodDays: blsMaxP,
       });
       setDetail(candidate);
-      setStatusNotice('Re-computed detrending, BLS periodogram, and binary vetting.');
+      setStatusNotice('Re-computed detrending, BLS periodogram, multiplicity, and binary vetting.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Re-analysis failed');
     } finally {
@@ -133,11 +149,59 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     );
   };
 
+  const handleExportPdf = async () => {
+    if (!detail) return;
+    setExportingMode('pdf');
+    setError(null);
+    try {
+      await exportCandidatePdf(detail, () => preview3dRef.current?.capturePngDataUrl(960, 540) ?? null);
+      setStatusNotice(`Exported scientific PDF dossier for Gaia ${detail.sourceId}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'PDF export failed');
+    } finally {
+      setExportingMode(null);
+    }
+  };
+
+  const handleExportTwitterJpeg = async () => {
+    if (!detail) return;
+    setExportingMode('jpeg');
+    setError(null);
+    try {
+      await exportTwitterJpeg(detail, () => preview3dRef.current?.capturePngDataUrl(960, 816) ?? null);
+      setStatusNotice(`Exported 1200×675 Twitter/X discovery JPEG for Gaia ${detail.sourceId}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'JPEG export failed');
+    } finally {
+      setExportingMode(null);
+    }
+  };
+
+  const handleExportGif = async () => {
+    if (!detail || !preview3dRef.current) return;
+    setExportingMode('gif');
+    setGifProgress(0);
+    setError(null);
+    try {
+      await exportSystemGif(
+        detail,
+        (frames, w, h, onProg) => preview3dRef.current!.captureGifFrames(frames, w, h, onProg),
+        (pct) => setGifProgress(pct)
+      );
+      setStatusNotice(`Exported animated 3D orbital GIF for Gaia ${detail.sourceId}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Animated GIF export failed');
+    } finally {
+      setExportingMode(null);
+      setGifProgress(0);
+    }
+  };
+
   if (!candidateId && recentList.length === 0) {
     return (
       <div className="border border-[#1C2633] bg-[#0B1016] p-10 text-center">
         <h2 className="font-display text-lg font-semibold text-slate-100">
-          Multi-Modal Candidate Inspector
+          Multi-Modal Candidate Inspector & 3D Simulator
         </h2>
         <p className="mt-2 text-sm text-slate-400">
           No scanned Gaia stars are in the database yet. Run a Batch Scan or Benchmark Verification first.
@@ -154,9 +218,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Target Switcher & Triage Header */}
+      {/* Target Switcher, Triage & Export Studio Header */}
       <section className="border border-[#1C2633] bg-[#0B1016] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-3">
               <h2 className="font-display text-xl font-bold text-slate-100">
@@ -170,7 +234,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 >
                   {recentList.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.sourceId} · {formatClassLabel(c.primaryClass)} ({c.combinedScore.toFixed(0)})
+                      {c.sourceId} · {formatClassLabel(c.primaryClass)} · {c.multiplicityLabel} ({c.combinedScore.toFixed(0)})
                     </option>
                   ))}
                 </select>
@@ -181,6 +245,18 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
                 <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
                   {formatClassLabel(detail.primaryClass)}
+                </span>
+                {detail.detectedCategories
+                  .filter((cat) => cat !== detail.primaryClass)
+                  .map((cat) => (
+                    <React.Fragment key={cat}>
+                      <span aria-hidden="true">+</span>
+                      <span className={classToneText(cat)}>{formatClassLabel(cat)}</span>
+                    </React.Fragment>
+                  ))}
+                <span aria-hidden="true">·</span>
+                <span className={detail.multiplicityOrder >= 3 ? 'font-semibold text-amber-400' : 'text-slate-300'}>
+                  {detail.multiplicityLabel} ({detail.multiplicityOrder}★)
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className={detail.noveltyStatus === 'known_planet' ? 'text-emerald-300' : 'text-amber-300'}>
@@ -201,8 +277,42 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           {detail && (
             <div className="flex flex-wrap items-center gap-2">
               <button
+                onClick={handleExportPdf}
+                disabled={exportingMode !== null}
+                className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Export PDF'}</span>
+              </button>
+              <button
+                onClick={handleExportTwitterJpeg}
+                disabled={exportingMode !== null}
+                className="inline-flex items-center gap-1.5 border border-amber-500/60 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+                <span>{exportingMode === 'jpeg' ? 'Rendering Card...' : 'Twitter JPEG'}</span>
+              </button>
+              <button
+                onClick={handleExportGif}
+                disabled={exportingMode !== null}
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-500/60 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Film className="h-3.5 w-3.5 text-emerald-400" />
+                <span>
+                  {exportingMode === 'gif' ? `Encoding GIF (${gifProgress}%)...` : 'System GIF'}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Secondary Triage & Neural Labeling Row */}
+        {detail && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1C2633] pt-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
                 onClick={() => handleTriage(detail.triageStatus === 'watchlist' ? 'unreviewed' : 'watchlist')}
-                className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   detail.triageStatus === 'watchlist'
                     ? 'border-amber-500 bg-amber-500/15 text-amber-300'
                     : 'border-[#1C2633] bg-[#111822] text-slate-200 hover:border-amber-500/60'
@@ -213,7 +323,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </button>
               <button
                 onClick={() => handleTriage(detail.triageStatus === 'dismissed' ? 'unreviewed' : 'dismissed')}
-                className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   detail.triageStatus === 'dismissed'
                     ? 'border-rose-500 bg-rose-500/15 text-rose-300'
                     : 'border-[#1C2633] bg-[#111822] text-slate-200 hover:border-rose-500/60'
@@ -224,21 +334,26 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </button>
               <button
                 onClick={() => handleAddToMl('planet_or_exotic')}
-                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs text-emerald-300 hover:border-emerald-500/60 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2.5 py-1 text-xs text-emerald-300 hover:border-emerald-500/60 whitespace-nowrap shrink-0"
               >
                 <PlusCircle className="h-3.5 w-3.5" />
-                <span>Label Positive</span>
+                <span>Label Positive (ML)</span>
               </button>
               <button
                 onClick={() => handleAddToMl('false_positive_or_quiet')}
-                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-500 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2.5 py-1 text-xs text-slate-300 hover:border-slate-500 whitespace-nowrap shrink-0"
               >
                 <PlusCircle className="h-3.5 w-3.5" />
-                <span>Label False Positive</span>
+                <span>Label False Positive (ML)</span>
               </button>
             </div>
-          )}
-        </div>
+            <span className="font-mono text-[11px] tabular-nums text-slate-400">
+              Combined Score: <strong className="text-slate-100">{detail.combinedScore.toFixed(1)}</strong> · DSP{' '}
+              {detail.dspScore.toFixed(1)} · ML{' '}
+              {detail.mlScore !== null ? `${(detail.mlScore * 100).toFixed(1)}%` : '—'}
+            </span>
+          </div>
+        )}
 
         {statusNotice && (
           <p className="mt-3 border-t border-[#1C2633] pt-2 text-xs text-emerald-400">{statusNotice}</p>
@@ -248,12 +363,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
       {loading || !detail ? (
         <div className="border border-[#1C2633] bg-[#0B1016] p-12 text-center font-mono text-xs text-slate-400">
-          Loading multi-modal Gaia photometry, spectra, and orbital telemetry...
+          Loading multi-modal Gaia photometry, spectra, companions, and 3D orbital telemetry...
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1fr_390px]">
-          {/* Left Stage: Interactive Photometry + Spectra Plots */}
+          {/* Left Stage: 3D System Simulator + Interactive Photometry + Spectra + Gemini Dossier */}
           <div className="space-y-6">
+            {/* Procedural 3D System Preview */}
+            <SystemPreview3D ref={preview3dRef} detail={detail} />
+
             {/* Photometry & Periodogram Panel */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-5">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -446,7 +564,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     Gemini Astrophysical Triage Dossier
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    Multi-modal synthesis of light curve, orbit, spectral residuals, and NASA catalog context.
+                    Multi-modal synthesis of light curve, orbit, companion hierarchy, spectral residuals, and NASA catalog context.
                   </p>
                 </div>
                 <button
@@ -527,8 +645,56 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             </section>
           </div>
 
-          {/* Right Column: Physical Estimates, Binary Vetting, NASA Match & Notes */}
+          {/* Right Column: Multiple-System Hierarchy, Physical Estimates, Binary Vetting, NASA Match & Notes */}
           <aside className="space-y-6">
+            {/* Hierarchical Multiple-Star Architecture */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+              <div className="mb-3 flex items-center justify-between border-b border-[#1C2633] pb-2">
+                <h3 className="font-display text-sm font-semibold text-slate-100">
+                  System Multiplicity & Companions
+                </h3>
+                <span
+                  className={`font-mono text-xs font-semibold ${
+                    detail.dsp.multipleSystem.champagneAlert
+                      ? 'text-amber-300'
+                      : detail.multiplicityOrder >= 3
+                        ? 'text-amber-400'
+                        : 'text-slate-300'
+                  }`}
+                >
+                  {detail.dsp.multipleSystem.multiplicityLabel} ({detail.dsp.multipleSystem.multiplicityOrder}★)
+                </span>
+              </div>
+
+              {detail.dsp.multipleSystem.champagneAlert && (
+                <div className="mb-3 border border-amber-400/70 bg-amber-500/15 p-2.5 text-xs font-semibold text-amber-300">
+                  CHAMPAGNE ALERT: {detail.dsp.multipleSystem.multiplicityOrder}-star hierarchical system detected!
+                </div>
+              )}
+
+              <p className="text-xs leading-relaxed text-slate-300">
+                {detail.dsp.multipleSystem.summary}
+              </p>
+
+              {detail.dsp.multipleSystem.resolvedCompanions.length > 0 && (
+                <div className="mt-3 max-h-48 divide-y divide-[#161E29] overflow-y-auto border-t border-[#1C2633] pt-2 font-mono text-[11px] tabular-nums">
+                  {detail.dsp.multipleSystem.resolvedCompanions.map((comp) => (
+                    <div key={comp.sourceId} className="py-1.5">
+                      <div className="flex items-center justify-between text-slate-200">
+                        <span className="font-semibold">{comp.label}</span>
+                        <span className="text-amber-400">{comp.projectedSepAu.toLocaleString()} AU</span>
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-400">
+                        {comp.componentType === 'resolved_comoving'
+                          ? `Gaia ${comp.sourceId} · ${comp.separationArcsec}" · Δμ ${comp.pmDiffMasYr} mas/yr · Teff ${fmt(comp.teffK, 0, ' K')}`
+                          : `${comp.componentType.replace(/_/g, ' ')} · M ~ ${fmt(comp.massSolar, 2, ' M☉')}`}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
             {/* Derived Physical Estimates */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-4">
               <h3 className="mb-3 border-b border-[#1C2633] pb-2 font-display text-sm font-semibold text-slate-100">

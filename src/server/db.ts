@@ -1,7 +1,8 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
 import type {
+  AnomalyClass,
   BenchmarkRunRecord,
   CandidateDetail,
   CandidateSummary,
@@ -11,6 +12,7 @@ import type {
   MlModelMetrics,
   MlModelRecord,
   MlTrainingSampleRecord,
+  MultipleSystemAnalysis,
   NasaExoplanetMatch,
   ScanConfig,
   ScanJobRecord,
@@ -27,10 +29,13 @@ if (!DB_PATH.startsWith(DATA_DIR + path.sep)) {
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 5000');
+// Uses Node's built-in node:sqlite (zero native C++ compilation — compatible with Node 22.13+ through 26+ on Windows)
+export const db = new DatabaseSync(DB_PATH);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+`);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS scan_jobs (
@@ -79,6 +84,9 @@ db.exec(`
     job_id TEXT NOT NULL,
     release TEXT NOT NULL,
     primary_class TEXT NOT NULL,
+    detected_categories_json TEXT NOT NULL DEFAULT '[]',
+    multiplicity_order INTEGER NOT NULL DEFAULT 1,
+    multiplicity_label TEXT NOT NULL DEFAULT 'Single',
     novelty_status TEXT NOT NULL,
     triage_status TEXT NOT NULL DEFAULT 'unreviewed',
     dsp_score REAL NOT NULL,
@@ -143,8 +151,33 @@ db.exec(`
   );
 `);
 
+// Idempotent schema migration for pre-existing local SQLite databases
+const migrationColumns = [
+  `ALTER TABLE candidates ADD COLUMN detected_categories_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE candidates ADD COLUMN multiplicity_order INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE candidates ADD COLUMN multiplicity_label TEXT NOT NULL DEFAULT 'Single'`,
+];
+for (const sql of migrationColumns) {
+  try {
+    db.exec(sql);
+  } catch {
+    // Column already exists
+  }
+}
+try {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_candidates_multiplicity ON candidates(multiplicity_order DESC)`);
+} catch {
+  // Ignore if index already exists
+}
+
 export function getDatabaseFilePath(): string {
   return DB_PATH;
+}
+
+export function multiplicityLabelFromOrder(order: number): string {
+  if (order >= 8) return order === 8 ? 'Octuple' : `${order}-tuple (Octuple+)`;
+  const labels = ['', 'Single', 'Binary', 'Triple', 'Quadruple', 'Quintuple', 'Sextuple', 'Septuple'];
+  return labels[Math.max(1, Math.min(7, order))] ?? 'Single';
 }
 
 // --- Scan Jobs & Checkpoints ---
@@ -179,9 +212,13 @@ const listCheckpointsStmt = db.prepare(`
 `);
 
 function mapJobRow(row: Record<string, unknown>): ScanJobRecord {
+  const parsedConfig = JSON.parse(String(row.config_json)) as ScanConfig;
+  if (parsedConfig.channels && parsedConfig.channels.multipleSystems === undefined) {
+    parsedConfig.channels.multipleSystems = true;
+  }
   return {
     id: String(row.id),
-    config: JSON.parse(String(row.config_json)) as ScanConfig,
+    config: parsedConfig,
     status: String(row.status) as ScanJobRecord['status'],
     lastSourceId: String(row.last_source_id),
     batchIndex: Number(row.batch_index),
@@ -316,22 +353,27 @@ export function getCachedNasaMatch(sourceId: string): NasaExoplanetMatch | null 
 
 const upsertCandidateStmt = db.prepare(`
   INSERT INTO candidates (
-    source_id, job_id, release, primary_class, novelty_status, triage_status,
+    source_id, job_id, release, primary_class, detected_categories_json,
+    multiplicity_order, multiplicity_label, novelty_status, triage_status,
     dsp_score, ml_score, combined_score, bls_snr, orbital_period_days,
     transit_depth_ppm, planet_radius_earth, companion_min_mass_solar,
     phot_g_mean_mag, teff_k, distance_pc, ra, dec, summary_hypothesis,
     nasa_planet_name, nasa_discovery_method, dsp_json, nasa_json,
     gemini_json, user_notes, created_at, updated_at
   ) VALUES (
-    @source_id, @job_id, @release, @primary_class, @novelty_status, @triage_status,
-    @dsp_score, @ml_score, @combined_score, @bls_snr, @orbital_period_days,
-    @transit_depth_ppm, @planet_radius_earth, @companion_min_mass_solar,
-    @phot_g_mean_mag, @teff_k, @distance_pc, @ra, @dec, @summary_hypothesis,
-    @nasa_planet_name, @nasa_discovery_method, @dsp_json, @nasa_json,
-    @gemini_json, @user_notes, @created_at, @updated_at
+    ?, ?, ?, ?, ?,
+    ?, ?, ?, ?,
+    ?, ?, ?, ?, ?,
+    ?, ?, ?,
+    ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?,
+    ?, ?, ?, ?
   )
   ON CONFLICT(source_id, job_id) DO UPDATE SET
     primary_class = excluded.primary_class,
+    detected_categories_json = excluded.detected_categories_json,
+    multiplicity_order = excluded.multiplicity_order,
+    multiplicity_label = excluded.multiplicity_label,
     novelty_status = excluded.novelty_status,
     dsp_score = excluded.dsp_score,
     ml_score = excluded.ml_score,
@@ -352,27 +394,51 @@ const upsertCandidateStmt = db.prepare(`
 const getCandidateBySourceJobStmt = db.prepare(`SELECT id FROM candidates WHERE source_id = ? AND job_id = ?`);
 const getCandidateByIdStmt = db.prepare(`SELECT * FROM candidates WHERE id = ?`);
 
+function parseDetectedCategories(raw: unknown, fallbackPrimary: AnomalyClass): AnomalyClass[] {
+  try {
+    const parsed = JSON.parse(String(raw ?? '[]'));
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.map((x) => String(x) as AnomalyClass);
+    }
+  } catch {
+    // Fallback below
+  }
+  return fallbackPrimary === 'quiet_star' ? [] : [fallbackPrimary];
+}
+
 function mapCandidateSummary(row: Record<string, unknown>): CandidateSummary {
+  const primaryClass = String(row.primary_class) as AnomalyClass;
+  const multiplicityOrder = Math.max(1, Number(row.multiplicity_order ?? 1));
+  const multiplicityLabel =
+    row.multiplicity_label && String(row.multiplicity_label).length > 0
+      ? String(row.multiplicity_label)
+      : multiplicityLabelFromOrder(multiplicityOrder);
+
   return {
     id: Number(row.id),
     sourceId: String(row.source_id),
     jobId: String(row.job_id),
     release: String(row.release) as CandidateSummary['release'],
-    primaryClass: String(row.primary_class) as CandidateSummary['primaryClass'],
+    primaryClass,
+    detectedCategories: parseDetectedCategories(row.detected_categories_json, primaryClass),
+    multiplicityOrder,
+    multiplicityLabel,
     noveltyStatus: String(row.novelty_status) as CandidateSummary['noveltyStatus'],
     triageStatus: String(row.triage_status) as TriageStatus,
     dspScore: Number(row.dsp_score),
     mlScore: row.ml_score !== null && row.ml_score !== undefined ? Number(row.ml_score) : null,
     combinedScore: Number(row.combined_score),
     blsSnr: Number(row.bls_snr ?? 0),
-    orbitalPeriodDays: row.orbital_period_days !== null ? Number(row.orbital_period_days) : null,
-    transitDepthPpm: row.transit_depth_ppm !== null ? Number(row.transit_depth_ppm) : null,
-    planetRadiusEarth: row.planet_radius_earth !== null ? Number(row.planet_radius_earth) : null,
+    orbitalPeriodDays: row.orbital_period_days !== null && row.orbital_period_days !== undefined ? Number(row.orbital_period_days) : null,
+    transitDepthPpm: row.transit_depth_ppm !== null && row.transit_depth_ppm !== undefined ? Number(row.transit_depth_ppm) : null,
+    planetRadiusEarth: row.planet_radius_earth !== null && row.planet_radius_earth !== undefined ? Number(row.planet_radius_earth) : null,
     companionMinMassSolar:
-      row.companion_min_mass_solar !== null ? Number(row.companion_min_mass_solar) : null,
-    photGMeanMag: row.phot_g_mean_mag !== null ? Number(row.phot_g_mean_mag) : null,
-    teffK: row.teff_k !== null ? Number(row.teff_k) : null,
-    distancePc: row.distance_pc !== null ? Number(row.distance_pc) : null,
+      row.companion_min_mass_solar !== null && row.companion_min_mass_solar !== undefined
+        ? Number(row.companion_min_mass_solar)
+        : null,
+    photGMeanMag: row.phot_g_mean_mag !== null && row.phot_g_mean_mag !== undefined ? Number(row.phot_g_mean_mag) : null,
+    teffK: row.teff_k !== null && row.teff_k !== undefined ? Number(row.teff_k) : null,
+    distancePc: row.distance_pc !== null && row.distance_pc !== undefined ? Number(row.distance_pc) : null,
     ra: Number(row.ra),
     dec: Number(row.dec),
     summaryHypothesis: String(row.summary_hypothesis),
@@ -399,36 +465,43 @@ export function upsertCandidate(params: {
       ? Number((params.dsp.dspAnomalyScore * 0.6 + params.mlScore * 100 * 0.4).toFixed(2))
       : Number(params.dsp.dspAnomalyScore.toFixed(2));
 
-  upsertCandidateStmt.run({
-    source_id: params.star.sourceId,
-    job_id: params.jobId,
-    release: params.star.release,
-    primary_class: params.dsp.primaryClass,
-    novelty_status: params.noveltyStatus,
-    triage_status: 'unreviewed',
-    dsp_score: Number(params.dsp.dspAnomalyScore.toFixed(2)),
-    ml_score: params.mlScore !== null ? Number(params.mlScore.toFixed(4)) : null,
-    combined_score: combinedScore,
-    bls_snr: Number(params.dsp.blsSnr.toFixed(2)),
-    orbital_period_days: params.dsp.physicalEstimates.orbitalPeriodDays,
-    transit_depth_ppm: params.dsp.physicalEstimates.transitDepthPpm,
-    planet_radius_earth: params.dsp.physicalEstimates.planetRadiusEarth,
-    companion_min_mass_solar: params.dsp.physicalEstimates.companionMinMassSolar,
-    phot_g_mean_mag: params.star.photGMeanMag,
-    teff_k: params.star.teffK,
-    distance_pc: params.star.distancePc,
-    ra: params.star.ra,
-    dec: params.star.dec,
-    summary_hypothesis: params.dsp.summaryHypothesis,
-    nasa_planet_name: params.nasaMatch.planetName,
-    nasa_discovery_method: params.nasaMatch.discoveryMethod,
-    dsp_json: JSON.stringify(params.dsp),
-    nasa_json: JSON.stringify(params.nasaMatch),
-    gemini_json: null,
-    user_notes: '',
-    created_at: now,
-    updated_at: now,
-  });
+  const detectedCategories = params.dsp.detectedCategories ?? (params.dsp.primaryClass === 'quiet_star' ? [] : [params.dsp.primaryClass]);
+  const multOrder = params.dsp.multipleSystem?.multiplicityOrder ?? 1;
+  const multLabel = params.dsp.multipleSystem?.multiplicityLabel ?? multiplicityLabelFromOrder(multOrder);
+
+  upsertCandidateStmt.run(
+    params.star.sourceId,
+    params.jobId,
+    params.star.release,
+    params.dsp.primaryClass,
+    JSON.stringify(detectedCategories),
+    multOrder,
+    multLabel,
+    params.noveltyStatus,
+    'unreviewed',
+    Number(params.dsp.dspAnomalyScore.toFixed(2)),
+    params.mlScore !== null ? Number(params.mlScore.toFixed(4)) : null,
+    combinedScore,
+    Number(params.dsp.blsSnr.toFixed(2)),
+    params.dsp.physicalEstimates.orbitalPeriodDays,
+    params.dsp.physicalEstimates.transitDepthPpm,
+    params.dsp.physicalEstimates.planetRadiusEarth,
+    params.dsp.physicalEstimates.companionMinMassSolar,
+    params.star.photGMeanMag,
+    params.star.teffK,
+    params.star.distancePc,
+    params.star.ra,
+    params.star.dec,
+    params.dsp.summaryHypothesis,
+    params.nasaMatch.planetName,
+    params.nasaMatch.discoveryMethod,
+    JSON.stringify(params.dsp),
+    JSON.stringify(params.nasaMatch),
+    null,
+    '',
+    now,
+    now
+  );
 
   const existing = getCandidateBySourceJobStmt.get(params.star.sourceId, params.jobId) as
     | { id: number }
@@ -441,16 +514,28 @@ export function listCandidates(filters: {
   noveltyStatus?: string;
   triageStatus?: string;
   minScore?: number;
+  minMultiplicity?: number;
+  multiHitOnly?: boolean;
   search?: string;
   sortBy?: string;
   limit?: number;
 }): CandidateSummary[] {
   const where: string[] = [];
-  const params: unknown[] = [];
+  const params: SQLInputValue[] = [];
 
   if (filters.primaryClass && filters.primaryClass !== 'all') {
-    where.push('primary_class = ?');
-    params.push(filters.primaryClass);
+    if (filters.primaryClass === 'planets_all') {
+      where.push(
+        `(primary_class IN ('transit_planet', 'rv_astrometric_planet') OR detected_categories_json LIKE '%"transit_planet"%' OR detected_categories_json LIKE '%"rv_astrometric_planet"%')`
+      );
+    } else if (filters.primaryClass === 'multiple_system') {
+      where.push(
+        `(primary_class = 'multiple_system' OR multiplicity_order >= 3 OR detected_categories_json LIKE '%"multiple_system"%')`
+      );
+    } else {
+      where.push(`(primary_class = ? OR detected_categories_json LIKE ?)`);
+      params.push(filters.primaryClass, `%"${filters.primaryClass}"%`);
+    }
   }
   if (filters.noveltyStatus && filters.noveltyStatus !== 'all') {
     where.push('novelty_status = ?');
@@ -464,16 +549,25 @@ export function listCandidates(filters: {
     where.push('combined_score >= ?');
     params.push(filters.minScore);
   }
+  if (typeof filters.minMultiplicity === 'number' && !Number.isNaN(filters.minMultiplicity) && filters.minMultiplicity >= 2) {
+    where.push('multiplicity_order >= ?');
+    params.push(filters.minMultiplicity);
+  }
+  if (filters.multiHitOnly) {
+    where.push(`detected_categories_json LIKE '%,%'`);
+  }
   if (filters.search && filters.search.trim().length > 0) {
     const q = `%${filters.search.trim()}%`;
-    where.push('(source_id LIKE ? OR nasa_planet_name LIKE ? OR summary_hypothesis LIKE ?)');
-    params.push(q, q, q);
+    where.push('(source_id LIKE ? OR nasa_planet_name LIKE ? OR summary_hypothesis LIKE ? OR multiplicity_label LIKE ?)');
+    params.push(q, q, q, q);
   }
 
   const orderMap: Record<string, string> = {
     score: 'combined_score DESC',
+    multiplicity: 'multiplicity_order DESC, combined_score DESC',
+    planets_first: `CASE WHEN primary_class IN ('transit_planet', 'rv_astrometric_planet') THEN 0 WHEN detected_categories_json LIKE '%"transit_planet"%' OR detected_categories_json LIKE '%"rv_astrometric_planet"%' THEN 1 ELSE 2 END ASC, combined_score DESC`,
     snr: 'bls_snr DESC',
-    period: 'orbital_period_days ASC',
+    period: 'CASE WHEN orbital_period_days IS NULL THEN 1 ELSE 0 END ASC, orbital_period_days ASC',
     newest: 'updated_at DESC',
   };
   const orderClause = orderMap[filters.sortBy ?? 'score'] ?? 'combined_score DESC';
@@ -496,10 +590,30 @@ export function getCandidateDetail(id: number): CandidateDetail | null {
   const star = getCachedStar(String(row.source_id));
   if (!star) return null;
   const summary = mapCandidateSummary(row);
+  const parsedDsp = JSON.parse(String(row.dsp_json)) as DspAnalysisResult;
+
+  // Backfill older cached candidate rows gracefully
+  const fallbackMultiple: MultipleSystemAnalysis = parsedDsp.multipleSystem ?? {
+    multiplicityOrder: summary.multiplicityOrder,
+    multiplicityLabel: summary.multiplicityLabel,
+    resolvedCompanions: star.coMovingCompanions ?? [],
+    innerSubsystemsCount: star.nssOrbit ? 1 : 0,
+    maxSeparationAu: 0,
+    champagneAlert: summary.multiplicityOrder >= 8,
+    summary:
+      summary.multiplicityOrder > 1
+        ? `${summary.multiplicityLabel} stellar architecture inferred from Gaia telemetry.`
+        : 'Single host star with no bound co-moving Gaia neighbors detected within 50,000 AU.',
+  };
+
   return {
     ...summary,
     star,
-    dsp: JSON.parse(String(row.dsp_json)) as DspAnalysisResult,
+    dsp: {
+      ...parsedDsp,
+      detectedCategories: parsedDsp.detectedCategories ?? summary.detectedCategories,
+      multipleSystem: fallbackMultiple,
+    },
     nasaMatch: JSON.parse(String(row.nasa_json)) as NasaExoplanetMatch,
     geminiDossier: row.gemini_json ? (JSON.parse(String(row.gemini_json)) as GeminiDossier) : null,
   };
@@ -720,6 +834,8 @@ export function getDashboardStats(): {
   novelAnomalies: number;
   knownPlanetsMatched: number;
   compactBinaryCandidates: number;
+  multipleSystemsFound: number;
+  maxMultiplicityOrder: number;
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
@@ -733,8 +849,11 @@ export function getDashboardStats(): {
     .prepare(`SELECT COUNT(*) AS c FROM candidates WHERE novelty_status = 'known_planet'`)
     .get() as { c: number };
   const compact = db
-    .prepare(`SELECT COUNT(*) AS c FROM candidates WHERE primary_class = 'compact_binary'`)
+    .prepare(`SELECT COUNT(*) AS c FROM candidates WHERE primary_class = 'compact_binary' OR detected_categories_json LIKE '%"compact_binary"%'`)
     .get() as { c: number };
+  const multiples = db
+    .prepare(`SELECT COUNT(*) AS c, COALESCE(MAX(multiplicity_order), 1) AS max_m FROM candidates WHERE multiplicity_order >= 3`)
+    .get() as { c: number; max_m: number };
   const watch = db
     .prepare(`SELECT COUNT(*) AS c FROM candidates WHERE triage_status = 'watchlist'`)
     .get() as { c: number };
@@ -743,13 +862,15 @@ export function getDashboardStats(): {
     .get() as { c: number };
 
   return {
-    totalCachedStars: stars.c,
-    totalCandidates: cands.c,
-    novelAnomalies: novel.c,
-    knownPlanetsMatched: known.c,
-    compactBinaryCandidates: compact.c,
-    watchlistCount: watch.c,
-    activeJobs: running.c,
+    totalCachedStars: Number(stars.c),
+    totalCandidates: Number(cands.c),
+    novelAnomalies: Number(novel.c),
+    knownPlanetsMatched: Number(known.c),
+    compactBinaryCandidates: Number(compact.c),
+    multipleSystemsFound: Number(multiples.c),
+    maxMultiplicityOrder: Number(multiples.max_m ?? 1),
+    watchlistCount: Number(watch.c),
+    activeJobs: Number(running.c),
     databasePath: DB_PATH,
   };
 }

@@ -59,8 +59,12 @@ export async function generateAstrophysicalReview(candidate: CandidateDetail): P
       absorptionAnomalies: candidate.dsp.spectralAnalysis.absorptionAnomalies,
     },
     physicalEstimates: candidate.dsp.physicalEstimates,
+    multipleSystem: candidate.dsp.multipleSystem,
     pipelineScores: {
       primaryClass: candidate.primaryClass,
+      detectedCategories: candidate.detectedCategories,
+      multiplicityOrder: candidate.multiplicityOrder,
+      multiplicityLabel: candidate.multiplicityLabel,
       dspScore: candidate.dspScore,
       mlNeuralProbability: candidate.mlScore,
       combinedScore: candidate.combinedScore,
@@ -70,8 +74,8 @@ export async function generateAstrophysicalReview(candidate: CandidateDetail): P
 
   const prompt = [
     'Review this multi-modal ESA Gaia Archive target telemetry and synthesize an objective astrophysics triage dossier.',
-    'Address whether the signal best fits a transiting exoplanet, non-transiting RV/astrometric companion, circumstellar dust dipper, spectral anomaly, ordinary eclipsing binary false positive, or dormant compact-object binary (neutron star / black hole).',
-    'Be quantitatively grounded in the provided numbers (SNR, depth, radius, mass function, RUWE, V-shape ratio, odd/even sigma, secondary eclipse SNR, NASA cross-match). Do not invent measurements not present in the digest.',
+    'Address whether the signal best fits a transiting exoplanet, non-transiting RV/astrometric companion, hierarchical multiple-star system (triple up to octuple+), circumstellar dust dipper, spectral anomaly, ordinary eclipsing binary false positive, or dormant compact-object binary (neutron star / black hole).',
+    'Be quantitatively grounded in the provided numbers (SNR, depth, radius, mass function, RUWE, V-shape ratio, odd/even sigma, secondary eclipse SNR, co-moving multiplicity, NASA cross-match). Do not invent measurements not present in the digest.',
     '',
     'TELEMETRY DIGEST:',
     JSON.stringify(digest, null, 2),

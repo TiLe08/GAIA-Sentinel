@@ -143,6 +143,9 @@ class ScanOrchestrator extends EventEmitter {
   ): Promise<{
     candidateId: number;
     primaryClass: CandidateSummary['primaryClass'];
+    detectedCategories: CandidateSummary['detectedCategories'];
+    multiplicityOrder: number;
+    multiplicityLabel: string;
     noveltyStatus: CandidateSummary['noveltyStatus'];
     combinedScore: number;
     nasaMatched: boolean;
@@ -150,6 +153,7 @@ class ScanOrchestrator extends EventEmitter {
     const enriched = await enrichStarWithDataLink(starBase, {
       fetchPhotometry: config.channels.photometry,
       fetchSpectra: config.channels.spectra,
+      fetchCompanions: config.channels.multipleSystems !== false,
     });
 
     const dspParams: DspParams = {
@@ -199,6 +203,9 @@ class ScanOrchestrator extends EventEmitter {
     return {
       candidateId,
       primaryClass: dsp.primaryClass,
+      detectedCategories: dsp.detectedCategories,
+      multiplicityOrder: dsp.multipleSystem.multiplicityOrder,
+      multiplicityLabel: dsp.multipleSystem.multiplicityLabel,
       noveltyStatus,
       combinedScore,
       nasaMatched: nasaMatch.matched,
@@ -313,11 +320,16 @@ class ScanOrchestrator extends EventEmitter {
 
             saveScanJobState(job);
 
+            const catsStr =
+              res.detectedCategories.length > 0
+                ? res.detectedCategories.map((c) => c.replace(/_/g, ' ')).join(' + ')
+                : res.primaryClass.replace(/_/g, ' ');
+            const multNote = res.multiplicityOrder >= 3 ? ` · ${res.multiplicityLabel} (${res.multiplicityOrder}★)` : '';
             this.emitEvent({
               type: 'star_processed',
               jobId,
               timestamp: new Date().toISOString(),
-              message: `Gaia ${star.sourceId} -> ${res.primaryClass.replace(/_/g, ' ')} (score ${res.combinedScore.toFixed(1)}${res.nasaMatched ? ', NASA match' : ''})`,
+              message: `Gaia ${star.sourceId} -> ${catsStr}${multNote} (score ${res.combinedScore.toFixed(1)}${res.nasaMatched ? ', NASA match' : ''})`,
               sourceId: star.sourceId,
               batchIndex: batchNumber,
               processedCount: job.processedCount,
@@ -325,6 +337,8 @@ class ScanOrchestrator extends EventEmitter {
               knownMatches: job.knownMatches,
               lastSourceId: job.lastSourceId,
               candidateClass: res.primaryClass,
+              detectedCategories: res.detectedCategories,
+              multiplicityOrder: res.multiplicityOrder,
               combinedScore: res.combinedScore,
             });
           } catch (starErr) {
@@ -406,6 +420,7 @@ class ScanOrchestrator extends EventEmitter {
         rvAndOrbits: true,
         spectra: true,
         compactBinaries: true,
+        multipleSystems: true,
       },
       autoGeminiTopScore: false,
     };
@@ -460,7 +475,11 @@ class ScanOrchestrator extends EventEmitter {
         continue;
       }
 
-      const enriched = await enrichStarWithDataLink(base, { fetchPhotometry: true, fetchSpectra: true });
+      const enriched = await enrichStarWithDataLink(base, {
+        fetchPhotometry: true,
+        fetchSpectra: true,
+        fetchCompanions: true,
+      });
       const dsp = runMultiModalDsp(enriched, dspParams);
       const nasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec);
       const mlScore = predictWithActiveModel(dsp.featureVector);
@@ -604,6 +623,7 @@ class ScanOrchestrator extends EventEmitter {
         rvAndOrbits: true,
         spectra: true,
         compactBinaries: true,
+        multipleSystems: false,
       },
     };
 

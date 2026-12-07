@@ -18,6 +18,8 @@ export interface DashboardStats {
   novelAnomalies: number;
   knownPlanetsMatched: number;
   compactBinaryCandidates: number;
+  multipleSystemsFound: number;
+  maxMultiplicityOrder: number;
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
@@ -77,10 +79,10 @@ export const api = {
       method: 'POST',
     }),
 
-  listCandidates: (params: Record<string, string | number | undefined>) => {
+  listCandidates: (params: Record<string, string | number | boolean | undefined>) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== '' && v !== 'all') {
+      if (v !== undefined && v !== '' && v !== 'all' && v !== false) {
         qs.set(k, String(v));
       }
     }
@@ -157,6 +159,8 @@ export function formatClassLabel(c: AnomalyClass): string {
       return 'Transit Planet';
     case 'rv_astrometric_planet':
       return 'RV / Astrometric Planet';
+    case 'multiple_system':
+      return 'Multiple System';
     case 'dust_dipper':
       return 'Dust / Aperiodic Dipper';
     case 'spectral_anomaly':
@@ -175,6 +179,7 @@ export function classToneText(c: AnomalyClass): string {
     case 'transit_planet':
     case 'rv_astrometric_planet':
       return 'text-emerald-400';
+    case 'multiple_system':
     case 'compact_binary':
     case 'dust_dipper':
     case 'spectral_anomaly':
