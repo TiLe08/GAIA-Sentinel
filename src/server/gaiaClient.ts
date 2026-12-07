@@ -491,8 +491,9 @@ export async function fetchDataLinkCsvDetailed(
         RELEASE: releasePrefix,
         FORMAT: 'csv',
         DATA_STRUCTURE: structure,
-        VALID_DATA: 'true',
       });
+      // VALID_DATA only applies to epoch photometry (Gaia Archive docs)
+      if (retrievalType === 'EPOCH_PHOTOMETRY') params.set('VALID_DATA', 'true');
       const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
       const report: DataLinkAttemptReport = {
         url,
