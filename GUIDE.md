@@ -64,3 +64,26 @@ Click **Inspect** on any discovery to open the **Inspector**:
 Open **Calibration** to:
 1. Run the **Ground-Truth Benchmark** against real confirmed targets (WASP-19 b, TrES-1 b, HD 189733 b, HD 81040 b, Gaia BH1 + live eclipsing binary decoys) to prove the pipeline recovers real worlds and rejects ordinary binaries.
 2. **Seed & Train the 24-Feature Neural MLP**: Fetches real Gaia DR3 telemetry for confirmed exoplanets, Gaia BH1, eclipsing binaries, and quiet control stars (plus any stars you label manually in the Inspector) and trains a neural probability scorer that blends with the DSP score.
+
+---
+
+## 7. Leaving It Running Overnight (Disk Usage)
+
+Everything Gaia Sentinel saves goes into one file: `.\data\gaia-sentinel.db`. Each scanned star brings a light curve and spectra (a few hundred KB), so without cleanup a long scan would keep growing that file. Gaia Sentinel now cleans up after itself automatically, every 10 minutes and before every batch:
+
+- **Quiet stars** ("nothing found") are deleted 30 minutes after they were scanned, together with their downloaded data. The scan cursor and counters are kept, so nothing is re-scanned.
+- **Detections are kept**, including the raw Gaia light curve and spectra they came from, so you can re-run the analysis later (Inspector → Re-analyze).
+- Anything **you touched** (triage status, notes, Gemini review) and **known-planet matches** are never deleted automatically.
+- **Size limit**: if the database goes over **5 GB**, the weakest untouched detections are dropped first (ordinary eclipsing binaries, then lowest score) until it's back under the limit.
+- **Drive guard**: if your drive gets below **2 GB** free (or only protected results are left above the limit), scanning **pauses** with a message instead of filling the disk. Free space or raise the limit, then press Resume.
+- The bottom of the **Scanner** tab shows the current database size and has a **Clean up now** button.
+
+To change the limits, add these lines to your `.env` file (next to `start-windows.bat`) and restart:
+
+```
+GAIA_MAX_DB_MB=5120
+GAIA_MIN_FREE_DISK_MB=2048
+GAIA_KEEP_QUIET_MINUTES=30
+```
+
+The first start after this update compacts the database file once (it can take a minute if the file is already big).

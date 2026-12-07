@@ -43,6 +43,12 @@ const DEFAULT_CONFIG: ScanConfig = {
   autoGeminiTopScore: false,
 };
 
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
+  return `${Math.max(0, Math.round(bytes / 1024))} KB`;
+}
+
 export const ScannerView: React.FC<ScannerViewProps> = ({
   stats,
   jobs,
@@ -56,6 +62,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onNavigateBenchmark,
 }) => {
   const [config, setConfig] = useState<ScanConfig>(DEFAULT_CONFIG);
+  const [cleaning, setCleaning] = useState(false);
   const [customIdsText, setCustomIdsText] = useState(
     '5411736896952029568\n4373465352415301632\n2098964849867337856'
   );
@@ -734,6 +741,33 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             <p className="mt-3 truncate border-t border-[#1C2633] pt-2 font-mono text-[10px] text-slate-500">
               Portable DB: {stats?.databasePath ?? 'data/gaia-sentinel.db'} (Windows launcher: start-windows.bat)
             </p>
+            {stats?.storage && (
+              <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-slate-500">
+                <span title="Quiet stars are deleted automatically; detections and anything you reviewed are kept.">
+                  Disk: {formatBytes(stats.storage.dbFileBytes)} of {formatBytes(stats.storage.maxDbBytes)} limit
+                  {stats.storage.freeDiskBytes !== null ? ` · ${formatBytes(stats.storage.freeDiskBytes)} free on drive` : ''}
+                </span>
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={async () => {
+                    setCleaning(true);
+                    try {
+                      await api.cleanupStorage();
+                      onRefresh();
+                    } finally {
+                      setCleaning(false);
+                    }
+                  }}
+                  className="rounded border border-[#1C2633] px-2 py-0.5 text-slate-400 hover:text-slate-200 disabled:opacity-50"
+                >
+                  {cleaning ? 'Cleaning…' : 'Clean up now'}
+                </button>
+              </div>
+            )}
+            {stats?.storage?.blockedReason && (
+              <p className="mt-1 font-mono text-[10px] text-amber-400">{stats.storage.blockedReason}</p>
+            )}
           </div>
         </section>
       </div>

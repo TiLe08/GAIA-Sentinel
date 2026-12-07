@@ -25,6 +25,7 @@ import {
 } from './gaiaClient.ts';
 import { generateAstrophysicalReview } from './geminiTriage.ts';
 import { predictWithActiveModel } from './mlEngine.ts';
+import { ensureStorageHeadroom } from './storage.ts';
 import { crossMatchNasaExoplanetArchive, fetchConfirmedPlanetGaiaIds } from './nasaClient.ts';
 import type {
   BenchmarkRunRecord,
@@ -229,6 +230,26 @@ class ScanOrchestrator extends EventEmitter {
             jobId,
             timestamp: new Date().toISOString(),
             message: `Completed target scan quota (${job.processedCount} stars processed, ${job.anomaliesFound} anomalies curated).`,
+            batchIndex: job.batchIndex,
+            processedCount: job.processedCount,
+            anomaliesFound: job.anomaliesFound,
+            knownMatches: job.knownMatches,
+            lastSourceId: job.lastSourceId,
+          });
+          break;
+        }
+
+        // Disk guard: clean up if space is short, and pause (instead of filling the drive) if it still is.
+        const storageBlock = await ensureStorageHeadroom();
+        if (storageBlock) {
+          job.status = 'paused';
+          job.lastError = storageBlock;
+          saveScanJobState(job);
+          this.emitEvent({
+            type: 'error',
+            jobId,
+            timestamp: new Date().toISOString(),
+            message: storageBlock,
             batchIndex: job.batchIndex,
             processedCount: job.processedCount,
             anomaliesFound: job.anomaliesFound,

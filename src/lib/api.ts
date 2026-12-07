@@ -23,6 +23,12 @@ export interface DashboardStats {
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
+  storage?: {
+    dbFileBytes: number;
+    maxDbBytes: number;
+    freeDiskBytes: number | null;
+    blockedReason: string | null;
+  };
 }
 
 export interface JobCheckpointRow {
@@ -50,6 +56,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStats: () => requestJson<DashboardStats>('/api/stats'),
+  cleanupStorage: () => requestJson<{ result: unknown }>('/api/storage/cleanup', { method: 'POST' }),
 
   listScans: () => requestJson<{ jobs: ScanJobRecord[] }>('/api/scans'),
 

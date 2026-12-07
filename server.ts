@@ -30,6 +30,7 @@ import {
 } from './src/server/mlEngine.ts';
 import { scanOrchestrator } from './src/server/scanManager.ts';
 import { runGaiaSelfTest } from './src/server/selfTest.ts';
+import { getStorageReport, runStorageCleanup, startStorageJanitor } from './src/server/storage.ts';
 import type { ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
 
 function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
@@ -121,7 +122,30 @@ async function startServer() {
   });
 
   app.get('/api/stats', (_req, res) => {
-    res.json(getDashboardStats());
+    const storage = getStorageReport();
+    res.json({
+      ...getDashboardStats(),
+      storage: {
+        dbFileBytes: storage.dbFileBytes,
+        maxDbBytes: storage.maxDbBytes,
+        freeDiskBytes: storage.freeDiskBytes,
+        blockedReason: storage.blockedReason,
+      },
+    });
+  });
+
+  // --- Disk usage: what the database holds, and a manual "clean up now" button ---
+  app.get('/api/storage', (_req, res) => {
+    res.json(getStorageReport());
+  });
+
+  app.post('/api/storage/cleanup', async (_req, res) => {
+    try {
+      const result = await runStorageCleanup();
+      res.json({ result, report: getStorageReport() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // --- Scan Jobs & Resumable Checkpoints ---
@@ -484,6 +508,9 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // Keep the database from growing without limit while scans run unattended (see src/server/storage.ts)
+  await startStorageJanitor();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Gaia Sentinel server running at http://0.0.0.0:${PORT}`);
