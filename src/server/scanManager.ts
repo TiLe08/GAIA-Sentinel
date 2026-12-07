@@ -18,6 +18,7 @@ import {
   fetchGaiaBatchMetadata,
   fetchLiveEclipsingBinarySample,
   fetchStarsBySourceIds,
+  getLastTapError,
   runGaiaTapQuery,
 } from './gaiaClient.ts';
 import { generateAstrophysicalReview } from './geminiTriage.ts';
@@ -469,7 +470,9 @@ class ScanOrchestrator extends EventEmitter {
           dspScore: 0,
           mlScore: null,
           passed: false,
-          diagnosticNote: 'Target not returned by ESA Gaia TAP query.',
+          diagnosticNote: getLastTapError()
+            ? `Target not returned by ESA Gaia TAP query. Last Gaia error: ${getLastTapError()?.slice(0, 220)}`
+            : 'Target not returned by ESA Gaia TAP query.',
           candidateId: null,
         });
         continue;
@@ -518,6 +521,13 @@ class ScanOrchestrator extends EventEmitter {
         note = nasaMatch.matched
           ? `Matched NASA ${nasaMatch.planetName} and recovered NSS period ${recP?.toFixed(1) ?? 'N/A'} d.`
           : `Recovered NSS period ${recP?.toFixed(1) ?? 'N/A'} d.`;
+      }
+
+      if (!passed) {
+        const lcPoints = enriched.epochPhotometry.length;
+        note += enriched.hasEpochPhotometry && lcPoints === 0
+          ? ' No Gaia light curve was downloaded (see "[gaia-datalink]" in the server console or open /api/self-test).'
+          : ` Light curve: ${lcPoints} points; BLS SNR ${dsp.blsSnr.toFixed(1)}; NSS orbit: ${enriched.nssOrbit ? `${enriched.nssOrbit.nssSolutionType}, P=${enriched.nssOrbit.periodDays?.toFixed(1) ?? "?"} d` : 'none'}.`;
       }
 
       results.push({
@@ -660,16 +670,24 @@ class ScanOrchestrator extends EventEmitter {
     ];
 
     // 2. Fetch lightweight ID lists (NASA in parallel with fast no-join ESA TAP ID queries)
-    const nasaPromise = fetchConfirmedPlanetGaiaIds(targetNasaCount).catch(() => []);
+    // Remember why each Gaia/NASA request failed instead of silently treating it as "no stars"
+    const seedErrors: string[] = [];
+    const noteSeedError = (what: string, err: unknown): [] => {
+      const msg = err instanceof Error ? err.message : String(err);
+      seedErrors.push(`${what}: ${msg.slice(0, 200)}`);
+      console.warn(`[gaia-seed] ${what} failed: ${msg}`);
+      return [];
+    };
+    const nasaPromise = fetchConfirmedPlanetGaiaIds(targetNasaCount).catch((err) => noteSeedError('NASA list', err));
     const vptRows = await runGaiaTapQuery(
       `SELECT TOP ${targetVptCount} source_id FROM gaiadr3.vari_planetary_transit WHERE num_in_transit >= 4`
-    ).catch(() => []);
+    ).catch((err) => noteSeedError('vari_planetary_transit', err));
     const ebRows = await runGaiaTapQuery(
       `SELECT TOP ${targetEbCount} source_id FROM gaiadr3.vari_eclipsing_binary WHERE frequency BETWEEN 0.3 AND 2.5`
-    ).catch(() => []);
+    ).catch((err) => noteSeedError('vari_eclipsing_binary', err));
     const rrRows = await runGaiaTapQuery(
       `SELECT TOP ${targetVarCount} source_id FROM gaiadr3.vari_rrlyrae`
-    ).catch(() => []);
+    ).catch((err) => noteSeedError('vari_rrlyrae', err));
     const quietRows = await runGaiaTapQuery(`
       SELECT TOP ${targetQuietCount} source_id
       FROM gaiadr3.gaia_source
@@ -678,7 +696,7 @@ class ScanOrchestrator extends EventEmitter {
         AND phot_g_mean_mag BETWEEN 10.2 AND 13.2
         AND ruwe < 1.08
         AND phot_variable_flag = 'NOT_AVAILABLE'
-    `).catch(() => []);
+    `).catch((err) => noteSeedError('quiet controls', err));
 
     const nasaConfirmedList = await nasaPromise;
     const coreIdSet = new Set(coreBenchmarks.map((b) => b.sourceId));
@@ -697,7 +715,9 @@ class ScanOrchestrator extends EventEmitter {
       ...Array.from(quietIdSet),
     ];
 
-    const hydratedStars = await fetchStarsBySourceIds(allTargetIds, 'gaiadr3').catch(() => []);
+    const hydratedStars = await fetchStarsBySourceIds(allTargetIds, 'gaiadr3').catch((err) =>
+      noteSeedError('star lookup', err)
+    );
 
     interface SeedTask {
       star: GaiaStarRecord;
@@ -796,7 +816,13 @@ class ScanOrchestrator extends EventEmitter {
     }
 
     if (tasks.length === 0) {
-      throw new Error('ESA Gaia Archive returned no training stars (service may be temporarily busy). Please retry in a moment.');
+      const tapError = getLastTapError();
+      if (tapError) seedErrors.push(`star lookup: ${tapError.slice(0, 200)}`);
+      throw new Error(
+        seedErrors.length > 0
+          ? `ESA Gaia Archive returned no training stars. Errors: ${seedErrors.join(' | ')}`
+          : 'ESA Gaia Archive returned no training stars (service may be temporarily busy). Please retry in a moment.'
+      );
     }
 
     let added = 0;

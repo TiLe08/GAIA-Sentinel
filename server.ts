@@ -29,6 +29,7 @@ import {
   trainNeuralClassifier,
 } from './src/server/mlEngine.ts';
 import { scanOrchestrator } from './src/server/scanManager.ts';
+import { runGaiaSelfTest } from './src/server/selfTest.ts';
 import type { ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
 
 function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
@@ -109,6 +110,16 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   // --- Overview Telemetry ---
+  // Step-by-step check of the Gaia connection, downloads and detector (open in a browser)
+  app.get('/api/self-test', async (_req, res) => {
+    try {
+      const report = await runGaiaSelfTest();
+      res.type('application/json').send(JSON.stringify(report, null, 2));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/stats', (_req, res) => {
     res.json(getDashboardStats());
   });
