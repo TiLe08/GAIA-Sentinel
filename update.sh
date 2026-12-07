@@ -17,24 +17,19 @@ fi
 
 REPO_FILE=".gaia-repo"
 BRANCH="main"
-REPO_SLUG=""
+REPO_SLUG="TiLe08/GAIA-Sentinel"
 
 if [ -f "$REPO_FILE" ]; then
-  REPO_SLUG="$(tr -d '[:space:]' < "$REPO_FILE")"
+  SAVED_SLUG="$(tr -d '[:space:]' < "$REPO_FILE")"
+  if [ -n "$SAVED_SLUG" ]; then
+    REPO_SLUG="${SAVED_SLUG#https://github.com/}"
+    REPO_SLUG="${REPO_SLUG#http://github.com/}"
+    REPO_SLUG="${REPO_SLUG%.git}"
+    REPO_SLUG="${REPO_SLUG%/}"
+  fi
 fi
 
-if [ -z "$REPO_SLUG" ]; then
-  read -r -p "Enter GitHub repository (owner/repo): " REPO_INPUT
-  REPO_SLUG="${REPO_INPUT#https://github.com/}"
-  REPO_SLUG="${REPO_SLUG#http://github.com/}"
-  REPO_SLUG="${REPO_SLUG%.git}"
-  REPO_SLUG="${REPO_SLUG%/}"
-  if [ -z "$REPO_SLUG" ]; then
-    echo "[ERROR] Repository slug required."
-    exit 1
-  fi
-  printf '%s\n' "$REPO_SLUG" > "$REPO_FILE"
-fi
+echo "Repository: https://github.com/${REPO_SLUG} (branch: ${BRANCH})"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

@@ -1,5 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
+cd /d "%~dp0"
 title Gaia Sentinel - Local Observatory Server
 echo ============================================================
 echo   Gaia Sentinel - Local Windows Observatory Workstation
