@@ -1,0 +1,6 @@
+{
+  "name": "Gaia Sentinel",
+  "description": "Multi-modal ESA Gaia Archive exoplanet, spectral, and compact-binary anomaly scanner with resumable SQLite checkpointing, trainable neural classification, and Gemini astrophysical triage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

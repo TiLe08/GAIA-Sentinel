@@ -1,0 +1,723 @@
+import React, { useEffect, useState } from 'react';
+import { RefreshCw, Save, Sparkles, PlusCircle, Bookmark, XCircle } from 'lucide-react';
+import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
+import type { CandidateDetail, CandidateSummary } from '../shared/types.ts';
+import { LightCurvePlot, SpectrumPlot } from './ScientificPlots.tsx';
+
+interface InspectorViewProps {
+  candidateId: number | null;
+  onSelectCandidateId: (id: number) => void;
+  onNavigateDiscoveries: () => void;
+  onStatsChanged: () => void;
+}
+
+export const InspectorView: React.FC<InspectorViewProps> = ({
+  candidateId,
+  onSelectCandidateId,
+  onNavigateDiscoveries,
+  onStatsChanged,
+}) => {
+  const [recentList, setRecentList] = useState<CandidateSummary[]>([]);
+  const [detail, setDetail] = useState<CandidateDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [plotMode, setPlotMode] = useState<'folded' | 'detrended' | 'raw' | 'periodogram'>('folded');
+  const [specMode, setSpecMode] = useState<'xp' | 'rvs'>('xp');
+
+  // Interactive re-detrend & BLS override parameters
+  const [detrendSigma, setDetrendSigma] = useState(3.5);
+  const [detrendWindow, setDetrendWindow] = useState(35);
+  const [blsMinP, setBlsMinP] = useState(0.4);
+  const [blsMaxP, setBlsMaxP] = useState(20);
+  const [reanalyzing, setReanalyzing] = useState(false);
+
+  // Notes, ML labeling & Gemini AI review
+  const [notes, setNotes] = useState('');
+  const [savingNotes, setSavingNotes] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    void api.listCandidates({ limit: 50 }).then(({ candidates }) => {
+      setRecentList(candidates);
+      if (!candidateId && candidates.length > 0) {
+        onSelectCandidateId(candidates[0].id);
+      }
+    });
+  }, [candidateId, onSelectCandidateId]);
+
+  useEffect(() => {
+    if (!candidateId) return;
+    setLoading(true);
+    setError(null);
+    setAiError(null);
+    setStatusNotice(null);
+    api
+      .getCandidate(candidateId)
+      .then(({ candidate }) => {
+        setDetail(candidate);
+        setNotes(candidate.userNotes);
+        if (candidate.star.xpSpectrum.length === 0 && candidate.star.rvsSpectrum.length > 0) {
+          setSpecMode('rvs');
+        } else {
+          setSpecMode('xp');
+        }
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load candidate'))
+      .finally(() => setLoading(false));
+  }, [candidateId]);
+
+  const handleReanalyze = async () => {
+    if (!detail) return;
+    setReanalyzing(true);
+    setError(null);
+    try {
+      const { candidate } = await api.reanalyzeCandidate(detail.id, {
+        detrendSigma,
+        detrendWindow,
+        blsMinPeriodDays: blsMinP,
+        blsMaxPeriodDays: blsMaxP,
+      });
+      setDetail(candidate);
+      setStatusNotice('Re-computed detrending, BLS periodogram, and binary vetting.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Re-analysis failed');
+    } finally {
+      setReanalyzing(false);
+    }
+  };
+
+  const handleAiReview = async () => {
+    if (!detail) return;
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const { dossier } = await api.requestAiReview(detail.id);
+      setDetail({ ...detail, geminiDossier: dossier, hasGeminiReview: true });
+      setStatusNotice('Gemini astrophysical dossier saved to SQLite.');
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Gemini review failed');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleSaveNotes = async () => {
+    if (!detail) return;
+    setSavingNotes(true);
+    try {
+      await api.updateCandidate(detail.id, { userNotes: notes });
+      setDetail({ ...detail, userNotes: notes });
+      setStatusNotice('Analyst notes saved.');
+    } finally {
+      setSavingNotes(false);
+    }
+  };
+
+  const handleTriage = async (status: 'watchlist' | 'dismissed' | 'unreviewed') => {
+    if (!detail) return;
+    await api.updateCandidate(detail.id, { triageStatus: status });
+    setDetail({ ...detail, triageStatus: status });
+    onStatsChanged();
+  };
+
+  const handleAddToMl = async (label: 'planet_or_exotic' | 'false_positive_or_quiet') => {
+    if (!detail) return;
+    await api.addMlSample(detail.id, label);
+    setStatusNotice(
+      `Added Gaia ${detail.sourceId} to neural training dataset as ${
+        label === 'planet_or_exotic' ? 'Positive (Planet / Exotic)' : 'Negative (EB / Quiet)'
+      }.`
+    );
+  };
+
+  if (!candidateId && recentList.length === 0) {
+    return (
+      <div className="border border-[#1C2633] bg-[#0B1016] p-10 text-center">
+        <h2 className="font-display text-lg font-semibold text-slate-100">
+          Multi-Modal Candidate Inspector
+        </h2>
+        <p className="mt-2 text-sm text-slate-400">
+          No scanned Gaia stars are in the database yet. Run a Batch Scan or Benchmark Verification first.
+        </p>
+        <button
+          onClick={onNavigateDiscoveries}
+          className="mt-4 bg-emerald-600 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-500"
+        >
+          Go to Discoveries
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Target Switcher & Triage Header */}
+      <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="font-display text-xl font-bold text-slate-100">
+                {detail ? `Gaia ${detail.release.toUpperCase()} ${detail.sourceId}` : 'Loading target...'}
+              </h2>
+              {recentList.length > 0 && (
+                <select
+                  value={candidateId ?? ''}
+                  onChange={(e) => onSelectCandidateId(Number(e.target.value))}
+                  className="border border-[#1C2633] bg-[#05070A] px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  {recentList.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.sourceId} · {formatClassLabel(c.primaryClass)} ({c.combinedScore.toFixed(0)})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {detail && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
+                <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
+                  {formatClassLabel(detail.primaryClass)}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className={detail.noveltyStatus === 'known_planet' ? 'text-emerald-300' : 'text-amber-300'}>
+                  {formatNoveltyLabel(detail.noveltyStatus)}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  ICRS {detail.star.ra.toFixed(5)}°, {detail.star.dec.toFixed(5)}°
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>G = {fmt(detail.star.photGMeanMag, 2)} mag</span>
+                <span aria-hidden="true">·</span>
+                <span>d = {fmt(detail.star.distancePc, 1, ' pc')}</span>
+              </div>
+            )}
+          </div>
+
+          {detail && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => handleTriage(detail.triageStatus === 'watchlist' ? 'unreviewed' : 'watchlist')}
+                className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  detail.triageStatus === 'watchlist'
+                    ? 'border-amber-500 bg-amber-500/15 text-amber-300'
+                    : 'border-[#1C2633] bg-[#111822] text-slate-200 hover:border-amber-500/60'
+                }`}
+              >
+                <Bookmark className="h-3.5 w-3.5" />
+                <span>{detail.triageStatus === 'watchlist' ? 'Watchlisted' : 'Watchlist'}</span>
+              </button>
+              <button
+                onClick={() => handleTriage(detail.triageStatus === 'dismissed' ? 'unreviewed' : 'dismissed')}
+                className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  detail.triageStatus === 'dismissed'
+                    ? 'border-rose-500 bg-rose-500/15 text-rose-300'
+                    : 'border-[#1C2633] bg-[#111822] text-slate-200 hover:border-rose-500/60'
+                }`}
+              >
+                <XCircle className="h-3.5 w-3.5" />
+                <span>{detail.triageStatus === 'dismissed' ? 'Dismissed' : 'Dismiss'}</span>
+              </button>
+              <button
+                onClick={() => handleAddToMl('planet_or_exotic')}
+                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs text-emerald-300 hover:border-emerald-500/60 whitespace-nowrap shrink-0"
+              >
+                <PlusCircle className="h-3.5 w-3.5" />
+                <span>Label Positive</span>
+              </button>
+              <button
+                onClick={() => handleAddToMl('false_positive_or_quiet')}
+                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-500 whitespace-nowrap shrink-0"
+              >
+                <PlusCircle className="h-3.5 w-3.5" />
+                <span>Label False Positive</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {statusNotice && (
+          <p className="mt-3 border-t border-[#1C2633] pt-2 text-xs text-emerald-400">{statusNotice}</p>
+        )}
+        {error && <p className="mt-3 text-xs text-rose-400">{error}</p>}
+      </section>
+
+      {loading || !detail ? (
+        <div className="border border-[#1C2633] bg-[#0B1016] p-12 text-center font-mono text-xs text-slate-400">
+          Loading multi-modal Gaia photometry, spectra, and orbital telemetry...
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1fr_390px]">
+          {/* Left Stage: Interactive Photometry + Spectra Plots */}
+          <div className="space-y-6">
+            {/* Photometry & Periodogram Panel */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-100">
+                    Photometric Time-Series & BLS Periodogram
+                  </h3>
+                  <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
+                    {detail.star.epochPhotometry.length} raw epochs · BLS P ={' '}
+                    {fmt(detail.dsp.blsPeriodDays, 5, ' d')} · Depth ={' '}
+                    {detail.dsp.blsDepthPpm ? `${detail.dsp.blsDepthPpm.toLocaleString()} ppm` : '—'} · SNR ={' '}
+                    {detail.dsp.blsSnr.toFixed(2)}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 border border-[#1C2633] bg-[#05070A] p-1">
+                  {(
+                    [
+                      ['folded', 'Phase-Folded'],
+                      ['detrended', 'Detrended'],
+                      ['raw', 'Raw G Mag'],
+                      ['periodogram', 'BLS Periodogram'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      onClick={() => setPlotMode(id)}
+                      className={`px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        plotMode === id
+                          ? 'bg-emerald-600 text-slate-950 font-semibold'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <LightCurvePlot
+                mode={plotMode}
+                detrended={detail.dsp.detrendedPoints}
+                rawPhotometry={detail.star.epochPhotometry}
+                periodogram={detail.dsp.periodogram}
+                blsPeriodDays={detail.dsp.blsPeriodDays}
+                blsDepthPpm={detail.dsp.blsDepthPpm}
+                blsDurationHours={detail.dsp.blsDurationHours}
+              />
+
+              {/* Interactive Re-Detrending & Period Override Bar */}
+              <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#1C2633] pt-4">
+                <div>
+                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Clip Sigma</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={1.5}
+                    max={8}
+                    value={detrendSigma}
+                    onChange={(e) => setDetrendSigma(Number(e.target.value))}
+                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Window (d)</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={120}
+                    value={detrendWindow}
+                    onChange={(e) => setDetrendWindow(Number(e.target.value))}
+                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Min P (d)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0.25}
+                    max={20}
+                    value={blsMinP}
+                    onChange={(e) => setBlsMinP(Number(e.target.value))}
+                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Max P (d)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min={1}
+                    max={60}
+                    value={blsMaxP}
+                    onChange={(e) => setBlsMaxP(Number(e.target.value))}
+                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                  />
+                </div>
+                <button
+                  onClick={handleReanalyze}
+                  disabled={reanalyzing}
+                  className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${reanalyzing ? 'animate-spin' : ''}`} />
+                  <span>{reanalyzing ? 'Re-running DSP...' : 'Re-Detrend & Re-Fold'}</span>
+                </button>
+              </div>
+            </section>
+
+            {/* Spectra Analysis Panel */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-100">
+                    Gaia Spectroscopy & Continuum Residuals
+                  </h3>
+                  <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
+                    Max Residual: {detail.dsp.spectralAnalysis.maxDeviationSigma.toFixed(2)}σ · IR Excess:{' '}
+                    {detail.dsp.spectralAnalysis.infraredExcessIndex.toFixed(3)} · Spectral Score:{' '}
+                    {detail.dsp.spectralAnalysis.spectralAnomalyScore.toFixed(1)}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 border border-[#1C2633] bg-[#05070A] p-1">
+                  <button
+                    onClick={() => setSpecMode('xp')}
+                    className={`px-2.5 py-1 text-xs font-medium ${
+                      specMode === 'xp' ? 'bg-emerald-600 text-slate-950 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    XP Sampled ({detail.star.xpSpectrum.length})
+                  </button>
+                  <button
+                    onClick={() => setSpecMode('rvs')}
+                    className={`px-2.5 py-1 text-xs font-medium ${
+                      specMode === 'rvs' ? 'bg-emerald-600 text-slate-950 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    RVS ({detail.star.rvsSpectrum.length})
+                  </button>
+                </div>
+              </div>
+
+              <SpectrumPlot
+                points={specMode === 'xp' ? detail.star.xpSpectrum : detail.star.rvsSpectrum}
+                analysis={detail.dsp.spectralAnalysis}
+                titleLabel={specMode === 'xp' ? 'BP/RP XP Sampled' : 'RVS Ca II Triplet'}
+              />
+
+              {(detail.dsp.spectralAnalysis.emissionLinesDetected.length > 0 ||
+                detail.dsp.spectralAnalysis.absorptionAnomalies.length > 0) && (
+                <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[#1C2633] pt-3 text-xs md:grid-cols-2">
+                  <div>
+                    <p className="font-medium text-amber-400">Emission Spikes</p>
+                    <ul className="mt-1 space-y-1 font-mono text-[11px] tabular-nums text-slate-300">
+                      {detail.dsp.spectralAnalysis.emissionLinesDetected.length === 0 ? (
+                        <li className="text-slate-500">None above 3.6σ</li>
+                      ) : (
+                        detail.dsp.spectralAnalysis.emissionLinesDetected.map((e, i) => (
+                          <li key={i}>
+                            {e.wavelengthNm} nm · +{e.sigma}σ · {e.likelySpecies}
+                          </li>
+                        ))
+                      )}
+                    </ul>
+                  </div>
+                  <div>
+                    <p className="font-medium text-emerald-400">Absorption Anomalies</p>
+                    <ul className="mt-1 space-y-1 font-mono text-[11px] tabular-nums text-slate-300">
+                      {detail.dsp.spectralAnalysis.absorptionAnomalies.length === 0 ? (
+                        <li className="text-slate-500">None below -3.8σ</li>
+                      ) : (
+                        detail.dsp.spectralAnalysis.absorptionAnomalies.map((a, i) => (
+                          <li key={i}>
+                            {a.wavelengthNm} nm · -{a.sigma}σ · {a.likelySpecies}
+                          </li>
+                        ))
+                      )}
+                    </ul>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Gemini AI Astrophysical Triage Dossier */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#1C2633] pb-3">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-100">
+                    Gemini Astrophysical Triage Dossier
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Multi-modal synthesis of light curve, orbit, spectral residuals, and NASA catalog context.
+                  </p>
+                </div>
+                <button
+                  onClick={handleAiReview}
+                  disabled={aiLoading}
+                  className="inline-flex items-center gap-1.5 bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    {aiLoading
+                      ? 'Synthesizing Dossier...'
+                      : detail.geminiDossier
+                        ? 'Refresh Gemini Review'
+                        : 'Analyze with Gemini'}
+                  </span>
+                </button>
+              </div>
+
+              {aiError && (
+                <div className="mb-4 border border-rose-500/40 bg-rose-950/30 p-3 text-xs text-rose-300">
+                  {aiError}
+                </div>
+              )}
+
+              {!detail.geminiDossier ? (
+                <p className="py-4 text-sm text-slate-400">
+                  Click <strong>Analyze with Gemini</strong> to generate a structured astrophysical assessment,
+                  false-positive binary evaluation, and recommended follow-up plan.
+                </p>
+              ) : (
+                <div className="space-y-4 text-sm">
+                  <div>
+                    <div className="font-mono text-xs text-slate-400">
+                      Primary Hypothesis · Confidence:{' '}
+                      <span className="text-emerald-400">{detail.geminiDossier.classificationConfidence}</span> ·{' '}
+                      <span>{detail.geminiDossier.modelUsed}</span>
+                    </div>
+                    <p className="mt-1.5 font-medium text-slate-100">
+                      {detail.geminiDossier.primaryHypothesis}
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 border-t border-[#1C2633] pt-4 md:grid-cols-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-300">Physical Interpretation</h4>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                        {detail.geminiDossier.physicalInterpretation}
+                      </p>
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-300">Binary False-Positive Assessment</h4>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                        {detail.geminiDossier.binaryFalsePositiveAssessment}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 border-t border-[#1C2633] pt-4 md:grid-cols-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-amber-400">Alternative Explanations</h4>
+                      <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-slate-300">
+                        {detail.geminiDossier.alternativeExplanations.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-semibold text-emerald-400">Recommended Follow-Up</h4>
+                      <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-slate-300">
+                        {detail.geminiDossier.recommendedFollowUp.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Right Column: Physical Estimates, Binary Vetting, NASA Match & Notes */}
+          <aside className="space-y-6">
+            {/* Derived Physical Estimates */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+              <h3 className="mb-3 border-b border-[#1C2633] pb-2 font-display text-sm font-semibold text-slate-100">
+                Derived Companion & Host Parameters
+              </h3>
+              <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Orbital Period</dt>
+                  <dd className="text-slate-100">{fmt(detail.dsp.physicalEstimates.orbitalPeriodDays, 5, ' d')}</dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Semi-Major Axis</dt>
+                  <dd className="text-slate-100">{fmt(detail.dsp.physicalEstimates.semiMajorAxisAu, 4, ' AU')}</dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Est. Planet Radius</dt>
+                  <dd className="text-emerald-400">
+                    {detail.dsp.physicalEstimates.planetRadiusEarth !== null
+                      ? `${detail.dsp.physicalEstimates.planetRadiusEarth.toFixed(2)} R⊕ (${detail.dsp.physicalEstimates.planetRadiusJupiter?.toFixed(2)} RJ)`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Plausible Mass Range</dt>
+                  <dd className="text-slate-100">
+                    {detail.dsp.physicalEstimates.massMinEarth !== null &&
+                    detail.dsp.physicalEstimates.massMaxEarth !== null
+                      ? `${detail.dsp.physicalEstimates.massMinEarth}–${detail.dsp.physicalEstimates.massMaxEarth} M⊕`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Dark Companion M2</dt>
+                  <dd className="text-amber-400">
+                    {fmt(detail.dsp.physicalEstimates.companionMinMassSolar, 4, ' M☉')}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Binary Mass Function</dt>
+                  <dd className="text-slate-200">
+                    {detail.dsp.physicalEstimates.massFunctionSolar !== null
+                      ? `${detail.dsp.physicalEstimates.massFunctionSolar.toExponential(3)} M☉`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Equilibrium Temp</dt>
+                  <dd className="text-slate-100">
+                    {detail.dsp.physicalEstimates.equilibriumTempK
+                      ? `${detail.dsp.physicalEstimates.equilibriumTempK} K`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Host Teff / log g</dt>
+                  <dd className="text-slate-200">
+                    {fmt(detail.star.teffK, 0, ' K')} / {fmt(detail.star.logg, 2)}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Host R★ / M★</dt>
+                  <dd className="text-slate-200">
+                    {fmt(detail.star.radiusSolar, 2, ' R☉')} / {fmt(detail.star.massSolar, 2, ' M☉')}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-slate-400">Gaia RUWE / RV Amp</dt>
+                  <dd className="text-slate-200">
+                    {fmt(detail.star.ruwe, 2)} / {fmt(detail.star.rvAmplitudeRobustKmS, 2, ' km/s')}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+
+            {/* Binary & Compact Object Vetting */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+              <div className="mb-3 flex items-center justify-between border-b border-[#1C2633] pb-2">
+                <h3 className="font-display text-sm font-semibold text-slate-100">
+                  Binary & Compact Object Vetting
+                </h3>
+                <span
+                  className={`font-mono text-[11px] ${
+                    detail.dsp.binaryVetting.verdict === 'compact_binary_elevated'
+                      ? 'text-amber-400'
+                      : detail.dsp.binaryVetting.verdict === 'ordinary_binary_rejected'
+                        ? 'text-rose-400'
+                        : 'text-emerald-400'
+                  }`}
+                >
+                  {detail.dsp.binaryVetting.verdict.replace(/_/g, ' ')}
+                </span>
+              </div>
+
+              <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">V-Shape Ratio</dt>
+                  <dd className="text-slate-200">{detail.dsp.binaryVetting.vShapeRatio.toFixed(3)}</dd>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">Odd / Even Depth Diff</dt>
+                  <dd className="text-slate-200">{detail.dsp.binaryVetting.oddEvenDepthSigma.toFixed(2)}σ</dd>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">Secondary Eclipse SNR</dt>
+                  <dd className="text-slate-200">{detail.dsp.binaryVetting.secondaryEclipseSnr.toFixed(2)}</dd>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">Dipper Asymmetry</dt>
+                  <dd className="text-slate-200">{detail.dsp.dipAsymmetryIndex.toFixed(3)}</dd>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">Compact Class</dt>
+                  <dd className="text-amber-400">
+                    {detail.dsp.binaryVetting.compactObjectClass.replace(/_/g, ' ')}
+                  </dd>
+                </div>
+              </dl>
+
+              {detail.dsp.binaryVetting.notes.length > 0 && (
+                <ul className="mt-3 space-y-1.5 border-t border-[#1C2633] pt-3 text-xs text-slate-300">
+                  {detail.dsp.binaryVetting.notes.map((n, i) => (
+                    <li key={i} className="leading-relaxed">
+                      • {n}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* NASA Exoplanet Archive Cross-Match */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+              <h3 className="mb-3 border-b border-[#1C2633] pb-2 font-display text-sm font-semibold text-slate-100">
+                NASA Exoplanet Archive Cross-Match
+              </h3>
+              {detail.nasaMatch.matched ? (
+                <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Confirmed Planet</dt>
+                    <dd className="font-semibold text-emerald-400">{detail.nasaMatch.planetName}</dd>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Method / Year</dt>
+                    <dd className="text-slate-200">
+                      {detail.nasaMatch.discoveryMethod} ({detail.nasaMatch.discoveryYear ?? '—'})
+                    </dd>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Published Period</dt>
+                    <dd className="text-slate-200">{fmt(detail.nasaMatch.orbitalPeriodDays, 5, ' d')}</dd>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Published Radius</dt>
+                    <dd className="text-slate-200">{fmt(detail.nasaMatch.planetRadiusEarth, 2, ' R⊕')}</dd>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Published Mass</dt>
+                    <dd className="text-slate-200">{fmt(detail.nasaMatch.planetMassEarth, 1, ' M⊕')}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="text-xs leading-relaxed text-amber-300">
+                  No match found in NASA Exoplanet Archive (<span className="font-mono">pscomppars</span>) by Gaia ID
+                  or 6&quot; angular cone — candidate is currently uncataloged in confirmed planets.
+                </p>
+              )}
+            </section>
+
+            {/* Analyst Notes */}
+            <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+              <h3 className="mb-2 font-display text-sm font-semibold text-slate-100">Analyst Notes</h3>
+              <textarea
+                rows={4}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Log follow-up ideas, TESS sector cross-checks, or orbital notes..."
+                className="w-full border border-[#1C2633] bg-[#05070A] p-2.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+              />
+              <button
+                onClick={handleSaveNotes}
+                disabled={savingNotes}
+                className="mt-2 inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500/60"
+              >
+                <Save className="h-3.5 w-3.5 text-emerald-400" />
+                <span>{savingNotes ? 'Saving...' : 'Save Notes'}</span>
+              </button>
+            </section>
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+};

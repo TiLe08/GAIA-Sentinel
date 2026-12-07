@@ -1,0 +1,353 @@
+export type GaiaRelease = 'gaiadr3' | 'gaiadr4';
+
+export type ScanCohort =
+  | 'planetary_transit'
+  | 'nss_orbits'
+  | 'sky_cone'
+  | 'spectral_survey'
+  | 'custom_ids'
+  | 'benchmark';
+
+export type ScanStatus = 'idle' | 'running' | 'paused' | 'completed' | 'error';
+
+export type AnomalyClass =
+  | 'transit_planet'
+  | 'rv_astrometric_planet'
+  | 'dust_dipper'
+  | 'spectral_anomaly'
+  | 'compact_binary'
+  | 'eclipsing_binary'
+  | 'quiet_star';
+
+export type NoveltyStatus = 'novel' | 'known_planet' | 'known_binary';
+
+export type TriageStatus = 'unreviewed' | 'watchlist' | 'dismissed';
+
+export interface PhotometryPoint {
+  time: number; // BJD - 2455197.5 (Gaia TBJD)
+  band: 'G' | 'BP' | 'RP';
+  mag: number;
+  flux: number;
+  fluxError: number;
+  rejectedByPhotometry: boolean;
+  rejectedByVariability: boolean;
+}
+
+export interface SpectrumPoint {
+  wavelengthNm: number;
+  flux: number;
+  fluxError: number;
+}
+
+export interface NssOrbitData {
+  nssSolutionType: string;
+  periodDays: number | null;
+  periodError: number | null;
+  eccentricity: number | null;
+  semiAmplitudeKmS: number | null;
+  aThieleInnes: number | null;
+  bThieleInnes: number | null;
+  fThieleInnes: number | null;
+  gThieleInnes: number | null;
+  significance: number | null;
+}
+
+export interface GaiaTransitHint {
+  transitPeriodDays: number | null;
+  transitReferenceTime: number | null;
+  transitDurationHours: number | null;
+  transitDepthMmags: number | null;
+  numInTransit: number | null;
+}
+
+export interface GaiaStarRecord {
+  sourceId: string;
+  release: GaiaRelease;
+  ra: number;
+  dec: number;
+  parallaxMas: number | null;
+  distancePc: number | null;
+  photGMeanMag: number | null;
+  bpRp: number | null;
+  ruwe: number | null;
+  teffK: number | null;
+  logg: number | null;
+  feh: number | null;
+  radiusSolar: number | null;
+  massSolar: number | null;
+  luminositySolar: number | null;
+  radialVelocityKmS: number | null;
+  radialVelocityErrorKmS: number | null;
+  rvAmplitudeRobustKmS: number | null;
+  hasEpochPhotometry: boolean;
+  hasXpSampled: boolean;
+  hasRvs: boolean;
+  nssOrbit: NssOrbitData | null;
+  gaiaTransitHint: GaiaTransitHint | null;
+  epochPhotometry: PhotometryPoint[];
+  xpSpectrum: SpectrumPoint[];
+  rvsSpectrum: SpectrumPoint[];
+  fetchedAt: string;
+  dataSource: 'esa_live' | 'esa_cached';
+}
+
+export interface DetrendedPoint {
+  time: number;
+  rawFluxNorm: number;
+  detrendedFlux: number;
+  baselineFlux: number;
+  phase: number;
+  isOutlier: boolean;
+  band: 'G' | 'BP' | 'RP';
+}
+
+export interface PeriodogramPeak {
+  periodDays: number;
+  power: number;
+}
+
+export interface BinaryVettingMetrics {
+  vShapeRatio: number; // ~0 = box/U-shaped (planet), ~1 = V-shaped (grazing/EB)
+  oddEvenDepthSigma: number; // > 3 suggests alternating primary/secondary eclipses
+  secondaryEclipseSnr: number; // > 3.5 at phase 0.5 suggests luminous companion
+  ruweElevated: boolean; // RUWE > 1.4 indicates astrometric wobble / binary
+  opticalExcessDetected: boolean; // Brighter than single-star isochrone
+  compactObjectCandidate: boolean; // Invisible companion M2 >= 1.4 M_sun with no optical excess
+  compactObjectClass: 'none' | 'white_dwarf_or_ns' | 'neutron_star_candidate' | 'black_hole_candidate';
+  verdict: 'planet_consistent' | 'ordinary_binary_rejected' | 'compact_binary_elevated' | 'inconclusive';
+  notes: string[];
+}
+
+export interface PhysicalEstimates {
+  orbitalPeriodDays: number | null;
+  transitDepthPpm: number | null;
+  transitDurationHours: number | null;
+  planetRadiusEarth: number | null;
+  planetRadiusJupiter: number | null;
+  massMinEarth: number | null;
+  massMaxEarth: number | null;
+  massMinJupiter: number | null;
+  massMaxJupiter: number | null;
+  semiMajorAxisAu: number | null;
+  equilibriumTempK: number | null;
+  massFunctionSolar: number | null;
+  companionMinMassSolar: number | null;
+  method: 'transit_bls' | 'rv_nss_orbit' | 'astrometric_nss' | 'aperiodic_dip' | 'spectral' | 'none';
+}
+
+export interface SpectralAnalysisResult {
+  pointsAnalyzed: number;
+  continuumRms: number;
+  maxDeviationSigma: number;
+  emissionLinesDetected: Array<{ wavelengthNm: number; sigma: number; likelySpecies: string }>;
+  absorptionAnomalies: Array<{ wavelengthNm: number; sigma: number; likelySpecies: string }>;
+  infraredExcessIndex: number; // positive = dust / disk excess
+  spectralAnomalyScore: number; // 0..100
+  continuumModel: Array<{ wavelengthNm: number; modelFlux: number; residualSigma: number }>;
+}
+
+export interface DspAnalysisResult {
+  detrendedPoints: DetrendedPoint[];
+  periodogram: PeriodogramPeak[];
+  blsPeriodDays: number | null;
+  blsEpoch: number | null;
+  blsDepthPpm: number | null;
+  blsDurationHours: number | null;
+  blsSnr: number;
+  lombScarglePeriodDays: number | null;
+  lombScarglePower: number;
+  aperiodicDipScore: number; // 0..100 (dust clouds / dippers)
+  aperiodicDipCount: number;
+  deepestDipPercent: number;
+  dipAsymmetryIndex: number; // > 0.35 indicates dust-cloud / comet-like asymmetric ingress/egress
+  binaryVetting: BinaryVettingMetrics;
+  spectralAnalysis: SpectralAnalysisResult;
+  physicalEstimates: PhysicalEstimates;
+  dspAnomalyScore: number; // 0..100
+  primaryClass: AnomalyClass;
+  summaryHypothesis: string;
+  featureVector: number[]; // 24-dim normalized vector for MLP
+}
+
+export interface NasaExoplanetMatch {
+  matched: boolean;
+  matchMethod: 'gaia_id' | 'cone_search' | 'none';
+  planetName: string | null;
+  hostName: string | null;
+  discoveryMethod: string | null;
+  discoveryYear: number | null;
+  orbitalPeriodDays: number | null;
+  planetRadiusEarth: number | null;
+  planetMassEarth: number | null;
+  equilibriumTempK: number | null;
+  separationArcsec: number | null;
+  checkedAt: string;
+}
+
+export interface GeminiDossier {
+  primaryHypothesis: string;
+  classificationConfidence: 'High' | 'Moderate' | 'Low';
+  physicalInterpretation: string;
+  binaryFalsePositiveAssessment: string;
+  alternativeExplanations: string[];
+  recommendedFollowUp: string[];
+  generatedAt: string;
+  modelUsed: string;
+}
+
+export interface CandidateSummary {
+  id: number;
+  sourceId: string;
+  jobId: string;
+  release: GaiaRelease;
+  primaryClass: AnomalyClass;
+  noveltyStatus: NoveltyStatus;
+  triageStatus: TriageStatus;
+  dspScore: number;
+  mlScore: number | null;
+  combinedScore: number;
+  blsSnr: number;
+  orbitalPeriodDays: number | null;
+  transitDepthPpm: number | null;
+  planetRadiusEarth: number | null;
+  companionMinMassSolar: number | null;
+  photGMeanMag: number | null;
+  teffK: number | null;
+  distancePc: number | null;
+  ra: number;
+  dec: number;
+  summaryHypothesis: string;
+  nasaPlanetName: string | null;
+  nasaDiscoveryMethod: string | null;
+  hasGeminiReview: boolean;
+  userNotes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CandidateDetail extends CandidateSummary {
+  star: GaiaStarRecord;
+  dsp: DspAnalysisResult;
+  nasaMatch: NasaExoplanetMatch;
+  geminiDossier: GeminiDossier | null;
+}
+
+export interface ScanConfig {
+  name: string;
+  release: GaiaRelease;
+  cohort: ScanCohort;
+  batchSize: number;
+  maxStars: number;
+  raDeg: number;
+  decDeg: number;
+  radiusDeg: number;
+  minMag: number;
+  maxMag: number;
+  customSourceIds: string[];
+  detrendSigma: number;
+  detrendWindow: number;
+  blsMinPeriodDays: number;
+  blsMaxPeriodDays: number;
+  channels: {
+    photometry: boolean;
+    rvAndOrbits: boolean;
+    spectra: boolean;
+    compactBinaries: boolean;
+  };
+  autoGeminiTopScore: boolean;
+}
+
+export interface ScanJobRecord {
+  id: string;
+  config: ScanConfig;
+  status: ScanStatus;
+  lastSourceId: string;
+  batchIndex: number;
+  processedCount: number;
+  anomaliesFound: number;
+  knownMatches: number;
+  failedCount: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScanStreamEvent {
+  type: 'status' | 'batch_start' | 'star_processed' | 'checkpoint_saved' | 'error' | 'completed';
+  jobId: string;
+  timestamp: string;
+  message: string;
+  sourceId?: string;
+  batchIndex?: number;
+  processedCount?: number;
+  anomaliesFound?: number;
+  knownMatches?: number;
+  lastSourceId?: string;
+  candidateClass?: AnomalyClass;
+  combinedScore?: number;
+}
+
+export interface MlTrainingSampleRecord {
+  id: number;
+  sourceId: string;
+  label: 'planet_or_exotic' | 'false_positive_or_quiet';
+  subCategory: string;
+  provenance: string;
+  features: number[];
+  createdAt: string;
+}
+
+export interface MlModelMetrics {
+  accuracy: number;
+  precision: number;
+  recall: number;
+  f1: number;
+  truePositives: number;
+  falsePositives: number;
+  trueNegatives: number;
+  falseNegatives: number;
+  lossHistory: Array<{ epoch: number; trainLoss: number; valLoss: number }>;
+  featureImportance: Array<{ name: string; weight: number }>;
+}
+
+export interface MlModelRecord {
+  id: number;
+  name: string;
+  architecture: string;
+  sampleCount: number;
+  epochs: number;
+  learningRate: number;
+  metrics: MlModelMetrics;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface BenchmarkTargetResult {
+  sourceId: string;
+  labelName: string;
+  expectedCategory: 'known_transiting_planet' | 'known_rv_or_nss_orbit' | 'known_compact_binary' | 'ordinary_eclipsing_binary';
+  publishedPeriodDays: number | null;
+  publishedRadiusEarth: number | null;
+  publishedCompanionMassSolar: number | null;
+  recoveredClass: AnomalyClass;
+  recoveredPeriodDays: number | null;
+  recoveredRadiusEarth: number | null;
+  recoveredCompanionMassSolar: number | null;
+  periodErrorPercent: number | null;
+  nasaMatched: boolean;
+  nasaPlanetName: string | null;
+  dspScore: number;
+  mlScore: number | null;
+  passed: boolean;
+  diagnosticNote: string;
+  candidateId: number | null;
+}
+
+export interface BenchmarkRunRecord {
+  id: string;
+  createdAt: string;
+  totalTargets: number;
+  passedCount: number;
+  recoveryRatePercent: number;
+  results: BenchmarkTargetResult[];
+}

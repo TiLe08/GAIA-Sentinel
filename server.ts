@@ -1,0 +1,469 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import {
+  createScanJob,
+  getActiveMlModel,
+  getCandidateDetail,
+  getDashboardStats,
+  getScanJob,
+  listBenchmarkRuns,
+  listCandidates,
+  listJobCheckpoints,
+  listMlModels,
+  listMlTrainingSamples,
+  listScanJobs,
+  saveCandidateGeminiDossier,
+  updateCandidateTriage,
+  upsertCandidate,
+  upsertMlTrainingSample,
+} from './src/server/db.ts';
+import { ML_FEATURE_NAMES, runMultiModalDsp } from './src/server/dspEngine.ts';
+import { validateRelease } from './src/server/gaiaClient.ts';
+import { generateAstrophysicalReview } from './src/server/geminiTriage.ts';
+import {
+  predictWithActiveModel,
+  rescoreAllCandidatesWithActiveModel,
+  trainNeuralClassifier,
+} from './src/server/mlEngine.ts';
+import { scanOrchestrator } from './src/server/scanManager.ts';
+import type { ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
+
+function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
+  const cohortRaw = String(body.cohort ?? 'planetary_transit');
+  const allowedCohorts = [
+    'planetary_transit',
+    'nss_orbits',
+    'sky_cone',
+    'spectral_survey',
+    'custom_ids',
+    'benchmark',
+  ] as const;
+  const cohort = (allowedCohorts as readonly string[]).includes(cohortRaw)
+    ? (cohortRaw as ScanConfig['cohort'])
+    : 'planetary_transit';
+
+  const customIdsRaw = Array.isArray(body.customSourceIds)
+    ? body.customSourceIds.map((v) => String(v).trim()).filter(Boolean)
+    : typeof body.customSourceIds === 'string'
+      ? body.customSourceIds
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+  const channelsObj = (body.channels ?? {}) as Record<string, unknown>;
+
+  return {
+    name: String(body.name ?? `Gaia ${cohort.replace(/_/g, ' ')} scan`).slice(0, 80),
+    release: validateRelease(String(body.release ?? 'gaiadr3')),
+    cohort,
+    batchSize: Math.min(Math.max(Number(body.batchSize ?? 6), 1), 25),
+    maxStars: Math.min(Math.max(Number(body.maxStars ?? 24), 1), 500),
+    raDeg: Number.isFinite(Number(body.raDeg)) ? Math.min(Math.max(Number(body.raDeg), 0), 360) : 290.667,
+    decDeg: Number.isFinite(Number(body.decDeg)) ? Math.min(Math.max(Number(body.decDeg), -90), 90) : 44.5,
+    radiusDeg: Number.isFinite(Number(body.radiusDeg))
+      ? Math.min(Math.max(Number(body.radiusDeg), 0.05), 5)
+      : 0.75,
+    minMag: Number.isFinite(Number(body.minMag)) ? Math.min(Math.max(Number(body.minMag), 2), 20) : 7,
+    maxMag: Number.isFinite(Number(body.maxMag)) ? Math.min(Math.max(Number(body.maxMag), 3), 21) : 15,
+    customSourceIds: customIdsRaw.slice(0, 100),
+    detrendSigma: Number.isFinite(Number(body.detrendSigma))
+      ? Math.min(Math.max(Number(body.detrendSigma), 1.5), 8)
+      : 3.5,
+    detrendWindow: Number.isFinite(Number(body.detrendWindow))
+      ? Math.min(Math.max(Number(body.detrendWindow), 5), 120)
+      : 35,
+    blsMinPeriodDays: Number.isFinite(Number(body.blsMinPeriodDays))
+      ? Math.min(Math.max(Number(body.blsMinPeriodDays), 0.25), 20)
+      : 0.4,
+    blsMaxPeriodDays: Number.isFinite(Number(body.blsMaxPeriodDays))
+      ? Math.min(Math.max(Number(body.blsMaxPeriodDays), 1), 60)
+      : 20,
+    channels: {
+      photometry: channelsObj.photometry !== false,
+      rvAndOrbits: channelsObj.rvAndOrbits !== false,
+      spectra: channelsObj.spectra !== false,
+      compactBinaries: channelsObj.compactBinaries !== false,
+    },
+    autoGeminiTopScore: Boolean(body.autoGeminiTopScore),
+  };
+}
+
+function escapeCsvCell(val: unknown): string {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+async function startServer() {
+  const app = express();
+  const PORT = Number(process.env.PORT ?? 3000);
+
+  app.use(express.json({ limit: '2mb' }));
+
+  // --- Overview Telemetry ---
+  app.get('/api/stats', (_req, res) => {
+    res.json(getDashboardStats());
+  });
+
+  // --- Scan Jobs & Resumable Checkpoints ---
+  app.get('/api/scans', (_req, res) => {
+    res.json({ jobs: listScanJobs() });
+  });
+
+  app.post('/api/scans', (req, res) => {
+    try {
+      const config = sanitizeScanConfig((req.body ?? {}) as Record<string, unknown>);
+      const id = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const job = createScanJob(id, config);
+      res.status(201).json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid scan configuration' });
+    }
+  });
+
+  app.get('/api/scans/:id', (req, res) => {
+    const job = getScanJob(req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Scan job not found' });
+      return;
+    }
+    res.json({
+      job,
+      checkpoints: listJobCheckpoints(job.id),
+      isActive: scanOrchestrator.isJobRunning(job.id),
+    });
+  });
+
+  app.post('/api/scans/:id/start', (req, res) => {
+    try {
+      const job = scanOrchestrator.startJob(req.params.id);
+      res.json({ job });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Unable to start scan' });
+    }
+  });
+
+  app.post('/api/scans/:id/pause', (req, res) => {
+    try {
+      const job = scanOrchestrator.pauseJob(req.params.id);
+      res.json({ job });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Unable to pause scan' });
+    }
+  });
+
+  app.post('/api/scans/:id/reset', (req, res) => {
+    try {
+      const job = scanOrchestrator.resetJobCursor(req.params.id);
+      res.json({ job });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Unable to reset scan cursor' });
+    }
+  });
+
+  app.get('/api/scans/:id/stream', (req, res) => {
+    const jobId = req.params.id;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const listener = (event: ScanStreamEvent) => {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    };
+
+    const channel = jobId === 'all' ? 'all' : `job:${jobId}`;
+    scanOrchestrator.on(channel, listener);
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      scanOrchestrator.off(channel, listener);
+    });
+  });
+
+  // --- Curated Discoveries & Candidate Inspector ---
+  app.get('/api/candidates', (req, res) => {
+    const minScoreParam = req.query.minScore ? Number(req.query.minScore) : undefined;
+    const candidates = listCandidates({
+      primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
+      noveltyStatus: req.query.noveltyStatus ? String(req.query.noveltyStatus) : undefined,
+      triageStatus: req.query.triageStatus ? String(req.query.triageStatus) : undefined,
+      minScore: minScoreParam,
+      search: req.query.search ? String(req.query.search) : undefined,
+      sortBy: req.query.sortBy ? String(req.query.sortBy) : 'score',
+      limit: req.query.limit ? Number(req.query.limit) : 250,
+    });
+    res.json({ candidates });
+  });
+
+  app.get('/api/candidates/export', (req, res) => {
+    const format = String(req.query.format ?? 'csv').toLowerCase();
+    const candidates = listCandidates({
+      primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
+      noveltyStatus: req.query.noveltyStatus ? String(req.query.noveltyStatus) : undefined,
+      triageStatus: req.query.triageStatus ? String(req.query.triageStatus) : undefined,
+      limit: 1000,
+    });
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Disposition', 'attachment; filename="gaia-sentinel-discoveries.json"');
+      res.send(JSON.stringify(candidates, null, 2));
+      return;
+    }
+
+    const headers = [
+      'id',
+      'sourceId',
+      'release',
+      'primaryClass',
+      'noveltyStatus',
+      'triageStatus',
+      'combinedScore',
+      'dspScore',
+      'mlScore',
+      'blsSnr',
+      'orbitalPeriodDays',
+      'transitDepthPpm',
+      'planetRadiusEarth',
+      'companionMinMassSolar',
+      'photGMeanMag',
+      'teffK',
+      'distancePc',
+      'ra',
+      'dec',
+      'nasaPlanetName',
+      'summaryHypothesis',
+    ];
+    const lines = [
+      headers.join(','),
+      ...candidates.map((c) =>
+        headers.map((h) => escapeCsvCell((c as unknown as Record<string, unknown>)[h])).join(',')
+      ),
+    ];
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="gaia-sentinel-discoveries.csv"');
+    res.send(lines.join('\n'));
+  });
+
+  app.get('/api/candidates/:id', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    const detail = getCandidateDetail(id);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    res.json({ candidate: detail });
+  });
+
+  app.patch('/api/candidates/:id', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let triageStatus: TriageStatus | undefined;
+    if (body.triageStatus !== undefined) {
+      const s = String(body.triageStatus);
+      if (s === 'unreviewed' || s === 'watchlist' || s === 'dismissed') {
+        triageStatus = s;
+      }
+    }
+    const userNotes = typeof body.userNotes === 'string' ? body.userNotes.slice(0, 4000) : undefined;
+    const updated = updateCandidateTriage(id, { triageStatus, userNotes });
+    if (!updated) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    res.json({ candidate: updated });
+  });
+
+  // Real-time interactive re-detrending & BLS parameter override on cached star telemetry
+  app.post('/api/candidates/:id/reanalyze', (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    const detail = getCandidateDetail(id);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const dsp = runMultiModalDsp(detail.star, {
+      detrendSigma: Math.min(Math.max(Number(body.detrendSigma ?? 3.5), 1.5), 8),
+      detrendWindow: Math.min(Math.max(Number(body.detrendWindow ?? 35), 5), 120),
+      blsMinPeriodDays: Math.min(Math.max(Number(body.blsMinPeriodDays ?? 0.4), 0.25), 20),
+      blsMaxPeriodDays: Math.min(Math.max(Number(body.blsMaxPeriodDays ?? 20), 1), 60),
+      channels: {
+        photometry: true,
+        rvAndOrbits: true,
+        spectra: true,
+        compactBinaries: true,
+      },
+    });
+    const mlScore = predictWithActiveModel(dsp.featureVector);
+    upsertCandidate({
+      star: detail.star,
+      jobId: detail.jobId,
+      dsp,
+      nasaMatch: detail.nasaMatch,
+      mlScore,
+      noveltyStatus: detail.noveltyStatus,
+    });
+    const refreshed = getCandidateDetail(id);
+    res.json({ candidate: refreshed });
+  });
+
+  app.post('/api/candidates/:id/ai-review', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    const detail = getCandidateDetail(id);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    try {
+      const dossier = await generateAstrophysicalReview(detail);
+      saveCandidateGeminiDossier(id, dossier);
+      res.json({ dossier });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gemini astrophysical review failed';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // --- Trainable Neural Classifier (MLP) ---
+  app.get('/api/ml/status', (_req, res) => {
+    const samples = listMlTrainingSamples();
+    const active = getActiveMlModel();
+    res.json({
+      featureNames: ML_FEATURE_NAMES,
+      samples,
+      activeModel: active?.record ?? null,
+      models: listMlModels(),
+    });
+  });
+
+  app.post('/api/ml/seed-dataset', async (_req, res) => {
+    try {
+      const summary = await scanOrchestrator.seedLiveMlTrainingDataset();
+      res.json({
+        summary,
+        samples: listMlTrainingSamples(),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch ESA Gaia training stars',
+      });
+    }
+  });
+
+  app.post('/api/ml/samples', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const candidateId = Number(body.candidateId);
+    const label = String(body.label);
+    if (
+      !Number.isInteger(candidateId) ||
+      (label !== 'planet_or_exotic' && label !== 'false_positive_or_quiet')
+    ) {
+      res.status(400).json({ error: 'Provide a valid candidateId and label.' });
+      return;
+    }
+    const detail = getCandidateDetail(candidateId);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found.' });
+      return;
+    }
+    upsertMlTrainingSample({
+      sourceId: detail.sourceId,
+      label,
+      subCategory: detail.primaryClass,
+      provenance: 'Analyst Manual Label',
+      features: detail.dsp.featureVector,
+    });
+    res.json({ samples: listMlTrainingSamples() });
+  });
+
+  app.post('/api/ml/train', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const model = trainNeuralClassifier({
+        name: typeof body.name === 'string' ? body.name : undefined,
+        epochs: Number(body.epochs ?? 80),
+        learningRate: Number(body.learningRate ?? 0.025),
+      });
+      const rescoredCount = rescoreAllCandidatesWithActiveModel();
+      res.json({ model, rescoredCount, models: listMlModels() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Training failed' });
+    }
+  });
+
+  app.post('/api/ml/rescore', (_req, res) => {
+    const rescoredCount = rescoreAllCandidatesWithActiveModel();
+    res.json({ rescoredCount });
+  });
+
+  // --- Ground-Truth Benchmark Calibration ---
+  app.get('/api/benchmark/runs', (_req, res) => {
+    res.json({ runs: listBenchmarkRuns() });
+  });
+
+  app.post('/api/benchmark/run', async (_req, res) => {
+    try {
+      const run = await scanOrchestrator.runBenchmarkVerification();
+      res.json({ run });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Benchmark verification failed against ESA Gaia Archive',
+      });
+    }
+  });
+
+  // --- Vite Dev Middleware or Production Static Bundle ---
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(process.cwd(), 'dist');
+
+  if (!isProd || !fs.existsSync(distDir)) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Gaia Sentinel server running at http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Gaia Sentinel server:', err);
+  process.exit(1);
+});

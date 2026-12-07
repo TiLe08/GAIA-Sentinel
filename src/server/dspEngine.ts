@@ -1,0 +1,1100 @@
+import type {
+  AnomalyClass,
+  BinaryVettingMetrics,
+  DetrendedPoint,
+  DspAnalysisResult,
+  GaiaStarRecord,
+  PeriodogramPeak,
+  PhotometryPoint,
+  PhysicalEstimates,
+  SpectralAnalysisResult,
+  SpectrumPoint,
+} from '../shared/types.ts';
+
+export interface DspParams {
+  detrendSigma: number;
+  detrendWindow: number;
+  blsMinPeriodDays: number;
+  blsMaxPeriodDays: number;
+  channels: {
+    photometry: boolean;
+    rvAndOrbits: boolean;
+    spectra: boolean;
+    compactBinaries: boolean;
+  };
+}
+
+export const ML_FEATURE_NAMES: string[] = [
+  'BLS Transit SNR',
+  'Transit Depth (log ppm)',
+  'Orbital Period (log d)',
+  'V-Shape Ratio',
+  'Odd-Even Depth Sigma',
+  'Secondary Eclipse SNR',
+  'Lomb-Scargle Power',
+  'Aperiodic Dip Score',
+  'Dip Asymmetry Index',
+  'RUWE Astrometric Excess',
+  'RV Scatter Ratio',
+  'Dark Companion Mass (log Msun)',
+  'Binary Mass Function',
+  'Spectral Max Residual Sigma',
+  'Infrared Excess Index',
+  'Stellar Radius (Rsun)',
+  'Fold Bin 1 (Pre-Ingress)',
+  'Fold Bin 2 (Ingress)',
+  'Fold Bin 3 (Center Left)',
+  'Fold Bin 4 (Transit Core)',
+  'Fold Bin 5 (Transit Core)',
+  'Fold Bin 6 (Center Right)',
+  'Fold Bin 7 (Egress)',
+  'Fold Bin 8 (Post-Egress)',
+];
+
+const SOLAR_RADIUS_IN_EARTH = 109.076;
+const JUPITER_RADIUS_IN_EARTH = 11.209;
+const SOLAR_MASS_IN_JUPITER = 1047.56;
+const SOLAR_MASS_IN_EARTH = 332946;
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) * 0.5 : sorted[mid];
+}
+
+function mad(values: number[], med?: number): number {
+  if (values.length === 0) return 0;
+  const m = med ?? median(values);
+  const diffs = values.map((v) => Math.abs(v - m));
+  return median(diffs) * 1.4826;
+}
+
+function estimateStellarMassFromTeff(teffK: number | null): number {
+  if (!teffK || teffK < 2500) return 1.0;
+  if (teffK >= 7500) return 1.75;
+  if (teffK >= 6200) return 1.25;
+  if (teffK >= 5400) return 1.0;
+  if (teffK >= 4500) return 0.78;
+  return 0.52;
+}
+
+function estimateStellarRadiusFromTeff(teffK: number | null, logg: number | null, massSolar: number): number {
+  if (logg !== null && logg > 0.5 && logg < 5.5) {
+    // g / g_sun = M / R^2 -> R = sqrt(M / 10^(logg - 4.438))
+    const r = Math.sqrt(massSolar / Math.pow(10, logg - 4.438));
+    if (Number.isFinite(r) && r > 0.08 && r < 200) return r;
+  }
+  if (!teffK) return 1.0;
+  if (teffK >= 7000) return 1.6;
+  if (teffK >= 6000) return 1.15;
+  if (teffK >= 5300) return 0.98;
+  if (teffK >= 4400) return 0.76;
+  return 0.52;
+}
+
+// --- 1. Photometric Detrending & Sigma Clipping ---
+
+function detrendLightCurve(
+  rawPoints: PhotometryPoint[],
+  sigmaClip: number,
+  windowDays: number
+): DetrendedPoint[] {
+  const gPoints = rawPoints.filter(
+    (p) => p.band === 'G' && !p.rejectedByPhotometry && !p.rejectedByVariability
+  );
+  const working =
+    gPoints.length >= 12
+      ? gPoints
+      : rawPoints.filter((p) => !p.rejectedByPhotometry && !p.rejectedByVariability);
+
+  if (working.length === 0) return [];
+
+  const fluxes = working.map((p) => p.flux);
+  const globalMed = median(fluxes);
+  if (globalMed <= 0) return [];
+
+  const normFluxes = working.map((p) => p.flux / globalMed);
+  const globalScatter = Math.max(mad(normFluxes, 1.0), 0.0005);
+
+  const result: DetrendedPoint[] = [];
+  const halfWin = Math.max(windowDays * 0.5, 5);
+
+  for (let i = 0; i < working.length; i++) {
+    const t = working[i].time;
+    const f = normFluxes[i];
+
+    // Clip upward flare spikes only; preserve downward transits/dips
+    const isUpwardOutlier = f - 1.0 > sigmaClip * globalScatter;
+
+    // Local sliding-median baseline excluding strong downward dips (> 2.5 sigma)
+    const localNeighbors: number[] = [];
+    for (let j = 0; j < working.length; j++) {
+      if (Math.abs(working[j].time - t) <= halfWin) {
+        const nf = normFluxes[j];
+        if (nf >= 1.0 - 2.5 * globalScatter && nf <= 1.0 + sigmaClip * globalScatter) {
+          localNeighbors.push(nf);
+        }
+      }
+    }
+
+    const baseline = localNeighbors.length >= 4 ? median(localNeighbors) : 1.0;
+    const detrended = baseline > 0 ? f / baseline : f;
+
+    result.push({
+      time: t,
+      rawFluxNorm: Number(f.toFixed(6)),
+      detrendedFlux: Number(detrended.toFixed(6)),
+      baselineFlux: Number(baseline.toFixed(6)),
+      phase: 0,
+      isOutlier: isUpwardOutlier,
+      band: working[i].band,
+    });
+  }
+
+  return result;
+}
+
+// --- 2. Box Least Squares (BLS) & Lomb-Scargle ---
+
+interface BlsOutcome {
+  bestPeriod: number | null;
+  bestEpoch: number | null;
+  bestDepth: number; // fractional flux drop
+  bestDurationDays: number;
+  bestSnr: number;
+  periodogram: PeriodogramPeak[];
+  vShapeRatio: number;
+  oddEvenSigma: number;
+  secondarySnr: number;
+  foldProfile8: number[];
+}
+
+function evaluateTrialPeriodBls(
+  times: number[],
+  fluxes: number[],
+  scatter: number,
+  period: number
+): {
+  snr: number;
+  depth: number;
+  epoch: number;
+  durationFrac: number;
+  centerPhase: number;
+} {
+  const n = times.length;
+  const numBins = 40;
+  const binSum = new Float64Array(numBins);
+  const binCount = new Int32Array(numBins);
+
+  const t0Ref = times[0];
+  for (let i = 0; i < n; i++) {
+    const ph = (((times[i] - t0Ref) / period) % 1 + 1) % 1;
+    const b = Math.min(numBins - 1, Math.floor(ph * numBins));
+    binSum[b] += fluxes[i] - 1.0;
+    binCount[b] += 1;
+  }
+
+  let bestSnr = 0;
+  let bestDepth = 0;
+  let bestStartBin = 0;
+  let bestWidthBins = 2;
+
+  // Try transit widths from 1 bin (2.5% of orbit) to 5 bins (12.5% of orbit)
+  for (let w = 1; w <= 5; w++) {
+    for (let start = 0; start < numBins; start++) {
+      let inSum = 0;
+      let inCnt = 0;
+      for (let k = 0; k < w; k++) {
+        const idx = (start + k) % numBins;
+        inSum += binSum[idx];
+        inCnt += binCount[idx];
+      }
+      if (inCnt < 2) continue;
+      const outCnt = n - inCnt;
+      if (outCnt < 6) continue;
+
+      const meanIn = inSum / inCnt;
+      if (meanIn >= -0.0004) continue; // Only downward dips
+
+      const depth = -meanIn;
+      const snr = depth / (scatter / Math.sqrt(inCnt));
+      if (snr > bestSnr) {
+        bestSnr = snr;
+        bestDepth = depth;
+        bestStartBin = start;
+        bestWidthBins = w;
+      }
+    }
+  }
+
+  const centerPhase = ((bestStartBin + bestWidthBins * 0.5) / numBins) % 1;
+  const epoch = t0Ref + centerPhase * period;
+  return {
+    snr: bestSnr,
+    depth: bestDepth,
+    epoch,
+    durationFrac: bestWidthBins / numBins,
+    centerPhase,
+  };
+}
+
+function runBlsSearch(
+  points: DetrendedPoint[],
+  minP: number,
+  maxP: number,
+  hintPeriod: number | null
+): BlsOutcome {
+  const clean = points.filter((p) => !p.isOutlier);
+  if (clean.length < 12) {
+    return {
+      bestPeriod: null,
+      bestEpoch: null,
+      bestDepth: 0,
+      bestDurationDays: 0,
+      bestSnr: 0,
+      periodogram: [],
+      vShapeRatio: 0,
+      oddEvenSigma: 0,
+      secondarySnr: 0,
+      foldProfile8: [0, 0, 0, 0, 0, 0, 0, 0],
+    };
+  }
+
+  const times = clean.map((p) => p.time);
+  const fluxes = clean.map((p) => p.detrendedFlux);
+  const scatter = Math.max(mad(fluxes, median(fluxes)), 0.0008);
+
+  const pMin = Math.max(0.25, minP);
+  const pMax = Math.max(pMin + 0.5, Math.min(maxP, 60));
+
+  // Frequency-uniform grid (proper astronomical sampling)
+  const fMin = 1 / pMax;
+  const fMax = 1 / pMin;
+  const numGrid = 260;
+  const df = (fMax - fMin) / numGrid;
+
+  const candidatePeriods: number[] = [];
+  for (let i = 0; i <= numGrid; i++) {
+    candidatePeriods.push(1 / (fMin + i * df));
+  }
+
+  // Fine grid around Gaia vari_planetary_transit hint if available
+  if (hintPeriod && hintPeriod >= 0.15 && hintPeriod <= 120) {
+    for (let k = -20; k <= 20; k++) {
+      const p = hintPeriod * (1 + k * 0.0008);
+      if (p > 0.1) candidatePeriods.push(p);
+    }
+  }
+
+  let best = { snr: 0, depth: 0, epoch: times[0], durationFrac: 0.05, centerPhase: 0.5, period: pMin };
+  const rawPeaks: PeriodogramPeak[] = [];
+
+  for (const period of candidatePeriods) {
+    const res = evaluateTrialPeriodBls(times, fluxes, scatter, period);
+    rawPeaks.push({ periodDays: Number(period.toFixed(5)), power: Number(res.snr.toFixed(3)) });
+    if (res.snr > best.snr) {
+      best = { ...res, period };
+    }
+  }
+
+  // Local fine refinement around top peak
+  const coarsePeriod = best.period;
+  for (let k = -25; k <= 25; k++) {
+    const p = coarsePeriod * (1 + k * 0.0004);
+    if (p <= 0.1) continue;
+    const res = evaluateTrialPeriodBls(times, fluxes, scatter, p);
+    if (res.snr > best.snr) {
+      best = { ...res, period: p };
+    }
+  }
+
+  // Downsample periodogram sorted by period ascending (max 120 bins for crisp SVG plotting)
+  rawPeaks.sort((a, b) => a.periodDays - b.periodDays);
+  const periodogram: PeriodogramPeak[] = [];
+  const stride = Math.max(1, Math.floor(rawPeaks.length / 110));
+  for (let i = 0; i < rawPeaks.length; i += stride) {
+    let localMax = rawPeaks[i];
+    for (let j = i; j < Math.min(i + stride, rawPeaks.length); j++) {
+      if (rawPeaks[j].power > localMax.power) localMax = rawPeaks[j];
+    }
+    periodogram.push(localMax);
+  }
+
+  // Compute detailed phase-folded diagnostics (V-shape, odd/even, secondary eclipse, 8-bin profile)
+  const durationDays = Math.max(best.period * best.durationFrac, 0.02);
+  const halfDurPhase = Math.max(best.durationFrac * 0.5, 0.02);
+
+  const inCoreFlux: number[] = [];
+  const inWingFlux: number[] = [];
+  const oddDepths: number[] = [];
+  const evenDepths: number[] = [];
+  const secondaryFlux: number[] = [];
+
+  const foldWindow = Math.min(0.25, Math.max(halfDurPhase * 2.5, 0.08));
+  const foldSum = new Float64Array(8);
+  const foldCnt = new Int32Array(8);
+
+  for (let i = 0; i < clean.length; i++) {
+    const cycles = (clean[i].time - best.epoch) / best.period;
+    const cycleIdx = Math.round(cycles);
+    let phaseCentered = cycles - cycleIdx; // -0.5 .. +0.5
+    if (phaseCentered > 0.5) phaseCentered -= 1;
+    if (phaseCentered < -0.5) phaseCentered += 1;
+
+    const absPh = Math.abs(phaseCentered);
+    const drop = 1.0 - clean[i].detrendedFlux;
+
+    if (absPh <= halfDurPhase * 0.45) {
+      inCoreFlux.push(drop);
+    } else if (absPh <= halfDurPhase) {
+      inWingFlux.push(drop);
+    }
+
+    if (absPh <= halfDurPhase) {
+      if (Math.abs(cycleIdx) % 2 === 0) {
+        evenDepths.push(drop);
+      } else {
+        oddDepths.push(drop);
+      }
+    }
+
+    if (Math.abs(absPh - 0.5) <= halfDurPhase) {
+      secondaryFlux.push(drop);
+    }
+
+    if (absPh <= foldWindow) {
+      const normPos = (phaseCentered + foldWindow) / (2 * foldWindow);
+      const bin = Math.min(7, Math.max(0, Math.floor(normPos * 8)));
+      foldSum[bin] += clean[i].detrendedFlux - 1.0;
+      foldCnt[bin] += 1;
+    }
+  }
+
+  const coreMean = inCoreFlux.length > 0 ? median(inCoreFlux) : best.depth;
+  const wingMean = inWingFlux.length > 0 ? median(inWingFlux) : coreMean * 0.7;
+  // U-shape has wingMean ~ coreMean -> vShapeRatio near 0; V-shape has wingMean << coreMean -> vShapeRatio near 1
+  const vShapeRatio =
+    coreMean > 0.0005 ? Math.min(1, Math.max(0, 1 - wingMean / coreMean)) : 0;
+
+  let oddEvenSigma = 0;
+  if (oddDepths.length >= 2 && evenDepths.length >= 2) {
+    const diff = Math.abs(median(oddDepths) - median(evenDepths));
+    const se = scatter * Math.sqrt(1 / oddDepths.length + 1 / evenDepths.length);
+    oddEvenSigma = se > 0 ? diff / se : 0;
+  }
+
+  let secondarySnr = 0;
+  if (secondaryFlux.length >= 2) {
+    const secDepth = median(secondaryFlux);
+    if (secDepth > 0) {
+      secondarySnr = secDepth / (scatter / Math.sqrt(secondaryFlux.length));
+    }
+  }
+
+  const foldProfile8 = Array.from({ length: 8 }, (_, idx) => {
+    if (foldCnt[idx] === 0) return 0;
+    return Number((foldSum[idx] / foldCnt[idx] / Math.max(best.depth, 0.005)).toFixed(4));
+  });
+
+  return {
+    bestPeriod: Number(best.period.toFixed(6)),
+    bestEpoch: Number(best.epoch.toFixed(5)),
+    bestDepth: best.depth,
+    bestDurationDays: durationDays,
+    bestSnr: Number(best.snr.toFixed(2)),
+    periodogram,
+    vShapeRatio: Number(vShapeRatio.toFixed(3)),
+    oddEvenSigma: Number(oddEvenSigma.toFixed(2)),
+    secondarySnr: Number(secondarySnr.toFixed(2)),
+    foldProfile8,
+  };
+}
+
+function runLombScargle(points: DetrendedPoint[], minP: number, maxP: number): { period: number | null; power: number } {
+  const clean = points.filter((p) => !p.isOutlier);
+  if (clean.length < 12) return { period: null, power: 0 };
+
+  const times = clean.map((p) => p.time);
+  const ys = clean.map((p) => p.detrendedFlux);
+  const meanY = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const centered = ys.map((y) => y - meanY);
+  const variance = centered.reduce((acc, v) => acc + v * v, 0);
+  if (variance <= 1e-12) return { period: null, power: 0 };
+
+  const fMin = 1 / Math.max(maxP, 2);
+  const fMax = 1 / Math.max(minP, 0.25);
+  const steps = 140;
+  const df = (fMax - fMin) / steps;
+
+  let bestPower = 0;
+  let bestPeriod = minP;
+
+  for (let s = 0; s <= steps; s++) {
+    const omega = 2 * Math.PI * (fMin + s * df);
+    let sin2 = 0;
+    let cos2 = 0;
+    for (let i = 0; i < times.length; i++) {
+      sin2 += Math.sin(2 * omega * times[i]);
+      cos2 += Math.cos(2 * omega * times[i]);
+    }
+    const tau = Math.atan2(sin2, cos2) / (2 * omega);
+
+    let yc = 0;
+    let ysSum = 0;
+    let cc = 0;
+    let ss = 0;
+    for (let i = 0; i < times.length; i++) {
+      const angle = omega * (times[i] - tau);
+      const c = Math.cos(angle);
+      const sn = Math.sin(angle);
+      yc += centered[i] * c;
+      ysSum += centered[i] * sn;
+      cc += c * c;
+      ss += sn * sn;
+    }
+    const power = ((cc > 1e-9 ? (yc * yc) / cc : 0) + (ss > 1e-9 ? (ysSum * ysSum) / ss : 0)) / variance;
+    if (power > bestPower) {
+      bestPower = power;
+      bestPeriod = (2 * Math.PI) / omega;
+    }
+  }
+
+  return {
+    period: Number(bestPeriod.toFixed(5)),
+    power: Number(Math.min(1, bestPower).toFixed(3)),
+  };
+}
+
+// --- 3. Aperiodic / Dust-Cloud Dipper Detector ---
+
+function analyzeAperiodicDips(points: DetrendedPoint[]): {
+  dipScore: number;
+  dipCount: number;
+  deepestDipPercent: number;
+  asymmetryIndex: number;
+} {
+  const clean = points.filter((p) => !p.isOutlier);
+  if (clean.length < 10) {
+    return { dipScore: 0, dipCount: 0, deepestDipPercent: 0, asymmetryIndex: 0 };
+  }
+
+  const fluxes = clean.map((p) => p.detrendedFlux);
+  const scatter = Math.max(mad(fluxes, 1.0), 0.002);
+
+  let dipCount = 0;
+  let deepestDrop = 0;
+  let deepestIdx = -1;
+
+  for (let i = 0; i < clean.length; i++) {
+    const drop = 1.0 - clean[i].detrendedFlux;
+    if (drop > Math.max(0.015, 3.8 * scatter)) {
+      dipCount++;
+      if (drop > deepestDrop) {
+        deepestDrop = drop;
+        deepestIdx = i;
+      }
+    }
+  }
+
+  let asymmetryIndex = 0;
+  if (deepestIdx > 0 && deepestIdx < clean.length - 1) {
+    const dtIn = Math.max(0.01, clean[deepestIdx].time - clean[deepestIdx - 1].time);
+    const dtOut = Math.max(0.01, clean[deepestIdx + 1].time - clean[deepestIdx].time);
+    const slopeIn = Math.abs(clean[deepestIdx - 1].detrendedFlux - clean[deepestIdx].detrendedFlux) / dtIn;
+    const slopeOut = Math.abs(clean[deepestIdx + 1].detrendedFlux - clean[deepestIdx].detrendedFlux) / dtOut;
+    const denom = slopeIn + slopeOut;
+    if (denom > 1e-9) {
+      asymmetryIndex = Math.abs(slopeIn - slopeOut) / denom;
+    }
+  }
+
+  const deepestDipPercent = Number((deepestDrop * 100).toFixed(2));
+  const rawScore = Math.min(
+    100,
+    dipCount * 10 + deepestDipPercent * 8 + (asymmetryIndex > 0.35 ? 18 : 0)
+  );
+
+  return {
+    dipScore: Number(rawScore.toFixed(1)),
+    dipCount,
+    deepestDipPercent,
+    asymmetryIndex: Number(asymmetryIndex.toFixed(3)),
+  };
+}
+
+// --- 4. NSS Orbital & Compact-Object Mass Function Engine ---
+
+function solveDarkCompanionMassSolar(m1Solar: number, massFuncSolar: number): number | null {
+  if (!Number.isFinite(massFuncSolar) || massFuncSolar <= 0) return null;
+  // Solve m2^3 / (m1 + m2)^2 = fM via Newton-Raphson
+  let m2 = Math.max(Math.cbrt(massFuncSolar * m1Solar * m1Solar), massFuncSolar);
+  for (let iter = 0; iter < 40; iter++) {
+    const denom = m1Solar + m2;
+    const val = (m2 * m2 * m2) / (denom * denom) - massFuncSolar;
+    const deriv = (3 * m2 * m2 * denom - 2 * m2 * m2 * m2) / (denom * denom * denom);
+    if (Math.abs(deriv) < 1e-12) break;
+    const next = m2 - val / deriv;
+    if (next <= 0) {
+      m2 *= 0.5;
+    } else {
+      if (Math.abs(next - m2) < 1e-7) {
+        m2 = next;
+        break;
+      }
+      m2 = next;
+    }
+  }
+  return Number.isFinite(m2) && m2 > 0 ? m2 : null;
+}
+
+function computeNssMassFunction(star: GaiaStarRecord, m1Solar: number): {
+  massFunctionSolar: number | null;
+  companionMinMassSolar: number | null;
+  method: 'rv_nss_orbit' | 'astrometric_nss' | 'none';
+} {
+  const nss = star.nssOrbit;
+  if (!nss || !nss.periodDays || nss.periodDays <= 0) {
+    return { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' };
+  }
+
+  // Case A: Spectroscopic SB1 orbit (exact radial velocity binary mass function)
+  if (nss.semiAmplitudeKmS !== null && nss.semiAmplitudeKmS > 0) {
+    const ecc = nss.eccentricity !== null ? Math.min(Math.max(nss.eccentricity, 0), 0.96) : 0;
+    // f(M) [M_sun] = 1.0361e-7 * (1 - e^2)^(3/2) * K1[km/s]^3 * P[days]
+    const fM =
+      1.0361e-7 *
+      Math.pow(1 - ecc * ecc, 1.5) *
+      Math.pow(nss.semiAmplitudeKmS, 3) *
+      nss.periodDays;
+    const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
+    return {
+      massFunctionSolar: Number(fM.toExponential(4)),
+      companionMinMassSolar: m2 !== null ? Number(m2.toFixed(4)) : null,
+      method: 'rv_nss_orbit',
+    };
+  }
+
+  // Case B: Astrometric Orbital solution (Thiele-Innes A, B, F, G -> Campbell semi-major axis a0)
+  if (
+    nss.aThieleInnes !== null &&
+    nss.bThieleInnes !== null &&
+    nss.fThieleInnes !== null &&
+    nss.gThieleInnes !== null &&
+    star.parallaxMas !== null &&
+    star.parallaxMas > 0.1
+  ) {
+    const A = nss.aThieleInnes;
+    const B = nss.bThieleInnes;
+    const F = nss.fThieleInnes;
+    const G = nss.gThieleInnes;
+
+    const u = 0.5 * (A * A + B * B + F * F + G * G);
+    const v = A * G - B * F;
+    const disc = Math.sqrt(Math.max(0, u * u - v * v));
+    const a0Mas = Math.sqrt(Math.max(0, u + disc));
+    const a0Au = a0Mas / star.parallaxMas;
+    const pYears = nss.periodDays / 365.25;
+
+    // Astrometric mass function assuming dark companion (flux ratio ~ 0): a0^3 / P_yr^2 = M2^3 / (M1 + M2)^2
+    const fM = (a0Au * a0Au * a0Au) / (pYears * pYears);
+    const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
+    return {
+      massFunctionSolar: Number(fM.toExponential(4)),
+      companionMinMassSolar: m2 !== null ? Number(m2.toFixed(4)) : null,
+      method: 'astrometric_nss',
+    };
+  }
+
+  return { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' };
+}
+
+// --- 5. Spectroscopic Anomaly Engine (XP_SAMPLED & RVS) ---
+
+const KNOWN_SPECTRAL_LINES: Array<{ nm: number; tol: number; name: string }> = [
+  { nm: 395.0, tol: 7, name: 'Ca II H&K' },
+  { nm: 434.0, tol: 6, name: 'H-gamma' },
+  { nm: 486.1, tol: 7, name: 'H-beta' },
+  { nm: 500.7, tol: 6, name: '[O III]' },
+  { nm: 589.3, tol: 7, name: 'Na I D' },
+  { nm: 656.3, tol: 8, name: 'H-alpha' },
+  { nm: 705.0, tol: 12, name: 'TiO Band' },
+  { nm: 849.8, tol: 3, name: 'Ca II IRT 850' },
+  { nm: 854.2, tol: 3, name: 'Ca II IRT 854' },
+  { nm: 866.2, tol: 3, name: 'Ca II IRT 866' },
+];
+
+function identifySpectralSpecies(nm: number): string {
+  for (const line of KNOWN_SPECTRAL_LINES) {
+    if (Math.abs(nm - line.nm) <= line.tol) return line.name;
+  }
+  if (nm > 880) return 'NIR Continuum / Dust';
+  if (nm < 410) return 'Near-UV Excess';
+  return 'Unidentified Feature';
+}
+
+function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnalysisResult {
+  const active = xp.length >= 12 ? xp : rvs;
+  if (active.length < 10) {
+    return {
+      pointsAnalyzed: active.length,
+      continuumRms: 0,
+      maxDeviationSigma: 0,
+      emissionLinesDetected: [],
+      absorptionAnomalies: [],
+      infraredExcessIndex: 0,
+      spectralAnomalyScore: 0,
+      continuumModel: [],
+    };
+  }
+
+  const fluxes = active.map((p) => p.flux);
+  const peakFlux = Math.max(...fluxes.map((v) => Math.abs(v)), 1e-22);
+  const norm = fluxes.map((f) => f / peakFlux);
+
+  // Smooth sliding-window continuum baseline (width 9 points)
+  const continuum: number[] = [];
+  const halfW = 4;
+  for (let i = 0; i < norm.length; i++) {
+    const slice = norm.slice(Math.max(0, i - halfW), Math.min(norm.length, i + halfW + 1));
+    continuum.push(median(slice));
+  }
+
+  const residuals = norm.map((f, i) => f - continuum[i]);
+  const scatter = Math.max(mad(residuals, 0), 0.008);
+
+  const emission: SpectralAnalysisResult['emissionLinesDetected'] = [];
+  const absorption: SpectralAnalysisResult['absorptionAnomalies'] = [];
+  let maxSigma = 0;
+
+  const continuumModel = active.map((pt, i) => {
+    const sigma = residuals[i] / scatter;
+    if (Math.abs(sigma) > maxSigma) maxSigma = Math.abs(sigma);
+
+    if (sigma > 3.6 && i > 2 && i < active.length - 3) {
+      emission.push({
+        wavelengthNm: Number(pt.wavelengthNm.toFixed(1)),
+        sigma: Number(sigma.toFixed(2)),
+        likelySpecies: identifySpectralSpecies(pt.wavelengthNm),
+      });
+    } else if (sigma < -3.8 && i > 2 && i < active.length - 3) {
+      absorption.push({
+        wavelengthNm: Number(pt.wavelengthNm.toFixed(1)),
+        sigma: Number(Math.abs(sigma).toFixed(2)),
+        likelySpecies: identifySpectralSpecies(pt.wavelengthNm),
+      });
+    }
+
+    return {
+      wavelengthNm: Number(pt.wavelengthNm.toFixed(1)),
+      modelFlux: Number((continuum[i] * peakFlux).toExponential(4)),
+      residualSigma: Number(sigma.toFixed(2)),
+    };
+  });
+
+  // Deduplicate neighboring peaks within 15 nm
+  const compactFeatures = <T extends { wavelengthNm: number; sigma: number }>(items: T[]): T[] => {
+    const out: T[] = [];
+    for (const item of items.sort((a, b) => b.sigma - a.sigma)) {
+      if (!out.some((o) => Math.abs(o.wavelengthNm - item.wavelengthNm) < 15)) {
+        out.push(item);
+      }
+      if (out.length >= 4) break;
+    }
+    return out;
+  };
+
+  const topEmission = compactFeatures(emission);
+  const topAbsorption = compactFeatures(absorption);
+
+  // Near-IR excess check (> 850 nm vs 650-750 nm)
+  const midPts = norm.filter((_, i) => active[i].wavelengthNm >= 620 && active[i].wavelengthNm <= 760);
+  const redPts = norm.filter((_, i) => active[i].wavelengthNm >= 860);
+  let irExcess = 0;
+  if (midPts.length > 0 && redPts.length > 0) {
+    const ratio = median(redPts) / Math.max(median(midPts), 0.05);
+    irExcess = Number(Math.max(0, ratio - 0.85).toFixed(3));
+  }
+
+  const rms = Math.sqrt(residuals.reduce((a, r) => a + r * r, 0) / residuals.length);
+  const score = Math.min(
+    100,
+    Math.max(0, (maxSigma - 2.5) * 12 + topEmission.length * 14 + irExcess * 45)
+  );
+
+  return {
+    pointsAnalyzed: active.length,
+    continuumRms: Number(rms.toFixed(5)),
+    maxDeviationSigma: Number(maxSigma.toFixed(2)),
+    emissionLinesDetected: topEmission,
+    absorptionAnomalies: topAbsorption,
+    infraredExcessIndex: irExcess,
+    spectralAnomalyScore: Number(score.toFixed(1)),
+    continuumModel,
+  };
+}
+
+// --- 6. Mass-Radius Probabilistic Range (Chen & Kipping 2017 Piecewise) ---
+
+function estimatePlanetaryMassRangeEarth(radiusEarth: number): { min: number; max: number } {
+  if (radiusEarth <= 1.23) {
+    const nominal = Math.pow(radiusEarth, 3.58);
+    return { min: Number((nominal * 0.65).toFixed(2)), max: Number((nominal * 1.45).toFixed(2)) };
+  }
+  if (radiusEarth <= 11.1) {
+    const nominal = 2.04 * Math.pow(radiusEarth / 1.23, 1.7);
+    return { min: Number((nominal * 0.55).toFixed(1)), max: Number((nominal * 1.85).toFixed(1)) };
+  }
+  // Jovian / Inflated Hot Jupiter regime (mass weakly coupled to radius)
+  const nominal = 180 * Math.pow(radiusEarth / 11.2, 0.8);
+  return {
+    min: Number(Math.max(85, nominal * 0.45).toFixed(0)),
+    max: Number(Math.min(4100, nominal * 2.8).toFixed(0)),
+  };
+}
+
+// --- Main Multi-Modal DSP Entrypoint ---
+
+export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAnalysisResult {
+  const mStar = star.massSolar ?? estimateStellarMassFromTeff(star.teffK);
+  const rStar = star.radiusSolar ?? estimateStellarRadiusFromTeff(star.teffK, star.logg, mStar);
+  const teff = star.teffK ?? 5750;
+
+  // 1. Photometry Detrending + BLS + Lomb-Scargle + Aperiodic Dipper
+  const detrended =
+    params.channels.photometry && star.epochPhotometry.length >= 10
+      ? detrendLightCurve(star.epochPhotometry, params.detrendSigma, params.detrendWindow)
+      : [];
+
+  const bls =
+    detrended.length >= 12
+      ? runBlsSearch(
+          detrended,
+          params.blsMinPeriodDays,
+          params.blsMaxPeriodDays,
+          star.gaiaTransitHint?.transitPeriodDays ?? null
+        )
+      : {
+          bestPeriod: star.gaiaTransitHint?.transitPeriodDays ?? null,
+          bestEpoch: star.gaiaTransitHint?.transitReferenceTime ?? null,
+          bestDepth: star.gaiaTransitHint?.transitDepthMmags
+            ? 1 - Math.pow(10, -0.4 * (star.gaiaTransitHint.transitDepthMmags / 1000))
+            : 0,
+          bestDurationDays: star.gaiaTransitHint?.transitDurationHours
+            ? star.gaiaTransitHint.transitDurationHours / 24
+            : 0,
+          bestSnr: star.gaiaTransitHint ? 6.5 : 0,
+          periodogram: [],
+          vShapeRatio: 0,
+          oddEvenSigma: 0,
+          secondarySnr: 0,
+          foldProfile8: [0, 0, 0, 0, 0, 0, 0, 0],
+        };
+
+  // Assign folded phase onto detrended points for instant chart rendering
+  const foldP = bls.bestPeriod ?? star.nssOrbit?.periodDays ?? 1;
+  const foldT0 = bls.bestEpoch ?? (detrended[0]?.time ?? 0);
+  for (const pt of detrended) {
+    let ph = ((pt.time - foldT0) / foldP) % 1;
+    if (ph < 0) ph += 1;
+    if (ph > 0.5) ph -= 1; // Centered in [-0.5, 0.5] with transit at 0.0
+    pt.phase = Number(ph.toFixed(5));
+  }
+
+  const ls =
+    detrended.length >= 12
+      ? runLombScargle(detrended, params.blsMinPeriodDays, params.blsMaxPeriodDays)
+      : { period: null, power: 0 };
+
+  const dipper = detrended.length >= 10
+    ? analyzeAperiodicDips(detrended)
+    : { dipScore: 0, dipCount: 0, deepestDipPercent: 0, asymmetryIndex: 0 };
+
+  // 2. NSS RV / Astrometric Orbit & Compact Binary Mass Function
+  const nssMass =
+    params.channels.rvAndOrbits || params.channels.compactBinaries
+      ? computeNssMassFunction(star, mStar)
+      : { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' as const };
+
+  // 3. Spectral Analysis
+  const spectral = params.channels.spectra
+    ? analyzeSpectra(star.xpSpectrum, star.rvsSpectrum)
+    : {
+        pointsAnalyzed: 0,
+        continuumRms: 0,
+        maxDeviationSigma: 0,
+        emissionLinesDetected: [],
+        absorptionAnomalies: [],
+        infraredExcessIndex: 0,
+        spectralAnomalyScore: 0,
+        continuumModel: [],
+      };
+
+  // 4. Binary Vetting & Compact-Object Discrimination
+  const depthPpm = Math.round(bls.bestDepth * 1e6);
+  const transitRpEarth =
+    bls.bestDepth > 0.0002 ? Number((rStar * Math.sqrt(bls.bestDepth) * SOLAR_RADIUS_IN_EARTH).toFixed(2)) : null;
+
+  const ruweElevated = (star.ruwe ?? 1.0) > 1.4;
+  // Optical excess heuristic: absolute G mag significantly brighter than main-sequence color-mag trend
+  let opticalExcessDetected = false;
+  if (star.photGMeanMag !== null && star.parallaxMas !== null && star.parallaxMas > 0.2 && star.bpRp !== null) {
+    const absG = star.photGMeanMag + 5 * Math.log10(star.parallaxMas) - 10;
+    const expectedMsAbsG = 1.5 + 3.2 * Math.max(0.2, star.bpRp);
+    if (absG < expectedMsAbsG - 1.4 && (star.logg ?? 4.2) > 3.6) {
+      opticalExcessDetected = true;
+    }
+  }
+
+  const m2 = nssMass.companionMinMassSolar;
+  const vettingNotes: string[] = [];
+  let compactClass: BinaryVettingMetrics['compactObjectClass'] = 'none';
+  let compactCandidate = false;
+
+  if (params.channels.compactBinaries && m2 !== null && m2 >= 1.35 && !opticalExcessDetected) {
+    compactCandidate = true;
+    if (m2 >= 3.0) {
+      compactClass = 'black_hole_candidate';
+      vettingNotes.push(
+        `Dark companion mass M2 >= ${m2.toFixed(2)} M_sun exceeds Tolman-Oppenheimer-Volkoff limit without luminous optical excess: stellar-mass black hole binary candidate.`
+      );
+    } else {
+      compactClass = 'neutron_star_candidate';
+      vettingNotes.push(
+        `Dark companion mass M2 >= ${m2.toFixed(2)} M_sun without optical excess: neutron star or massive compact remnant binary candidate.`
+      );
+    }
+  } else if (m2 !== null && m2 >= 0.5 && m2 < 1.35 && !opticalExcessDetected) {
+    compactClass = 'white_dwarf_or_ns';
+    vettingNotes.push(`Unseen companion M2 ~ ${m2.toFixed(2)} M_sun consistent with white dwarf or low-mass stellar companion.`);
+  }
+
+  const isPhotometricEb =
+    (transitRpEarth !== null && transitRpEarth > 27) || // > 2.4 R_Jupiter
+    bls.secondarySnr > 3.8 ||
+    bls.oddEvenSigma > 3.4 ||
+    (bls.bestDepth > 0.045 && bls.vShapeRatio > 0.55) ||
+    (bls.bestDepth > 0.08);
+
+  if (transitRpEarth !== null && transitRpEarth > 27) {
+    vettingNotes.push(`Inferred companion radius (${transitRpEarth.toFixed(1)} R_earth) exceeds planetary inflation ceiling.`);
+  }
+  if (bls.secondarySnr > 3.8) {
+    vettingNotes.push(`Secondary eclipse detected at phase 0.5 (SNR ${bls.secondarySnr.toFixed(1)}), indicating self-luminous stellar companion.`);
+  }
+  if (bls.oddEvenSigma > 3.4) {
+    vettingNotes.push(`Odd/even transit depth asymmetry (${bls.oddEvenSigma.toFixed(1)} sigma) points to grazing eclipsing binary at 2x period.`);
+  }
+  if (bls.vShapeRatio > 0.55 && bls.bestDepth > 0.02) {
+    vettingNotes.push(`V-shaped eclipse profile (ratio ${bls.vShapeRatio.toFixed(2)}) consistent with grazing stellar binary.`);
+  }
+  if (ruweElevated && !compactCandidate) {
+    vettingNotes.push(`Elevated Gaia RUWE (${star.ruwe?.toFixed(2)}) indicates astrometric wobble or unresolved stellar companion.`);
+  }
+
+  let verdict: BinaryVettingMetrics['verdict'] = 'inconclusive';
+  if (compactCandidate) {
+    verdict = 'compact_binary_elevated';
+  } else if (isPhotometricEb) {
+    verdict = 'ordinary_binary_rejected';
+  } else if (bls.bestSnr >= 4.2 || (m2 !== null && m2 < 0.08)) {
+    verdict = 'planet_consistent';
+    if (vettingNotes.length === 0) {
+      vettingNotes.push('No secondary eclipse, odd/even mismatch, or oversized stellar radius detected.');
+    }
+  }
+
+  const binaryVetting: BinaryVettingMetrics = {
+    vShapeRatio: bls.vShapeRatio,
+    oddEvenDepthSigma: bls.oddEvenSigma,
+    secondaryEclipseSnr: bls.secondarySnr,
+    ruweElevated,
+    opticalExcessDetected,
+    compactObjectCandidate: compactCandidate,
+    compactObjectClass: compactClass,
+    verdict,
+    notes: vettingNotes,
+  };
+
+  // 5. Physical Estimates & Primary Classification
+  let primaryClass: AnomalyClass = 'quiet_star';
+  let dspScore = 12;
+  let summaryHypothesis = 'Photometrically and spectroscopically quiet star within noise floor.';
+
+  let orbitalPeriodDays: number | null = null;
+  let estRpEarth: number | null = null;
+  let massRange: { min: number; max: number } | null = null;
+  let method: PhysicalEstimates['method'] = 'none';
+
+  // Priority 1: Compact Binary (BH / NS)
+  if (compactCandidate && star.nssOrbit?.periodDays) {
+    primaryClass = 'compact_binary';
+    orbitalPeriodDays = star.nssOrbit.periodDays;
+    method = nssMass.method;
+    dspScore = Math.min(99, 82 + Math.min(17, (m2 ?? 1.5) * 2.2));
+    summaryHypothesis =
+      compactClass === 'black_hole_candidate'
+        ? `Dormant stellar-mass black hole binary candidate (P = ${orbitalPeriodDays.toFixed(2)} d, M2 >= ${m2?.toFixed(2)} M_sun, dark companion).`
+        : `Compact remnant / neutron star binary candidate (P = ${orbitalPeriodDays.toFixed(2)} d, M2 >= ${m2?.toFixed(2)} M_sun).`;
+  }
+  // Priority 2: Eclipsing Binary Rejection (still recorded so user sees we didn't get fooled!)
+  else if (isPhotometricEb && bls.bestSnr >= 4.0) {
+    primaryClass = 'eclipsing_binary';
+    orbitalPeriodDays = bls.bestPeriod;
+    estRpEarth = transitRpEarth;
+    method = 'transit_bls';
+    dspScore = 24;
+    summaryHypothesis = `Filtered ordinary eclipsing binary (P = ${bls.bestPeriod?.toFixed(3)} d, depth ${(bls.bestDepth * 100).toFixed(2)}%).`;
+  }
+  // Priority 3: Transiting Exoplanet Candidate
+  else if (
+    params.channels.photometry &&
+    (bls.bestSnr >= 4.2 || (star.gaiaTransitHint && bls.bestDepth > 0.0015)) &&
+    transitRpEarth !== null &&
+    transitRpEarth <= 27
+  ) {
+    primaryClass = 'transit_planet';
+    orbitalPeriodDays = bls.bestPeriod;
+    estRpEarth = transitRpEarth;
+    massRange = estimatePlanetaryMassRangeEarth(transitRpEarth);
+    method = 'transit_bls';
+    const snrComponent = Math.min(55, bls.bestSnr * 5.2);
+    const shapeBonus = bls.vShapeRatio < 0.45 ? 16 : 6;
+    const hintBonus = star.gaiaTransitHint ? 12 : 0;
+    dspScore = Math.min(98, 22 + snrComponent + shapeBonus + hintBonus);
+    const sizeLabel =
+      transitRpEarth > 8 ? 'Gas Giant / Hot Jupiter' : transitRpEarth > 2.5 ? 'Sub-Neptune / Neptune' : 'Super-Earth / Terrestrial';
+    summaryHypothesis = `Periodic transit dip consistent with a ${sizeLabel} (P = ${orbitalPeriodDays?.toFixed(4)} d, Rp ~ ${transitRpEarth.toFixed(1)} R_earth, SNR ${bls.bestSnr.toFixed(1)}).`;
+  }
+  // Priority 4: Non-Transiting RV / Astrometric Planet (from NSS orbit or strong RV scatter)
+  else if (
+    params.channels.rvAndOrbits &&
+    star.nssOrbit?.periodDays &&
+    m2 !== null &&
+    m2 > 0.0001 &&
+    m2 < 0.08 // Sub-stellar mass (< 80 M_Jup)
+  ) {
+    primaryClass = 'rv_astrometric_planet';
+    orbitalPeriodDays = star.nssOrbit.periodDays;
+    const mEarth = m2 * SOLAR_MASS_IN_EARTH;
+    massRange = { min: Number((mEarth * 0.85).toFixed(0)), max: Number((mEarth * 1.45).toFixed(0)) };
+    method = nssMass.method;
+    dspScore = Math.min(95, 68 + Math.min(24, (star.nssOrbit.significance ?? 8) * 1.1));
+    summaryHypothesis = `Non-transiting ${nssMass.method === 'astrometric_nss' ? 'astrometric' : 'radial-velocity'} substellar companion (P = ${orbitalPeriodDays.toFixed(1)} d, M2 >= ${(m2 * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup).`;
+  }
+  // Priority 5: Aperiodic / Asymmetric Dust Cloud Dipper
+  else if (params.channels.photometry && dipper.dipScore >= 42 && dipper.deepestDipPercent >= 2.0) {
+    primaryClass = 'dust_dipper';
+    method = 'aperiodic_dip';
+    dspScore = Math.min(94, dipper.dipScore);
+    summaryHypothesis = `Aperiodic deep photometric dimming (${dipper.deepestDipPercent}% max drop, asymmetry ${dipper.asymmetryIndex.toFixed(2)}), suggestive of circumstellar dust clumps or exocometary debris.`;
+  }
+  // Priority 6: Spectral Anomaly
+  else if (params.channels.spectra && spectral.spectralAnomalyScore >= 42) {
+    primaryClass = 'spectral_anomaly';
+    method = 'spectral';
+    dspScore = Math.min(92, spectral.spectralAnomalyScore);
+    const featureStr =
+      spectral.emissionLinesDetected[0]?.likelySpecies ??
+      spectral.absorptionAnomalies[0]?.likelySpecies ??
+      'continuum excess';
+    summaryHypothesis = `Anomalous XP/RVS spectral feature (${spectral.maxDeviationSigma.toFixed(1)} sigma near ${featureStr}; IR excess ${spectral.infraredExcessIndex.toFixed(2)}).`;
+  }
+  // Secondary check: RV scatter anomaly without full NSS orbit
+  else if (
+    params.channels.rvAndOrbits &&
+    star.rvAmplitudeRobustKmS !== null &&
+    star.radialVelocityErrorKmS !== null &&
+    star.radialVelocityErrorKmS > 0 &&
+    star.rvAmplitudeRobustKmS / star.radialVelocityErrorKmS > 5.0 &&
+    star.rvAmplitudeRobustKmS < 25
+  ) {
+    primaryClass = 'rv_astrometric_planet';
+    method = 'rv_nss_orbit';
+    dspScore = Math.min(82, 48 + star.rvAmplitudeRobustKmS * 1.4);
+    summaryHypothesis = `Elevated Gaia radial-velocity variability (robust amplitude ${star.rvAmplitudeRobustKmS.toFixed(2)} km/s) suggesting an unseen orbiting companion.`;
+  } else {
+    dspScore = Math.max(
+      8,
+      Math.min(48, bls.bestSnr * 5 + dipper.dipScore * 0.25 + spectral.spectralAnomalyScore * 0.25)
+    );
+  }
+
+  // Kepler's 3rd Law semi-major axis & equilibrium temperature
+  let semiMajorAxisAu: number | null = null;
+  let equilibriumTempK: number | null = null;
+  if (orbitalPeriodDays && orbitalPeriodDays > 0) {
+    const pYr = orbitalPeriodDays / 365.25;
+    semiMajorAxisAu = Number(Math.cbrt(mStar * pYr * pYr).toFixed(4));
+    const rStarAu = rStar * 0.00465047;
+    if (semiMajorAxisAu > rStarAu * 1.1) {
+      equilibriumTempK = Math.round(teff * Math.sqrt(rStarAu / (2 * semiMajorAxisAu)) * Math.pow(0.7, 0.25));
+    }
+  }
+
+  const physicalEstimates: PhysicalEstimates = {
+    orbitalPeriodDays,
+    transitDepthPpm: depthPpm > 0 ? depthPpm : null,
+    transitDurationHours: bls.bestDurationDays > 0 ? Number((bls.bestDurationDays * 24).toFixed(2)) : null,
+    planetRadiusEarth: estRpEarth,
+    planetRadiusJupiter: estRpEarth !== null ? Number((estRpEarth / JUPITER_RADIUS_IN_EARTH).toFixed(3)) : null,
+    massMinEarth: massRange?.min ?? null,
+    massMaxEarth: massRange?.max ?? null,
+    massMinJupiter: massRange ? Number((massRange.min / 317.83).toFixed(3)) : null,
+    massMaxJupiter: massRange ? Number((massRange.max / 317.83).toFixed(3)) : null,
+    semiMajorAxisAu,
+    equilibriumTempK,
+    massFunctionSolar: nssMass.massFunctionSolar,
+    companionMinMassSolar: nssMass.companionMinMassSolar,
+    method,
+  };
+
+  // Build 24-dimensional bounded ML feature vector
+  const rvRatio =
+    star.rvAmplitudeRobustKmS !== null && star.radialVelocityErrorKmS && star.radialVelocityErrorKmS > 0
+      ? Math.min(20, star.rvAmplitudeRobustKmS / star.radialVelocityErrorKmS)
+      : 0;
+
+  const featureVector: number[] = [
+    Math.min(20, bls.bestSnr) / 20,
+    Math.log10(Math.max(10, depthPpm)) / 6,
+    Math.log10(Math.max(0.2, orbitalPeriodDays ?? 1)) / 3.5,
+    bls.vShapeRatio,
+    Math.min(10, bls.oddEvenSigma) / 10,
+    Math.min(10, bls.secondarySnr) / 10,
+    ls.power,
+    dipper.dipScore / 100,
+    dipper.asymmetryIndex,
+    Math.min(10, star.ruwe ?? 1) / 10,
+    rvRatio / 20,
+    m2 !== null ? Math.log10(Math.max(0.0005, m2) * 1000) / 5 : 0,
+    nssMass.massFunctionSolar !== null ? Math.min(1, Math.log10(Math.max(1e-8, nssMass.massFunctionSolar) * 1e8) / 10) : 0,
+    Math.min(15, spectral.maxDeviationSigma) / 15,
+    Math.min(2, spectral.infraredExcessIndex) / 2,
+    Math.min(10, rStar) / 10,
+    ...bls.foldProfile8.map((v) => Math.max(-2, Math.min(2, v))),
+  ];
+
+  return {
+    detrendedPoints: detrended,
+    periodogram: bls.periodogram,
+    blsPeriodDays: bls.bestPeriod,
+    blsEpoch: bls.bestEpoch,
+    blsDepthPpm: depthPpm > 0 ? depthPpm : null,
+    blsDurationHours: bls.bestDurationDays > 0 ? Number((bls.bestDurationDays * 24).toFixed(2)) : null,
+    blsSnr: bls.bestSnr,
+    lombScarglePeriodDays: ls.period,
+    lombScarglePower: ls.power,
+    aperiodicDipScore: dipper.dipScore,
+    aperiodicDipCount: dipper.dipCount,
+    deepestDipPercent: dipper.deepestDipPercent,
+    dipAsymmetryIndex: dipper.asymmetryIndex,
+    binaryVetting,
+    spectralAnalysis: spectral,
+    physicalEstimates,
+    dspAnomalyScore: Number(dspScore.toFixed(2)),
+    primaryClass,
+    summaryHypothesis,
+    featureVector,
+  };
+}
