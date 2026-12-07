@@ -399,9 +399,31 @@ function parseCsvLines(csvText: string): Array<Record<string, string>> {
 // before that) in the 14 Oct 2026 archive release: INDIVIDUAL -> DATAMODEL_STANDARD and
 // RAW -> DATAMODEL_GAIA. Requests with the old values stopped returning data, so every
 // star ended up with an empty light curve and spectrum and nothing could ever be detected.
-// We ask for the current one-point-per-row layout first and keep the legacy name as a fallback.
-const DATALINK_STRUCTURES = ['DATAMODEL_STANDARD', 'INDIVIDUAL'] as const;
+// We ask for the current one-point-per-row layout. (The legacy "INDIVIDUAL" name now
+// answers HTTP 500, so it is no longer tried.)
+const DATALINK_STRUCTURES = ['DATAMODEL_STANDARD'] as const;
 const dataLinkWarned = new Set<string>();
+
+// DataLink can take well over 30 s per request while the archive is busy (Gaia DR4 went
+// live in December 2026), so give each download plenty of time and don't pile up
+// parallel requests, which only makes every one of them slower.
+const DATALINK_TIMEOUT_MS = 120_000;
+const DATALINK_MAX_PARALLEL = 2;
+let dataLinkActive = 0;
+const dataLinkQueue: Array<() => void> = [];
+
+async function withDataLinkSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (dataLinkActive >= DATALINK_MAX_PARALLEL) {
+    await new Promise<void>((resolve) => dataLinkQueue.push(resolve));
+  }
+  dataLinkActive++;
+  try {
+    return await fn();
+  } finally {
+    dataLinkActive--;
+    dataLinkQueue.shift()?.();
+  }
+}
 
 export interface DataLinkAttemptReport {
   url: string;
@@ -422,10 +444,15 @@ export async function fetchDataLinkCsvDetailed(
   const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
   const attempts: DataLinkAttemptReport[] = [];
 
-  // Try the documented "Gaia DR3 <id>" spelling first, then the bare numeric id.
+  // Try the documented "Gaia DR3 <id>" spelling first. The bare numeric id is only tried
+  // when the server rejects the request (HTTP 4xx); after a timeout it would just wait again.
   const idForms = [`${releasePrefix} ${safeId}`, safeId];
   for (const structure of DATALINK_STRUCTURES) {
     for (const idForm of idForms) {
+      const previous = attempts[attempts.length - 1];
+      if (idForm === safeId && !(previous?.status && previous.status >= 400 && previous.status < 500)) {
+        continue;
+      }
       const params = new URLSearchParams({
         RETRIEVAL_TYPE: retrievalType,
         ID: idForm,
@@ -445,8 +472,9 @@ export async function fetchDataLinkCsvDetailed(
         error: null,
       };
       attempts.push(report);
+      const started = Date.now();
       try {
-        const resp = await fetchWithRetry(url, { method: 'GET' }, 28000, 1);
+        const resp = await withDataLinkSlot(() => fetchWithRetry(url, { method: 'GET' }, DATALINK_TIMEOUT_MS, 0));
         report.status = resp.status;
         report.contentType = resp.headers.get('content-type');
         const buf = Buffer.from(await resp.arrayBuffer());
@@ -474,7 +502,10 @@ export async function fetchDataLinkCsvDetailed(
         }
         report.error = 'CSV had no data rows';
       } catch (err) {
-        report.error = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        report.error = /abort/i.test(msg)
+          ? `no answer from ESA DataLink within ${Math.round((Date.now() - started) / 1000)} s (timed out)`
+          : msg;
       }
     }
   }
