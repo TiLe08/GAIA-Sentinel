@@ -1,39 +1,42 @@
 @echo off
 setlocal enabledelayedexpansion
-title Gaia Sentinel — GitHub Auto-Updater
+title Gaia Sentinel - GitHub Auto-Updater
 echo ============================================================
-echo   Gaia Sentinel — Local Update Utility (Windows)
+echo   Gaia Sentinel - Local Update Utility for Windows
 echo ============================================================
 echo.
-echo Preserves: .\data\ (SQLite checkpoints ^& discoveries) and .\.env
+echo Preserves: .\data\ and .\.env
 echo.
 
-if exist ".git" (
-  echo [Mode: Git Repository Detected]
-  where git >nul 2>nul
-  if %errorlevel% neq 0 (
-    echo [ERROR] .git folder exists but git is not installed in PATH.
-    pause
-    exit /b 1
-  )
-  echo Fetching latest commits from origin...
-  git pull --ff-only
-  if %errorlevel% neq 0 (
-    echo [WARN] Fast-forward pull could not complete cleanly.
-    echo If you modified tracked files, run: git stash ^&^& git pull ^&^& git stash pop
-    pause
-    exit /b 1
-  )
-  echo.
-  echo Refreshing npm packages...
-  call npm install
-  echo.
-  echo [DONE] Gaia Sentinel updated cleanly. Run start-windows.bat to launch.
+if exist ".git" goto :git_update
+goto :zip_update
+
+:git_update
+echo [Mode: Git Repository Detected]
+where git >nul 2>nul
+if errorlevel 1 (
+  echo [ERROR] .git folder exists but git is not installed in PATH.
   pause
-  exit /b 0
+  exit /b 1
 )
+echo Fetching latest commits from origin...
+git pull --ff-only
+if errorlevel 1 (
+  echo [WARN] Fast-forward pull could not complete cleanly.
+  echo If you modified tracked files, run: git stash ^&^& git pull ^&^& git stash pop
+  pause
+  exit /b 1
+)
+echo.
+echo Refreshing npm packages...
+call npm install
+echo.
+echo [DONE] Gaia Sentinel updated cleanly. Run start-windows.bat to launch.
+pause
+exit /b 0
 
-echo [Mode: GitHub ZIP Install Detected (no .git directory)]
+:zip_update
+echo [Mode: GitHub ZIP Install Detected - no .git directory]
 set "REPO_FILE=.gaia-repo"
 set "REPO_SLUG="
 set "BRANCH=main"
@@ -42,25 +45,27 @@ if exist "%REPO_FILE%" (
   set /p REPO_SLUG=<"%REPO_FILE%"
 )
 
-if "%REPO_SLUG%"=="" (
-  echo Enter your GitHub repository as owner/repo (example: TimLehmann/GAIA-Sentinel)
-  echo or paste the full https://github.com/owner/repo URL:
-  set /p REPO_INPUT="GitHub Repo: "
-  set "REPO_SLUG=!REPO_INPUT:https://github.com/=!"
-  set "REPO_SLUG=!REPO_SLUG:http://github.com/=!"
-  set "REPO_SLUG=!REPO_SLUG:.git=!"
-  if "!REPO_SLUG:~-1!"=="/" set "REPO_SLUG=!REPO_SLUG:~0,-1!"
-  if "!REPO_SLUG!"=="" (
-    echo [ERROR] No repository specified. Update cancelled.
-    pause
-    exit /b 1
-  )
-  echo !REPO_SLUG!>"%REPO_FILE%"
-  echo Saved repository "!REPO_SLUG!" to %REPO_FILE% for one-click future updates.
-) else (
-  echo Using saved GitHub repo: %REPO_SLUG% (edit or delete %REPO_FILE% to change)
-)
+if "%REPO_SLUG%"=="" goto :prompt_repo
+echo Using saved GitHub repo: %REPO_SLUG% - edit or delete %REPO_FILE% to change
+goto :download_zip
 
+:prompt_repo
+echo Enter your GitHub repository as owner/repo - example: TimLehmann/GAIA-Sentinel
+echo or paste the full https://github.com/owner/repo URL:
+set /p REPO_INPUT="GitHub Repo: "
+set "REPO_SLUG=!REPO_INPUT:https://github.com/=!"
+set "REPO_SLUG=!REPO_SLUG:http://github.com/=!"
+set "REPO_SLUG=!REPO_SLUG:.git=!"
+if "!REPO_SLUG:~-1!"=="/" set "REPO_SLUG=!REPO_SLUG:~0,-1!"
+if "!REPO_SLUG!"=="" (
+  echo [ERROR] No repository specified. Update cancelled.
+  pause
+  exit /b 1
+)
+echo !REPO_SLUG!>"%REPO_FILE%"
+echo Saved repository "!REPO_SLUG!" to %REPO_FILE% for one-click future updates.
+
+:download_zip
 echo.
 echo Downloading latest snapshot from https://github.com/%REPO_SLUG%/archive/refs/heads/%BRANCH%.zip ...
 
@@ -92,9 +97,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  if (Test-Path $tmpDir) { Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }" ^
   "}"
 
-if %errorlevel% neq 0 (
+if errorlevel 1 (
   echo.
-  echo [ERROR] Download or extraction failed. Verify repo slug in %REPO_FILE% and branch name (%BRANCH%).
+  echo [ERROR] Download or extraction failed. Verify repo slug in %REPO_FILE% and branch name %BRANCH%.
   pause
   exit /b 1
 )
@@ -102,7 +107,7 @@ if %errorlevel% neq 0 (
 echo.
 echo Syncing dependencies with npm install...
 call npm install
-if %errorlevel% neq 0 (
+if errorlevel 1 (
   echo [WARN] npm install reported an error. Try running: npm install
   pause
   exit /b 1
