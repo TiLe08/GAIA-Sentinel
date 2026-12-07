@@ -12,7 +12,7 @@ function Write-Banner {
   Write-Host '  Gaia Sentinel - Local Update Utility for Windows' -ForegroundColor Cyan
   Write-Host '============================================================' -ForegroundColor Cyan
   Write-Host "Install folder : $InstallDir"
-  Write-Host 'Preserved      : .\data\ (SQLite database), .\.env, .\.gaia-repo'
+  Write-Host 'Preserved      : .\data\ (SQLite database), .\.env, .\.gaia-repo, .\.gaia-token'
   Write-Host ''
 }
 
@@ -23,6 +23,58 @@ function Normalize-RepoSlug([string]$Raw) {
   $slug = $slug -replace '\.git$', ''
   $slug = $slug.TrimEnd('/')
   return $slug
+}
+
+function Get-GitHubToken([string]$TokenFile) {
+  if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+    return $env:GITHUB_TOKEN.Trim()
+  }
+  if (Test-Path -LiteralPath $TokenFile) {
+    $saved = Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($saved)) {
+      return $saved.Trim()
+    }
+  }
+  $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+  if ($ghCmd) {
+    try {
+      $ghToken = & gh auth token 2>$null
+      if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($ghToken)) {
+        return $ghToken.Trim()
+      }
+    } catch {
+      # gh not authenticated; ignore
+    }
+  }
+  return ''
+}
+
+function Download-RepoZip([string]$RepoSlug, [string]$Branch, [string]$OutFile, [string]$Token) {
+  $headers = @{
+    'User-Agent' = 'GaiaSentinel-Updater/1.1'
+  }
+  if (-not [string]::IsNullOrWhiteSpace($Token)) {
+    # GitHub API zipball endpoint supports authenticated private repository downloads
+    $url = "https://api.github.com/repos/$RepoSlug/zipball/$Branch"
+    $headers['Authorization'] = "Bearer $Token"
+    $headers['Accept'] = 'application/vnd.github+json'
+    Write-Host "Downloading (authenticated) : $url"
+  } else {
+    $url = "https://github.com/$RepoSlug/archive/refs/heads/$Branch.zip"
+    Write-Host "Downloading                 : $url"
+  }
+  Invoke-WebRequest -Uri $url -OutFile $OutFile -Headers $headers -UseBasicParsing
+}
+
+function Get-HttpStatusCode($ExceptionObj) {
+  try {
+    if ($ExceptionObj.Response -and $ExceptionObj.Response.StatusCode) {
+      return [int]$ExceptionObj.Response.StatusCode
+    }
+  } catch {
+    # ignore
+  }
+  return 0
 }
 
 try {
@@ -49,6 +101,7 @@ try {
     Write-Host '[Mode: GitHub ZIP Snapshot Update]' -ForegroundColor Green
 
     $repoFile = Join-Path $InstallDir '.gaia-repo'
+    $tokenFile = Join-Path $InstallDir '.gaia-token'
     $repoSlug = $DefaultRepo
 
     if (Test-Path -LiteralPath $repoFile) {
@@ -59,17 +112,37 @@ try {
       }
     }
 
-    $zipUrl = "https://github.com/$repoSlug/archive/refs/heads/$DefaultBranch.zip"
     Write-Host "Repository     : https://github.com/$repoSlug (branch: $DefaultBranch)"
-    Write-Host "Downloading    : $zipUrl"
 
+    $token = Get-GitHubToken $tokenFile
     $tmpDir = Join-Path $env:TEMP ('gaia_sentinel_update_' + [Guid]::NewGuid().ToString('N'))
     $zipPath = Join-Path $tmpDir 'update.zip'
     New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
     try {
-      $headers = @{ 'User-Agent' = 'GaiaSentinel-Updater/1.0' }
-      Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -Headers $headers -UseBasicParsing
+      try {
+        Download-RepoZip -RepoSlug $repoSlug -Branch $DefaultBranch -OutFile $zipPath -Token $token
+      } catch {
+        $status = Get-HttpStatusCode $_.Exception
+        if ($status -eq 404 -or $status -eq 401 -or $status -eq 403) {
+          Write-Host ''
+          Write-Host "[INFO] GitHub returned HTTP $status for https://github.com/$repoSlug." -ForegroundColor Yellow
+          Write-Host 'If this repository is PRIVATE, GitHub requires a Personal Access Token (PAT) for ZIP downloads.' -ForegroundColor Yellow
+          Write-Host 'Tip: Create a fine-grained read-only Contents token at https://github.com/settings/tokens' -ForegroundColor Gray
+          Write-Host '     (Or use git clone instead of ZIP so Windows Git Credential Manager signs in automatically.)' -ForegroundColor Gray
+          Write-Host ''
+          $entered = Read-Host 'Paste GitHub Token (saved locally to .gaia-token, or press Enter to cancel)'
+          if ([string]::IsNullOrWhiteSpace($entered)) {
+            throw "GitHub returned HTTP $status (private repository requires authentication or making the repo public)."
+          }
+          $token = $entered.Trim()
+          Set-Content -LiteralPath $tokenFile -Value $token -Encoding ASCII
+          Write-Host 'Saved token locally to .gaia-token (gitignored & preserved across updates). Retrying...' -ForegroundColor Cyan
+          Download-RepoZip -RepoSlug $repoSlug -Branch $DefaultBranch -OutFile $zipPath -Token $token
+        } else {
+          throw
+        }
+      }
 
       Write-Host 'Extracting archive...'
       Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
@@ -79,10 +152,10 @@ try {
         throw 'Downloaded GitHub archive contained no root folder.'
       }
 
-      $preserve = @('data', '.env', '.gaia-repo', 'node_modules', 'update-error.log')
+      $preserve = @('data', '.env', '.gaia-repo', '.gaia-token', 'node_modules', 'update-error.log')
       $items = Get-ChildItem -LiteralPath $extracted.FullName -Force
 
-      Write-Host 'Updating application files (preserving data/ and .env)...'
+      Write-Host 'Updating application files (preserving data/, .env, and .gaia-token)...'
       foreach ($item in $items) {
         if ($preserve -contains $item.Name) { continue }
         $dest = Join-Path $InstallDir $item.Name

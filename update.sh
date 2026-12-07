@@ -34,15 +34,33 @@ echo "Repository: https://github.com/${REPO_SLUG} (branch: ${BRANCH})"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Downloading https://github.com/${REPO_SLUG}/archive/refs/heads/${BRANCH}.zip ..."
-curl -fsSL "https://github.com/${REPO_SLUG}/archive/refs/heads/${BRANCH}.zip" -o "$TMP_DIR/update.zip"
+TOKEN="${GITHUB_TOKEN:-}"
+if [ -z "$TOKEN" ] && [ -f ".gaia-token" ]; then
+  TOKEN="$(tr -d '[:space:]' < ".gaia-token")"
+fi
+if [ -z "$TOKEN" ] && command -v gh >/dev/null 2>&1; then
+  TOKEN="$(gh auth token 2>/dev/null || true)"
+fi
+
+if [ -n "$TOKEN" ]; then
+  echo "Downloading (authenticated) https://api.github.com/repos/${REPO_SLUG}/zipball/${BRANCH} ..."
+  curl -fsSL \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${REPO_SLUG}/zipball/${BRANCH}" \
+    -o "$TMP_DIR/update.zip"
+else
+  echo "Downloading https://github.com/${REPO_SLUG}/archive/refs/heads/${BRANCH}.zip ..."
+  curl -fsSL "https://github.com/${REPO_SLUG}/archive/refs/heads/${BRANCH}.zip" -o "$TMP_DIR/update.zip"
+fi
+
 unzip -q "$TMP_DIR/update.zip" -d "$TMP_DIR"
 EXTRACTED="$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 
 for item in "$EXTRACTED"/* "$EXTRACTED"/.*; do
   name="$(basename "$item")"
   case "$name" in
-    .|..|data|.env|.gaia-repo|node_modules) continue ;;
+    .|..|data|.env|.gaia-repo|.gaia-token|node_modules) continue ;;
   esac
   [ -e "$item" ] || continue
   rm -rf "./$name"
