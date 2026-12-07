@@ -125,7 +125,8 @@ async function fetchWithRetry(
 
       if (response.status === 429 || response.status === 503 || response.status === 502) {
         if (attempt < retries) {
-          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+          // "Busy" answers from ESA: back off for longer each time (3 s, 9 s, 27 s ...)
+          await new Promise((r) => setTimeout(r, 3000 * 3 ** attempt));
           continue;
         }
       }
@@ -182,7 +183,7 @@ async function runGaiaTapQueryInFormat(
       body: body.toString(),
     },
     30000,
-    2
+    3
   );
   } catch (err) {
     // Network problem (offline, DNS, firewall, timeout): another output format won't help
@@ -190,6 +191,12 @@ async function runGaiaTapQueryInFormat(
   }
 
   const text = await response.text().catch(() => '');
+  if (response.status === 503 || response.status === 502 || response.status === 429) {
+    throw new TapHttpError(
+      `The ESA Gaia archive is temporarily unavailable or overloaded (HTTP ${response.status}), even after 3 retries. ` +
+        'This is a problem on ESA\'s side, not in Gaia Sentinel. Please try again later.'
+    );
+  }
   if (!response.ok) {
     throw new TapHttpError(
       `ESA Gaia TAP returned HTTP ${response.status}: ${text.slice(0, 300).replace(/\s+/g, ' ') || response.statusText}`
