@@ -131,6 +131,7 @@ export const api = {
         positiveCount: number;
         negativeCount: number;
         withLightCurveCount?: number;
+        skippedNoLightCurveCount?: number;
         breakdown: {
           confirmedPlanets: number;
           compactBinaries: number;
