@@ -142,14 +142,39 @@ async function fetchWithRetry(
 }
 
 export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string, unknown>>> {
+  try {
+    return await runGaiaTapQueryInFormat(adql, 'json');
+  } catch (err) {
+    // HTTP errors (bad query, service down) won't be fixed by another format
+    if (err instanceof TapHttpError) throw err;
+    // The JSON answer could not be understood: ask again for plain CSV, which is the most
+    // stable TAP output format, and report both problems if that fails too.
+    try {
+      return await runGaiaTapQueryInFormat(adql, 'csv');
+    } catch (csvErr) {
+      throw new Error(
+        `${err instanceof Error ? err.message : String(err)} | CSV retry: ${csvErr instanceof Error ? csvErr.message : String(csvErr)}`
+      );
+    }
+  }
+}
+
+class TapHttpError extends Error {}
+
+async function runGaiaTapQueryInFormat(
+  adql: string,
+  format: 'json' | 'csv'
+): Promise<Array<Record<string, unknown>>> {
   const body = new URLSearchParams({
     REQUEST: 'doQuery',
     LANG: 'ADQL',
-    FORMAT: 'json',
+    FORMAT: format,
     QUERY: adql,
   });
 
-  const response = await fetchWithRetry(
+  let response: Response;
+  try {
+    response = await fetchWithRetry(
     GAIA_TAP_URL,
     {
       method: 'POST',
@@ -159,21 +184,45 @@ export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string
     30000,
     2
   );
+  } catch (err) {
+    // Network problem (offline, DNS, firewall, timeout): another output format won't help
+    throw new TapHttpError(`Could not reach ESA Gaia TAP: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
+  const text = await response.text().catch(() => '');
   if (!response.ok) {
-    const text = await response.text().catch(() => '');
-    throw new Error(
-      `ESA Gaia TAP returned HTTP ${response.status}: ${text.slice(0, 220) || response.statusText}`
+    throw new TapHttpError(
+      `ESA Gaia TAP returned HTTP ${response.status}: ${text.slice(0, 300).replace(/\s+/g, ' ') || response.statusText}`
     );
   }
 
-  const payload = (await response.json()) as {
+  const snippet = text.slice(0, 200).replace(/\s+/g, ' ');
+  if (format === 'csv') {
+    if (text.trim().startsWith('<')) {
+      throw new Error(`ESA Gaia TAP sent XML instead of CSV: ${snippet}`);
+    }
+    return parseCsvLines(text).map((row) => {
+      const obj: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(row)) obj[k] = v === '' ? null : v;
+      return obj;
+    });
+  }
+
+  let payload: {
     metadata?: Array<{ name: string }>;
     data?: Array<Array<unknown>>;
   };
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    // e.g. an XML/VOTable error document, or an HTML maintenance page
+    throw new Error(`ESA Gaia TAP answer was not JSON: ${snippet}`);
+  }
 
-  if (!payload.metadata || !payload.data) {
-    return [];
+  // Previously a JSON answer of an unexpected shape silently became "0 rows", which is
+  // indistinguishable from "no stars matched". Fail loudly instead.
+  if (!Array.isArray(payload.metadata) || !Array.isArray(payload.data)) {
+    throw new Error(`ESA Gaia TAP JSON had an unexpected shape: ${snippet}`);
   }
 
   const columns = payload.metadata.map((m) => m.name.toLowerCase());
@@ -354,6 +403,84 @@ function parseCsvLines(csvText: string): Array<Record<string, string>> {
 const DATALINK_STRUCTURES = ['DATAMODEL_STANDARD', 'INDIVIDUAL'] as const;
 const dataLinkWarned = new Set<string>();
 
+export interface DataLinkAttemptReport {
+  url: string;
+  status: number | null;
+  contentType: string | null;
+  bytes: number;
+  preview: string;
+  rows: number;
+  error: string | null;
+}
+
+export async function fetchDataLinkCsvDetailed(
+  sourceId: string,
+  release: GaiaRelease,
+  retrievalType: 'EPOCH_PHOTOMETRY' | 'XP_SAMPLED' | 'RVS'
+): Promise<{ rows: Array<Record<string, string>>; attempts: DataLinkAttemptReport[] }> {
+  const safeId = validateSourceId(sourceId);
+  const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
+  const attempts: DataLinkAttemptReport[] = [];
+
+  // Try the documented "Gaia DR3 <id>" spelling first, then the bare numeric id.
+  const idForms = [`${releasePrefix} ${safeId}`, safeId];
+  for (const structure of DATALINK_STRUCTURES) {
+    for (const idForm of idForms) {
+      const params = new URLSearchParams({
+        RETRIEVAL_TYPE: retrievalType,
+        ID: idForm,
+        RELEASE: releasePrefix,
+        FORMAT: 'csv',
+        DATA_STRUCTURE: structure,
+        VALID_DATA: 'true',
+      });
+      const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
+      const report: DataLinkAttemptReport = {
+        url,
+        status: null,
+        contentType: null,
+        bytes: 0,
+        preview: '',
+        rows: 0,
+        error: null,
+      };
+      attempts.push(report);
+      try {
+        const resp = await fetchWithRetry(url, { method: 'GET' }, 28000, 1);
+        report.status = resp.status;
+        report.contentType = resp.headers.get('content-type');
+        const buf = Buffer.from(await resp.arrayBuffer());
+        report.bytes = buf.length;
+        let text = '';
+        try {
+          text = decodeDataLinkBody(buf, retrievalType);
+        } catch (err) {
+          report.error = `could not unpack response: ${err instanceof Error ? err.message : String(err)}`;
+          continue;
+        }
+        report.preview = text.slice(0, 300);
+        if (!resp.ok) {
+          report.error = `HTTP ${resp.status}`;
+          continue;
+        }
+        if (!text || text.trim().startsWith('<')) {
+          report.error = 'response was not CSV';
+          continue;
+        }
+        const parsed = parseCsvLines(text);
+        report.rows = parsed.length;
+        if (parsed.length > 0) {
+          return { rows: parsed, attempts };
+        }
+        report.error = 'CSV had no data rows';
+      } catch (err) {
+        report.error = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+  return { rows: [], attempts };
+}
+
 async function fetchDataLinkCsv(
   sourceId: string,
   release: GaiaRelease,
@@ -361,40 +488,11 @@ async function fetchDataLinkCsv(
 ): Promise<Array<Record<string, string>>> {
   const safeId = validateSourceId(sourceId);
   const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
-  const problems: string[] = [];
-
-  for (const structure of DATALINK_STRUCTURES) {
-    const params = new URLSearchParams({
-      RETRIEVAL_TYPE: retrievalType,
-      ID: `${releasePrefix} ${safeId}`,
-      RELEASE: releasePrefix,
-      FORMAT: 'csv',
-      DATA_STRUCTURE: structure,
-      VALID_DATA: 'true',
-    });
-    const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
-    try {
-      const resp = await fetchWithRetry(url, { method: 'GET' }, 28000, 1);
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => '');
-        problems.push(`${structure}: HTTP ${resp.status} ${body.slice(0, 120).replace(/\s+/g, ' ')}`);
-        continue;
-      }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      const text = decodeDataLinkBody(buf, retrievalType);
-      if (!text || text.trim().startsWith('<')) {
-        problems.push(`${structure}: response was not CSV`);
-        continue;
-      }
-      const parsed = parseCsvLines(text);
-      if (parsed.length > 0) {
-        return parsed;
-      }
-      problems.push(`${structure}: CSV had no rows`);
-    } catch (err) {
-      problems.push(`${structure}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
+  const { rows, attempts } = await fetchDataLinkCsvDetailed(sourceId, release, retrievalType);
+  if (rows.length > 0) return rows;
+  const problems = attempts.map(
+    (a) => `${new URL(a.url).searchParams.get('DATA_STRUCTURE')}: ${a.error ?? 'no data'} ${a.preview.slice(0, 100).replace(/\s+/g, ' ')}`
+  );
 
   // Don't fail silently: an empty light curve makes every detector return nothing.
   const warnKey = `${retrievalType}:${problems.map((p) => p.split(':')[1]).join('|')}`;
@@ -415,7 +513,7 @@ function parseArrayCell(cell: string | undefined): Array<number | null> {
   return inner.split(/[\s,]+/).filter((v) => v.length > 0).map((v) => toNum(v));
 }
 
-function parseEpochPhotometryRows(rows: Array<Record<string, string>>): PhotometryPoint[] {
+export function parseEpochPhotometryRows(rows: Array<Record<string, string>>): PhotometryPoint[] {
   const points: PhotometryPoint[] = [];
   for (const r of rows) {
     // Array layout (DATAMODEL_GAIA, formerly RAW): one row per source, one array per column.
@@ -843,9 +941,17 @@ export async function fetchGaiaBatchMetadata(
   return rows.map((row) => mapTapRowToBaseStar(row, release));
 }
 
+let lastTapError: string | null = null;
+
+/** The most recent ESA TAP error seen by fetchStarsBySourceIds (null if none yet). */
+export function getLastTapError(): string | null {
+  return lastTapError;
+}
+
 export async function fetchStarsBySourceIds(
   sourceIds: string[],
-  release: GaiaRelease = 'gaiadr3'
+  release: GaiaRelease = 'gaiadr3',
+  options: { bypassCache?: boolean } = {}
 ): Promise<GaiaStarRecord[]> {
   const validIds = Array.from(
     new Set(
@@ -866,7 +972,7 @@ export async function fetchStarsBySourceIds(
   const uncachedIds: string[] = [];
 
   for (const id of validIds) {
-    const cached = getCachedStar(id);
+    const cached = options.bypassCache ? null : getCachedStar(id);
     if (cached && cached.release === release) {
       allStars.push(cached);
     } else {
@@ -899,8 +1005,11 @@ export async function fetchStarsBySourceIds(
     try {
       const rows = await runGaiaTapQuery(adql);
       allStars.push(...rows.map((row) => mapTapRowToBaseStar(row, release)));
-    } catch {
-      // Keep already-fetched chunks if a single ESA TAP slice experiences a transient 503
+    } catch (err) {
+      // Keep already-fetched chunks if a single ESA TAP slice fails, but never hide why
+      const msg = err instanceof Error ? err.message : String(err);
+      lastTapError = msg;
+      console.warn(`[gaia-tap] Star lookup failed for ${chunk.length} source_id(s): ${msg}`);
     }
   }
   return allStars;
