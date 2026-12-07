@@ -1,5 +1,6 @@
 import { getCachedStar, saveCachedStar } from './db.ts';
-import { decodeDataLinkBody } from './archiveDecode.ts';
+import zlib from 'node:zlib';
+import { decodeDataLinkBody, isGzip, isZip, unzipEntries } from './archiveDecode.ts';
 import type {
   GaiaRelease,
   GaiaStarRecord,
@@ -100,6 +101,23 @@ function assertAllowedGaiaUrl(rawUrl: string): URL {
   return parsed;
 }
 
+// When ESA answers "busy" (HTTP 429/502/503), every request in the app pauses until this
+// time, instead of each parallel request retrying on its own schedule and piling on.
+let esaCooldownUntil = 0;
+
+function noteEsaBusy(delayMs: number): void {
+  esaCooldownUntil = Math.max(esaCooldownUntil, Date.now() + delayMs);
+}
+
+async function waitForEsaCooldown(): Promise<void> {
+  const wait = esaCooldownUntil - Date.now();
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || /abort/i.test(err.message));
+}
+
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
@@ -110,6 +128,7 @@ async function fetchWithRetry(
   let lastErr: unknown = null;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    await waitForEsaCooldown();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -124,9 +143,13 @@ async function fetchWithRetry(
       clearTimeout(timer);
 
       if (response.status === 429 || response.status === 503 || response.status === 502) {
+        // "Busy" answers from ESA: back off for longer each time (3 s, 9 s, 27 s ...),
+        // honouring Retry-After if ESA sends one, and make the whole app wait too.
+        const retryAfterS = Number(response.headers.get('retry-after'));
+        const delay = Number.isFinite(retryAfterS) && retryAfterS > 0 ? retryAfterS * 1000 : 3000 * 3 ** attempt;
+        noteEsaBusy(delay);
         if (attempt < retries) {
-          // "Busy" answers from ESA: back off for longer each time (3 s, 9 s, 27 s ...)
-          await new Promise((r) => setTimeout(r, 3000 * 3 ** attempt));
+          await response.body?.cancel().catch(() => undefined);
           continue;
         }
       }
@@ -134,6 +157,8 @@ async function fetchWithRetry(
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
+      // A timeout means the server is slow; sending the same request again only adds load.
+      if (isAbortError(err)) break;
       if (attempt < retries) {
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
       }
@@ -527,6 +552,7 @@ async function fetchDataLinkCsv(
   const safeId = validateSourceId(sourceId);
   const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
   const { rows, attempts } = await fetchDataLinkCsvDetailed(sourceId, release, retrievalType);
+  markAttempted(retrievalType, release, safeId);
   if (rows.length > 0) return rows;
   const problems = attempts.map(
     (a) => `${new URL(a.url).searchParams.get('DATA_STRUCTURE')}: ${a.error ?? 'no data'} ${a.preview.slice(0, 100).replace(/\s+/g, ' ')}`
@@ -727,6 +753,148 @@ export async function fetchCoMovingCompanions(
   }
 }
 
+// --- Batched DataLink downloads ---
+// ESA's DataLink service accepts a comma-separated list of up to 5,000 source_ids per
+// request (Gaia Archive FAQ). Downloading star by star sent ~3 requests per star; a batch
+// sends 1 request per product type for the whole batch.
+const DATALINK_BATCH_SIZE = 50;
+const DATALINK_RECHECK_MS = 15 * 60 * 1000;
+const dataLinkAttempted = new Map<string, number>();
+
+type DataLinkProduct = 'EPOCH_PHOTOMETRY' | 'XP_SAMPLED' | 'RVS';
+
+function attemptKey(type: DataLinkProduct, release: GaiaRelease, sourceId: string): string {
+  return `${type}:${release}:${sourceId}`;
+}
+
+/** True if this product was already requested for this star recently (whether or not ESA had data). */
+function recentlyAttempted(type: DataLinkProduct, release: GaiaRelease, sourceId: string): boolean {
+  const at = dataLinkAttempted.get(attemptKey(type, release, sourceId));
+  return at !== undefined && Date.now() - at < DATALINK_RECHECK_MS;
+}
+
+function markAttempted(type: DataLinkProduct, release: GaiaRelease, sourceId: string): void {
+  dataLinkAttempted.set(attemptKey(type, release, sourceId), Date.now());
+}
+
+function extractSourceIdFromName(name: string): string | null {
+  const m = name.match(/(\d{6,20})(?!.*\d{6,20})/);
+  return m ? m[1] : null;
+}
+
+function wantsProduct(star: GaiaStarRecord, type: DataLinkProduct): boolean {
+  if (type === 'EPOCH_PHOTOMETRY') return star.hasEpochPhotometry || star.release === 'gaiadr4';
+  if (type === 'XP_SAMPLED') return star.hasXpSampled || star.release === 'gaiadr4';
+  return star.hasRvs;
+}
+
+function hasProduct(star: GaiaStarRecord, type: DataLinkProduct): boolean {
+  if (type === 'EPOCH_PHOTOMETRY') return star.epochPhotometry.length > 0;
+  if (type === 'XP_SAMPLED') return star.xpSpectrum.length > 0;
+  return star.rvsSpectrum.length > 0;
+}
+
+/**
+ * Downloads light curves / spectra for many stars with one DataLink request per product
+ * type (in chunks of 50 ids) and stores them in the local cache, so the per-star
+ * enrichStarWithDataLink() calls that follow don't contact ESA again.
+ */
+export async function prefetchDataLinkBatch(
+  stars: GaiaStarRecord[],
+  options: { fetchPhotometry: boolean; fetchSpectra: boolean }
+): Promise<{ requests: number; starsFilled: number }> {
+  const types: DataLinkProduct[] = [];
+  if (options.fetchPhotometry) types.push('EPOCH_PHOTOMETRY');
+  if (options.fetchSpectra) types.push('XP_SAMPLED', 'RVS');
+  let requests = 0;
+  const filled = new Set<string>();
+
+  for (const release of ['gaiadr3', 'gaiadr4'] as GaiaRelease[]) {
+    const ofRelease = stars.filter((s) => s.release === release);
+    if (ofRelease.length === 0) continue;
+    const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
+
+    for (const type of types) {
+      const need = ofRelease.filter((s) => {
+        if (!wantsProduct(s, type) || recentlyAttempted(type, release, s.sourceId)) return false;
+        const cached = getCachedStar(s.sourceId);
+        return !(cached && hasProduct(cached, type));
+      });
+
+      for (let i = 0; i < need.length; i += DATALINK_BATCH_SIZE) {
+        const chunk = need.slice(i, i + DATALINK_BATCH_SIZE);
+        const ids = chunk.map((s) => validateSourceId(s.sourceId));
+        const params = new URLSearchParams({
+          RETRIEVAL_TYPE: type,
+          ID: ids.join(','),
+          RELEASE: releasePrefix,
+          FORMAT: 'csv',
+          DATA_STRUCTURE: DATALINK_STRUCTURES[0],
+          USE_ZIP_ALWAYS: 'true',
+        });
+        if (type === 'EPOCH_PHOTOMETRY') params.set('VALID_DATA', 'true'); // only meaningful for epoch photometry
+        const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
+        requests++;
+
+        const rowsById = new Map<string, Array<Record<string, string>>>();
+        try {
+          const resp = await withDataLinkSlot(() =>
+            fetchWithRetry(url, { method: 'GET' }, DATALINK_TIMEOUT_MS * 1.5, 2)
+          );
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status} ${buf.toString('utf8', 0, 120).replace(/\s+/g, ' ')}`);
+          }
+          let entries: Array<{ name: string; data: Buffer }>;
+          const plain = isGzip(buf) ? zlib.gunzipSync(buf) : buf;
+          entries = isZip(plain) ? unzipEntries(plain) : [{ name: '', data: plain }];
+          for (const entry of entries) {
+            const rows = parseCsvLines(decodeDataLinkBody(entry.data));
+            const fileId = extractSourceIdFromName(entry.name);
+            for (const row of rows) {
+              const id = row.source_id || fileId;
+              if (!id) continue;
+              const list = rowsById.get(id) ?? [];
+              list.push(row);
+              rowsById.set(id, list);
+            }
+          }
+          // ESA answered: stars missing from the answer simply have no such product
+          for (const id of ids) markAttempted(type, release, id);
+        } catch (err) {
+          const msg = isAbortError(err) ? 'timed out' : err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[gaia-datalink] Batch ${type} download for ${ids.length} stars failed (${msg}). ` +
+              'Not retrying star by star, to avoid flooding ESA; the stars stay without this product for now.'
+          );
+          for (const id of ids) markAttempted(type, release, id);
+          continue;
+        }
+
+        for (const star of chunk) {
+          const rows = rowsById.get(star.sourceId);
+          if (!rows || rows.length === 0) continue;
+          const cached = getCachedStar(star.sourceId);
+          const target: GaiaStarRecord = cached
+            ? {
+                ...cached,
+                nssOrbit: cached.nssOrbit ?? star.nssOrbit,
+                gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
+              }
+            : { ...star };
+          if (type === 'EPOCH_PHOTOMETRY') target.epochPhotometry = parseEpochPhotometryRows(rows);
+          else if (type === 'XP_SAMPLED') target.xpSpectrum = parseSpectrumRows(rows);
+          else target.rvsSpectrum = parseSpectrumRows(rows);
+          target.fetchedAt = new Date().toISOString();
+          saveCachedStar(target);
+          filled.add(star.sourceId);
+        }
+      }
+    }
+  }
+  return { requests, starsFilled: filled.size };
+}
+
 export async function enrichStarWithDataLink(
   star: GaiaStarRecord,
   options: { fetchPhotometry: boolean; fetchSpectra: boolean; fetchCompanions?: boolean }
@@ -735,10 +903,15 @@ export async function enrichStarWithDataLink(
   const needsCompanions = Boolean(options.fetchCompanions);
   const cachedHasCompanions = cached !== null && Array.isArray(cached.coMovingCompanions);
 
+  const rel = validateRelease(star.release);
+  const triedLc = recentlyAttempted('EPOCH_PHOTOMETRY', rel, star.sourceId);
+  const triedXp = recentlyAttempted('XP_SAMPLED', rel, star.sourceId);
+  const triedRvs = recentlyAttempted('RVS', rel, star.sourceId);
+
   if (
     cached &&
-    (!options.fetchPhotometry || !star.hasEpochPhotometry || cached.epochPhotometry.length > 0) &&
-    (!options.fetchSpectra || !star.hasXpSampled || cached.xpSpectrum.length > 0) &&
+    (!options.fetchPhotometry || !star.hasEpochPhotometry || cached.epochPhotometry.length > 0 || triedLc) &&
+    (!options.fetchSpectra || !star.hasXpSampled || cached.xpSpectrum.length > 0 || triedXp) &&
     (!needsCompanions || cachedHasCompanions)
   ) {
     return {
@@ -761,7 +934,7 @@ export async function enrichStarWithDataLink(
 
   const tasks: Array<Promise<void>> = [];
 
-  if (options.fetchPhotometry && (star.hasEpochPhotometry || star.release === 'gaiadr4') && enriched.epochPhotometry.length === 0) {
+  if (options.fetchPhotometry && (star.hasEpochPhotometry || star.release === 'gaiadr4') && enriched.epochPhotometry.length === 0 && !triedLc) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'EPOCH_PHOTOMETRY').then((rows) => {
         enriched.epochPhotometry = parseEpochPhotometryRows(rows);
@@ -769,7 +942,7 @@ export async function enrichStarWithDataLink(
     );
   }
 
-  if (options.fetchSpectra && (star.hasXpSampled || star.release === 'gaiadr4') && enriched.xpSpectrum.length === 0) {
+  if (options.fetchSpectra && (star.hasXpSampled || star.release === 'gaiadr4') && enriched.xpSpectrum.length === 0 && !triedXp) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'XP_SAMPLED').then((rows) => {
         enriched.xpSpectrum = parseSpectrumRows(rows);
@@ -777,7 +950,7 @@ export async function enrichStarWithDataLink(
     );
   }
 
-  if (options.fetchSpectra && star.hasRvs && enriched.rvsSpectrum.length === 0) {
+  if (options.fetchSpectra && star.hasRvs && enriched.rvsSpectrum.length === 0 && !triedRvs) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'RVS').then((rows) => {
         enriched.rvsSpectrum = parseSpectrumRows(rows);

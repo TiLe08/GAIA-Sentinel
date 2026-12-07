@@ -702,6 +702,13 @@ export function upsertMlTrainingSample(params: {
   );
 }
 
+/** Removes an automatically seeded sample (never one an analyst labelled by hand). */
+export function deleteSeededMlTrainingSample(sourceId: string): void {
+  db.prepare(
+    `DELETE FROM ml_training_samples WHERE source_id = ? AND provenance != 'Analyst Manual Label'`
+  ).run(sourceId);
+}
+
 export function listMlTrainingSamples(): MlTrainingSampleRecord[] {
   const rows = db
     .prepare(`SELECT * FROM ml_training_samples ORDER BY id DESC`)

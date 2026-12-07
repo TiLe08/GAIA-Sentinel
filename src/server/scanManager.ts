@@ -9,6 +9,7 @@ import {
   saveCandidateGeminiDossier,
   saveScanJobState,
   upsertCandidate,
+  deleteSeededMlTrainingSample,
   upsertMlTrainingSample,
 } from './db.ts';
 import { runMultiModalDsp, type DspParams } from './dspEngine.ts';
@@ -19,6 +20,7 @@ import {
   fetchLiveEclipsingBinarySample,
   fetchStarsBySourceIds,
   getLastTapError,
+  prefetchDataLinkBatch,
   runGaiaTapQuery,
 } from './gaiaClient.ts';
 import { generateAstrophysicalReview } from './geminiTriage.ts';
@@ -302,6 +304,12 @@ class ScanOrchestrator extends EventEmitter {
         let batchAnomalies = 0;
         let starsProcessedInBatch = 0;
 
+        // One DataLink request per product for the whole batch instead of ~3 per star
+        await prefetchDataLinkBatch(batchStars, {
+          fetchPhotometry: job.config.channels.photometry,
+          fetchSpectra: job.config.channels.spectra,
+        });
+
         for (const star of batchStars) {
           if (handle.abortRequested) break;
 
@@ -435,6 +443,9 @@ class ScanOrchestrator extends EventEmitter {
       'gaiadr3'
     );
     const ebDecoys = await fetchLiveEclipsingBinarySample(2).catch(() => []);
+
+    await prefetchDataLinkBatch(benchStars, { fetchPhotometry: true, fetchSpectra: true });
+    await prefetchDataLinkBatch(ebDecoys, { fetchPhotometry: true, fetchSpectra: false });
 
     const starById = new Map<string, GaiaStarRecord>();
     for (const s of benchStars) {
@@ -623,6 +634,7 @@ class ScanOrchestrator extends EventEmitter {
     positiveCount: number;
     negativeCount: number;
     withLightCurveCount: number;
+    skippedNoLightCurveCount: number;
     breakdown: {
       confirmedPlanets: number;
       compactBinaries: number;
@@ -825,7 +837,19 @@ class ScanOrchestrator extends EventEmitter {
       );
     }
 
+    // Batch-download light curves for every training star (and spectra for the core
+    // benchmarks) before the per-star loop, so ESA gets a handful of requests, not hundreds.
+    await prefetchDataLinkBatch(
+      tasks.map((t) => t.star),
+      { fetchPhotometry: true, fetchSpectra: false }
+    );
+    await prefetchDataLinkBatch(
+      tasks.filter((t) => t.fetchSpectra).map((t) => t.star),
+      { fetchPhotometry: false, fetchSpectra: true }
+    );
+
     let added = 0;
+    let skippedNoLightCurve = 0;
     let withLightCurve = 0;
     let positives = 0;
     let negatives = 0;
@@ -850,6 +874,16 @@ class ScanOrchestrator extends EventEmitter {
             fetchSpectra: task.fetchSpectra,
             fetchCompanions: false,
           });
+          // A star that should have a light curve but whose download failed would teach the
+          // model that "no data" looks like this class. Leave it out rather than poison training.
+          // (Black-hole and astrometric-planet examples are recognised from their orbit, not photometry.)
+          const orbitBased = task.subCategory === 'compact_binary_bh' || task.subCategory === 'rv_astrometric_planet';
+          if (!orbitBased && enriched.hasEpochPhotometry && enriched.epochPhotometry.length < 12) {
+            skippedNoLightCurve++;
+            // Also drop an older copy of this sample that was saved with an empty light curve
+            deleteSeededMlTrainingSample(task.star.sourceId);
+            continue;
+          }
           const dsp = runMultiModalDsp(enriched, dspParams);
           upsertMlTrainingSample({
             sourceId: task.star.sourceId,
@@ -877,6 +911,7 @@ class ScanOrchestrator extends EventEmitter {
       positiveCount: positives,
       negativeCount: negatives,
       withLightCurveCount: withLightCurve,
+      skippedNoLightCurveCount: skippedNoLightCurve,
       breakdown,
     };
   }
