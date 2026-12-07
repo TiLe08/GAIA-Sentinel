@@ -155,3 +155,37 @@ export async function crossMatchNasaExoplanetArchive(
   saveCachedNasaMatch(safeId, noneMatch);
   return noneMatch;
 }
+
+export async function fetchConfirmedPlanetGaiaIds(
+  limit = 22
+): Promise<Array<{ sourceId: string; planetName: string; discoveryMethod: string }>> {
+  const safeLimit = Math.min(Math.max(Math.round(limit), 4), 45);
+  // Fetch confirmed transiting & RV planets with bright Gaia G mags so Gaia DR3 epoch photometry / NSS captures real signal
+  const adql = `select top ${safeLimit * 2} gaia_dr3_id,pl_name,discoverymethod from pscomppars where gaia_dr3_id is not null and sy_gaiamag between 7.0 and 14.2 and pl_orbper between 0.5 and 35 and discoverymethod in ('Transit','Radial Velocity') order by pl_rade desc`;
+  const rows = await queryNasaTap(adql);
+
+  const seen = new Set<string>();
+  const results: Array<{ sourceId: string; planetName: string; discoveryMethod: string }> = [];
+
+  for (const row of rows) {
+    const rawGaia = (row as Record<string, unknown>).gaia_dr3_id;
+    if (typeof rawGaia !== 'string') continue;
+    const match = rawGaia.match(/(\d{10,20})/);
+    if (!match) continue;
+    try {
+      const sourceId = validateSourceId(match[1]);
+      if (seen.has(sourceId)) continue;
+      seen.add(sourceId);
+      results.push({
+        sourceId,
+        planetName: typeof row.pl_name === 'string' ? row.pl_name : `NASA Host ${sourceId.slice(-6)}`,
+        discoveryMethod: typeof row.discoverymethod === 'string' ? row.discoverymethod : 'Transit',
+      });
+      if (results.length >= safeLimit) break;
+    } catch {
+      continue;
+    }
+  }
+
+  return results;
+}

@@ -755,45 +755,96 @@ export async function fetchStarsBySourceIds(
   sourceIds: string[],
   release: GaiaRelease = 'gaiadr3'
 ): Promise<GaiaStarRecord[]> {
-  const validIds = sourceIds.map(validateSourceId);
+  const validIds = Array.from(
+    new Set(
+      sourceIds
+        .map((id) => {
+          try {
+            return validateSourceId(id);
+          } catch {
+            return null;
+          }
+        })
+        .filter((id): id is string => id !== null)
+    )
+  );
   if (validIds.length === 0) return [];
+
+  const allStars: GaiaStarRecord[] = [];
+  const uncachedIds: string[] = [];
+
+  for (const id of validIds) {
+    const cached = getCachedStar(id);
+    if (cached && cached.release === release) {
+      allStars.push(cached);
+    } else {
+      uncachedIds.push(id);
+    }
+  }
+
+  if (uncachedIds.length === 0) return allStars;
+
   const coreCols = getCoreSelectColumns(release);
   const astroJoin = getAstroJoin(release);
 
-  const adql = `
-    SELECT
-      ${coreCols},
-      nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-      nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-      nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-      nss.significance AS nss_significance,
-      vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
-    FROM ${release}.gaia_source AS gs
-    ${astroJoin}
-    LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
-    LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
-    WHERE gs.source_id IN (${validIds.join(',')})
-  `;
-  const rows = await runGaiaTapQuery(adql);
-  return rows.map((row) => mapTapRowToBaseStar(row, release));
+  // Chunk IN (...) clauses to 15 IDs so ESA TAP returns reliably even under load
+  for (let i = 0; i < uncachedIds.length; i += 15) {
+    const chunk = uncachedIds.slice(i, i + 15);
+    const adql = `
+      SELECT
+        ${coreCols},
+        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
+        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
+        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
+        nss.significance AS nss_significance,
+        vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
+      FROM ${release}.gaia_source AS gs
+      ${astroJoin}
+      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
+      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
+      WHERE gs.source_id IN (${chunk.join(',')})
+    `;
+    try {
+      const rows = await runGaiaTapQuery(adql);
+      allStars.push(...rows.map((row) => mapTapRowToBaseStar(row, release)));
+    } catch {
+      // Keep already-fetched chunks if a single ESA TAP slice experiences a transient 503
+    }
+  }
+  return allStars;
 }
 
 export async function fetchLiveEclipsingBinarySample(limit = 3): Promise<GaiaStarRecord[]> {
-  const safeLimit = Math.round(clampFinite(limit, 1, 10, 3));
-  const coreCols = getCoreSelectColumns('gaiadr3');
-  const astroJoin = getAstroJoin('gaiadr3');
-  const adql = `
-    SELECT TOP ${safeLimit}
-      ${coreCols}
-    FROM gaiadr3.vari_eclipsing_binary AS eb
-    JOIN gaiadr3.gaia_source AS gs ON eb.source_id = gs.source_id
-    ${astroJoin}
-    WHERE gs.has_epoch_photometry = 'True'
-      AND gs.phot_g_mean_mag BETWEEN 9 AND 13.5
-      AND eb.frequency > 0.3
-      AND eb.frequency < 2.5
-    ORDER BY gs.source_id ASC
-  `;
-  const rows = await runGaiaTapQuery(adql);
-  return rows.map((row) => mapTapRowToBaseStar(row, 'gaiadr3'));
+  const safeLimit = Math.round(clampFinite(limit, 1, 25, 3));
+  const idRows = await runGaiaTapQuery(`
+    SELECT TOP ${safeLimit} source_id
+    FROM gaiadr3.vari_eclipsing_binary
+    WHERE frequency BETWEEN 0.3 AND 2.5
+  `);
+  const ids = idRows.map((r) => String(r.source_id));
+  return fetchStarsBySourceIds(ids, 'gaiadr3');
+}
+
+export async function fetchLivePlanetaryTransitSample(limit = 14): Promise<GaiaStarRecord[]> {
+  const safeLimit = Math.round(clampFinite(limit, 1, 25, 14));
+  const idRows = await runGaiaTapQuery(`
+    SELECT TOP ${safeLimit} source_id
+    FROM gaiadr3.vari_planetary_transit
+    WHERE num_in_transit >= 4
+  `);
+  const ids = idRows.map((r) => String(r.source_id));
+  return fetchStarsBySourceIds(ids, 'gaiadr3');
+}
+
+export async function fetchLiveVariableDecoySample(
+  limit = 10
+): Promise<Array<{ star: GaiaStarRecord; variClass: string }>> {
+  const safeLimit = Math.round(clampFinite(limit, 1, 20, 10));
+  const idRows = await runGaiaTapQuery(`
+    SELECT TOP ${safeLimit} source_id
+    FROM gaiadr3.vari_rrlyrae
+  `);
+  const ids = idRows.map((r) => String(r.source_id));
+  const stars = await fetchStarsBySourceIds(ids, 'gaiadr3');
+  return stars.map((star) => ({ star, variClass: 'RR_LYRAE' }));
 }

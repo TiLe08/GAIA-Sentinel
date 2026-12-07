@@ -377,9 +377,11 @@ async function startServer() {
     });
   });
 
-  app.post('/api/ml/seed-dataset', async (_req, res) => {
+  app.post('/api/ml/seed-dataset', async (req, res) => {
     try {
-      const summary = await scanOrchestrator.seedLiveMlTrainingDataset();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const mode = body.mode === 'standard' ? 'standard' : 'expanded';
+      const summary = await scanOrchestrator.seedLiveMlTrainingDataset(mode);
       res.json({
         summary,
         samples: listMlTrainingSamples(),
@@ -422,8 +424,10 @@ async function startServer() {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const model = trainNeuralClassifier({
         name: typeof body.name === 'string' ? body.name : undefined,
-        epochs: Number(body.epochs ?? 80),
-        learningRate: Number(body.learningRate ?? 0.025),
+        epochs: Number(body.epochs ?? 110),
+        learningRate: Number(body.learningRate ?? 0.012),
+        ensembleSize: Number(body.ensembleSize ?? 5),
+        dropoutRate: Number(body.dropoutRate ?? 0.25),
       });
       const rescoredCount = rescoreAllCandidatesWithActiveModel();
       res.json({ model, rescoredCount, models: listMlModels() });

@@ -342,6 +342,11 @@ export interface MlModelMetrics {
   precision: number;
   recall: number;
   f1: number;
+  rocAuc?: number;
+  cvFolds?: number;
+  ensembleSize?: number;
+  dropoutRate?: number;
+  evaluationMethod?: string;
   truePositives: number;
   falsePositives: number;
   trueNegatives: number;

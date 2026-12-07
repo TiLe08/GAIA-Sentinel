@@ -124,11 +124,25 @@ export const api = {
       models: MlModelRecord[];
     }>('/api/ml/status'),
 
-  seedMlDataset: () =>
+  seedMlDataset: (mode: 'standard' | 'expanded' = 'expanded') =>
     requestJson<{
-      summary: { addedCount: number; positiveCount: number; negativeCount: number };
+      summary: {
+        addedCount: number;
+        positiveCount: number;
+        negativeCount: number;
+        breakdown: {
+          confirmedPlanets: number;
+          compactBinaries: number;
+          eclipsingBinaries: number;
+          variableDecoys: number;
+          quietControls: number;
+        };
+      };
       samples: MlTrainingSampleRecord[];
-    }>('/api/ml/seed-dataset', { method: 'POST' }),
+    }>('/api/ml/seed-dataset', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
 
   addMlSample: (candidateId: number, label: 'planet_or_exotic' | 'false_positive_or_quiet') =>
     requestJson<{ samples: MlTrainingSampleRecord[] }>('/api/ml/samples', {
@@ -136,7 +150,13 @@ export const api = {
       body: JSON.stringify({ candidateId, label }),
     }),
 
-  trainMlModel: (body: { name?: string; epochs: number; learningRate: number }) =>
+  trainMlModel: (body: {
+    name?: string;
+    epochs: number;
+    learningRate: number;
+    ensembleSize?: number;
+    dropoutRate?: number;
+  }) =>
     requestJson<{ model: MlModelRecord; rescoredCount: number; models: MlModelRecord[] }>(
       '/api/ml/train',
       {

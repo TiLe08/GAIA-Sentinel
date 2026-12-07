@@ -22,7 +22,7 @@ import {
 } from './gaiaClient.ts';
 import { generateAstrophysicalReview } from './geminiTriage.ts';
 import { predictWithActiveModel } from './mlEngine.ts';
-import { crossMatchNasaExoplanetArchive } from './nasaClient.ts';
+import { crossMatchNasaExoplanetArchive, fetchConfirmedPlanetGaiaIds } from './nasaClient.ts';
 import type {
   BenchmarkRunRecord,
   BenchmarkTargetResult,
@@ -608,10 +608,17 @@ class ScanOrchestrator extends EventEmitter {
     return runRecord;
   }
 
-  public async seedLiveMlTrainingDataset(): Promise<{
+  public async seedLiveMlTrainingDataset(mode: 'standard' | 'expanded' = 'expanded'): Promise<{
     addedCount: number;
     positiveCount: number;
     negativeCount: number;
+    breakdown: {
+      confirmedPlanets: number;
+      compactBinaries: number;
+      eclipsingBinaries: number;
+      variableDecoys: number;
+      quietControls: number;
+    };
   }> {
     const dspParams: DspParams = {
       detrendSigma: 3.5,
@@ -627,83 +634,216 @@ class ScanOrchestrator extends EventEmitter {
       },
     };
 
-    // 1. Positive targets: verified confirmed planet hosts + Gaia BH1 + real vari_planetary_transit stars
-    const knownPositiveIds = [
-      '5411736896952029568', // WASP-19 b
-      '4955371367334610048', // WASP-18 b
-      '2098964849867337856', // TrES-1 b
-      '1827242816201846144', // HD 189733 b
-      '2129256395211984000', // HAT-P-7 b
-      '4373465352415301632', // Gaia BH1
-      '3822101134263286400', // HD 81040 b
+    const isExpanded = mode === 'expanded';
+    const targetEbCount = isExpanded ? 12 : 5;
+    const targetVarCount = isExpanded ? 10 : 4;
+    const targetQuietCount = isExpanded ? 10 : 5;
+    const targetVptCount = isExpanded ? 14 : 5;
+    const targetNasaCount = isExpanded ? 18 : 6;
+
+    // 1. Core ground-truth positive benchmarks (confirmed transiting planets, RV/NSS planet, Gaia BH1 & BH2)
+    const coreBenchmarks: Array<{
+      sourceId: string;
+      subCategory: string;
+      provenance: string;
+      bucket: 'confirmedPlanets' | 'compactBinaries';
+    }> = [
+      { sourceId: '5411736896952029568', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (WASP-19 b)', bucket: 'confirmedPlanets' },
+      { sourceId: '4955371367334610048', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (WASP-18 b)', bucket: 'confirmedPlanets' },
+      { sourceId: '2098964849867337856', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (TrES-1 b)', bucket: 'confirmedPlanets' },
+      { sourceId: '1827242816201846144', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (HD 189733 b)', bucket: 'confirmedPlanets' },
+      { sourceId: '2129256395211984000', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (HAT-P-7 b)', bucket: 'confirmedPlanets' },
+      { sourceId: '3822101134263286400', subCategory: 'rv_astrometric_planet', provenance: 'NASA Confirmed (HD 81040 b)', bucket: 'confirmedPlanets' },
+      { sourceId: '4373465352415301632', subCategory: 'compact_binary_bh', provenance: 'Gaia DR3 BH1 (Black Hole)', bucket: 'compactBinaries' },
+      { sourceId: '5870569352746779008', subCategory: 'compact_binary_bh', provenance: 'Gaia DR3 BH2 (Black Hole)', bucket: 'compactBinaries' },
     ];
 
-    const posStars = await fetchStarsBySourceIds(knownPositiveIds, 'gaiadr3');
-    // Fetch additional Gaia DR3 planetary transit & eclipsing binary & quiet control stars
-    const ebStars = await fetchLiveEclipsingBinarySample(5).catch(() => []);
-
+    // 2. Fetch lightweight ID lists (NASA in parallel with fast no-join ESA TAP ID queries)
+    const nasaPromise = fetchConfirmedPlanetGaiaIds(targetNasaCount).catch(() => []);
+    const vptRows = await runGaiaTapQuery(
+      `SELECT TOP ${targetVptCount} source_id FROM gaiadr3.vari_planetary_transit WHERE num_in_transit >= 4`
+    ).catch(() => []);
+    const ebRows = await runGaiaTapQuery(
+      `SELECT TOP ${targetEbCount} source_id FROM gaiadr3.vari_eclipsing_binary WHERE frequency BETWEEN 0.3 AND 2.5`
+    ).catch(() => []);
+    const rrRows = await runGaiaTapQuery(
+      `SELECT TOP ${targetVarCount} source_id FROM gaiadr3.vari_rrlyrae`
+    ).catch(() => []);
     const quietRows = await runGaiaTapQuery(`
-      SELECT TOP 5
-        gs.source_id
-      FROM gaiadr3.gaia_source AS gs
-      WHERE gs.has_epoch_photometry = 'True'
-        AND gs.phot_g_mean_mag BETWEEN 10.5 AND 12.5
-        AND gs.ruwe < 1.08
-        AND gs.phot_variable_flag = 'NOT_AVAILABLE'
-      ORDER BY gs.source_id ASC
+      SELECT TOP ${targetQuietCount} source_id
+      FROM gaiadr3.gaia_source
+      WHERE source_id BETWEEN 4000000000000000000 AND 4002000000000000000
+        AND has_epoch_photometry = 'True'
+        AND phot_g_mean_mag BETWEEN 10.2 AND 13.2
+        AND ruwe < 1.08
+        AND phot_variable_flag = 'NOT_AVAILABLE'
     `).catch(() => []);
-    const quietIds = quietRows.map((r) => String(r.source_id));
-    const quietStars = quietIds.length > 0 ? await fetchStarsBySourceIds(quietIds, 'gaiadr3') : [];
+
+    const nasaConfirmedList = await nasaPromise;
+    const coreIdSet = new Set(coreBenchmarks.map((b) => b.sourceId));
+    const nasaMetaById = new Map(nasaConfirmedList.map((item) => [item.sourceId, item]));
+    const vptIdSet = new Set(vptRows.map((r) => String(r.source_id)));
+    const ebIdSet = new Set(ebRows.map((r) => String(r.source_id)));
+    const rrIdSet = new Set(rrRows.map((r) => String(r.source_id)));
+    const quietIdSet = new Set(quietRows.map((r) => String(r.source_id)));
+
+    const allTargetIds = [
+      ...coreBenchmarks.map((b) => b.sourceId),
+      ...nasaConfirmedList.map((item) => item.sourceId).filter((id) => !coreIdSet.has(id)),
+      ...Array.from(vptIdSet),
+      ...Array.from(ebIdSet),
+      ...Array.from(rrIdSet),
+      ...Array.from(quietIdSet),
+    ];
+
+    const hydratedStars = await fetchStarsBySourceIds(allTargetIds, 'gaiadr3').catch(() => []);
+
+    interface SeedTask {
+      star: GaiaStarRecord;
+      label: 'planet_or_exotic' | 'false_positive_or_quiet';
+      subCategory: string;
+      provenance: string;
+      fetchSpectra: boolean;
+      bucket: 'confirmedPlanets' | 'compactBinaries' | 'eclipsingBinaries' | 'variableDecoys' | 'quietControls';
+    }
+
+    const tasks: SeedTask[] = [];
+    const seenIds = new Set<string>();
+    const coreById = new Map(coreBenchmarks.map((b) => [b.sourceId, b]));
+
+    for (const star of hydratedStars) {
+      if (seenIds.has(star.sourceId)) continue;
+      const core = coreById.get(star.sourceId);
+      if (core) {
+        seenIds.add(star.sourceId);
+        tasks.push({
+          star,
+          label: 'planet_or_exotic',
+          subCategory: core.subCategory,
+          provenance: core.provenance,
+          fetchSpectra: true,
+          bucket: core.bucket,
+        });
+        continue;
+      }
+
+      const nasaMeta = nasaMetaById.get(star.sourceId);
+      if (nasaMeta && (star.hasEpochPhotometry || star.nssOrbit !== null)) {
+        seenIds.add(star.sourceId);
+        const isRv = nasaMeta.discoveryMethod.toLowerCase().includes('radial');
+        tasks.push({
+          star,
+          label: 'planet_or_exotic',
+          subCategory: isRv ? 'rv_astrometric_planet' : 'confirmed_transiting_planet',
+          provenance: `NASA Confirmed (${nasaMeta.planetName})`,
+          fetchSpectra: false,
+          bucket: 'confirmedPlanets',
+        });
+        continue;
+      }
+
+      if (vptIdSet.has(star.sourceId)) {
+        seenIds.add(star.sourceId);
+        tasks.push({
+          star,
+          label: 'planet_or_exotic',
+          subCategory: 'gaia_vari_planetary_transit',
+          provenance: 'Gaia DR3 vari_planetary_transit',
+          fetchSpectra: false,
+          bucket: 'confirmedPlanets',
+        });
+        continue;
+      }
+
+      if (ebIdSet.has(star.sourceId)) {
+        seenIds.add(star.sourceId);
+        tasks.push({
+          star,
+          label: 'false_positive_or_quiet',
+          subCategory: 'eclipsing_binary',
+          provenance: 'Gaia DR3 vari_eclipsing_binary',
+          fetchSpectra: false,
+          bucket: 'eclipsingBinaries',
+        });
+        continue;
+      }
+
+      if (rrIdSet.has(star.sourceId)) {
+        seenIds.add(star.sourceId);
+        tasks.push({
+          star,
+          label: 'false_positive_or_quiet',
+          subCategory: 'variable_decoy_rr_lyrae',
+          provenance: 'Gaia DR3 Variable Decoy (RR Lyrae)',
+          fetchSpectra: false,
+          bucket: 'variableDecoys',
+        });
+        continue;
+      }
+
+      if (quietIdSet.has(star.sourceId)) {
+        seenIds.add(star.sourceId);
+        tasks.push({
+          star,
+          label: 'false_positive_or_quiet',
+          subCategory: 'quiet_control_star',
+          provenance: 'Gaia DR3 Quiet Control',
+          fetchSpectra: false,
+          bucket: 'quietControls',
+        });
+      }
+    }
+
+    if (tasks.length === 0) {
+      throw new Error('ESA Gaia Archive returned no training stars (service may be temporarily busy). Please retry in a moment.');
+    }
 
     let added = 0;
     let positives = 0;
     let negatives = 0;
+    const breakdown = {
+      confirmedPlanets: 0,
+      compactBinaries: 0,
+      eclipsingBinaries: 0,
+      variableDecoys: 0,
+      quietControls: 0,
+    };
 
-    for (const star of posStars) {
-      const enriched = await enrichStarWithDataLink(star, { fetchPhotometry: true, fetchSpectra: true });
-      const dsp = runMultiModalDsp(enriched, dspParams);
-      const isBh = star.sourceId === '4373465352415301632';
-      const isRv = star.sourceId === '3822101134263286400';
-      upsertMlTrainingSample({
-        sourceId: star.sourceId,
-        label: 'planet_or_exotic',
-        subCategory: isBh ? 'compact_binary_bh' : isRv ? 'rv_astrometric_planet' : 'confirmed_transiting_planet',
-        provenance: isBh ? 'Gaia DR3 BH1 Benchmark' : 'NASA Confirmed Exoplanet Host',
-        features: dsp.featureVector,
-      });
-      added++;
-      positives++;
-    }
+    // Polite bounded concurrency (2 parallel ESA DataLink requests) to stay cleanly within ESA rate limits
+    const concurrency = 2;
+    let idx = 0;
+    const worker = async () => {
+      while (idx < tasks.length) {
+        const myIdx = idx++;
+        const task = tasks[myIdx];
+        try {
+          const enriched = await enrichStarWithDataLink(task.star, {
+            fetchPhotometry: true,
+            fetchSpectra: task.fetchSpectra,
+            fetchCompanions: false,
+          });
+          const dsp = runMultiModalDsp(enriched, dspParams);
+          upsertMlTrainingSample({
+            sourceId: task.star.sourceId,
+            label: task.label,
+            subCategory: task.subCategory,
+            provenance: task.provenance,
+            features: dsp.featureVector,
+          });
+          added++;
+          if (task.label === 'planet_or_exotic') positives++;
+          else negatives++;
+          breakdown[task.bucket]++;
+        } catch {
+          // Skip individual transient DataLink timeout without aborting the seed batch
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    };
 
-    for (const star of ebStars) {
-      const enriched = await enrichStarWithDataLink(star, { fetchPhotometry: true, fetchSpectra: false });
-      const dsp = runMultiModalDsp(enriched, dspParams);
-      upsertMlTrainingSample({
-        sourceId: star.sourceId,
-        label: 'false_positive_or_quiet',
-        subCategory: 'eclipsing_binary',
-        provenance: 'Gaia DR3 vari_eclipsing_binary',
-        features: dsp.featureVector,
-      });
-      added++;
-      negatives++;
-    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
 
-    for (const star of quietStars) {
-      const enriched = await enrichStarWithDataLink(star, { fetchPhotometry: true, fetchSpectra: false });
-      const dsp = runMultiModalDsp(enriched, dspParams);
-      upsertMlTrainingSample({
-        sourceId: star.sourceId,
-        label: 'false_positive_or_quiet',
-        subCategory: 'quiet_control_star',
-        provenance: 'Gaia DR3 Quiet Control',
-        features: dsp.featureVector,
-      });
-      added++;
-      negatives++;
-    }
-
-    return { addedCount: added, positiveCount: positives, negativeCount: negatives };
+    return { addedCount: added, positiveCount: positives, negativeCount: negatives, breakdown };
   }
 }
 
