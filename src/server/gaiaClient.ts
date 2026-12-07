@@ -1,4 +1,5 @@
 import { getCachedStar, saveCachedStar } from './db.ts';
+import { decodeDataLinkBody } from './archiveDecode.ts';
 import type {
   GaiaRelease,
   GaiaStarRecord,
@@ -297,6 +298,32 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
   };
 }
 
+// Splits one CSV line, respecting double-quoted fields (Gaia's array columns such as
+// "[1.2, 3.4, ...]" contain commas and are quoted, so a plain split(',') breaks them).
+function splitCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out.map((v) => v.trim());
+}
+
 function parseCsvLines(csvText: string): Array<Record<string, string>> {
   const lines = csvText
     .split(/\r?\n/)
@@ -304,20 +331,28 @@ function parseCsvLines(csvText: string): Array<Record<string, string>> {
     .filter((l) => l.length > 0 && !l.startsWith('#'));
   if (lines.length < 2) return [];
 
-  const headers = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, '').toLowerCase());
+  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
   const rows: Array<Record<string, string>> = [];
 
   for (let i = 1; i < lines.length; i++) {
-    const parts = lines[i].split(',');
+    const parts = splitCsvLine(lines[i]);
     if (parts.length < headers.length) continue;
     const obj: Record<string, string> = {};
     for (let c = 0; c < headers.length; c++) {
-      obj[headers[c]] = (parts[c] ?? '').trim().replace(/^"|"$/g, '');
+      obj[headers[c]] = parts[c] ?? '';
     }
     rows.push(obj);
   }
   return rows;
 }
+
+// Gaia retired the DataLink DATA_STRUCTURE values this app used ("RAW", and "COMBINED"
+// before that) in the 14 Oct 2026 archive release: INDIVIDUAL -> DATAMODEL_STANDARD and
+// RAW -> DATAMODEL_GAIA. Requests with the old values stopped returning data, so every
+// star ended up with an empty light curve and spectrum and nothing could ever be detected.
+// We ask for the current one-point-per-row layout first and keep the legacy name as a fallback.
+const DATALINK_STRUCTURES = ['DATAMODEL_STANDARD', 'INDIVIDUAL'] as const;
+const dataLinkWarned = new Set<string>();
 
 async function fetchDataLinkCsv(
   sourceId: string,
@@ -326,38 +361,95 @@ async function fetchDataLinkCsv(
 ): Promise<Array<Record<string, string>>> {
   const safeId = validateSourceId(sourceId);
   const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
+  const problems: string[] = [];
 
-  const attempts = [
-    `${GAIA_DATALINK_URL}?RETRIEVAL_TYPE=${retrievalType}&ID=${encodeURIComponent(safeId)}&RELEASE=${encodeURIComponent(releasePrefix)}&FORMAT=csv&DATA_STRUCTURE=RAW&VALID_DATA=true`,
-    `${GAIA_DATALINK_URL}?RETRIEVAL_TYPE=${retrievalType}&ID=${encodeURIComponent(`${releasePrefix} ${safeId}`)}&RELEASE=${encodeURIComponent(releasePrefix)}&FORMAT=csv&DATA_STRUCTURE=COMBINED`,
-  ];
-
-  for (const url of attempts) {
+  for (const structure of DATALINK_STRUCTURES) {
+    const params = new URLSearchParams({
+      RETRIEVAL_TYPE: retrievalType,
+      ID: `${releasePrefix} ${safeId}`,
+      RELEASE: releasePrefix,
+      FORMAT: 'csv',
+      DATA_STRUCTURE: structure,
+      VALID_DATA: 'true',
+    });
+    const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
     try {
       const resp = await fetchWithRetry(url, { method: 'GET' }, 28000, 1);
-      if (!resp.ok) continue;
-      const contentType = resp.headers.get('content-type') ?? '';
-      if (contentType.includes('zip') || contentType.includes('octet-stream')) {
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '');
+        problems.push(`${structure}: HTTP ${resp.status} ${body.slice(0, 120).replace(/\s+/g, ' ')}`);
         continue;
       }
-      const text = await resp.text();
+      const buf = Buffer.from(await resp.arrayBuffer());
+      const text = decodeDataLinkBody(buf, retrievalType);
       if (!text || text.trim().startsWith('<')) {
+        problems.push(`${structure}: response was not CSV`);
         continue;
       }
       const parsed = parseCsvLines(text);
       if (parsed.length > 0) {
         return parsed;
       }
-    } catch {
-      // Try fallback format
+      problems.push(`${structure}: CSV had no rows`);
+    } catch (err) {
+      problems.push(`${structure}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+
+  // Don't fail silently: an empty light curve makes every detector return nothing.
+  const warnKey = `${retrievalType}:${problems.map((p) => p.split(':')[1]).join('|')}`;
+  if (problems.length > 0 && !dataLinkWarned.has(warnKey)) {
+    dataLinkWarned.add(warnKey);
+    console.warn(
+      `[gaia-datalink] No ${retrievalType} data for ${releasePrefix} ${safeId}. ${problems.join(' ; ')}`
+    );
+  }
   return [];
+}
+
+// Parses "[1.0, 2.0, NaN]" / "(1.0,2.0)" / "1.0 2.0" array cells used by the DATAMODEL_GAIA layout.
+function parseArrayCell(cell: string | undefined): Array<number | null> {
+  if (!cell) return [];
+  const inner = cell.trim().replace(/^[[(]|[\])]$/g, '');
+  if (inner.length === 0) return [];
+  return inner.split(/[\s,]+/).filter((v) => v.length > 0).map((v) => toNum(v));
 }
 
 function parseEpochPhotometryRows(rows: Array<Record<string, string>>): PhotometryPoint[] {
   const points: PhotometryPoint[] = [];
   for (const r of rows) {
+    // Array layout (DATAMODEL_GAIA, formerly RAW): one row per source, one array per column.
+    if (r.g_transit_time !== undefined && (r.g_transit_time.includes('[') || r.g_transit_time.includes('('))) {
+      const bands: Array<{ band: 'G' | 'BP' | 'RP'; t: string; f: string; fe: string; m: string; rej?: string }> = [
+        { band: 'G', t: 'g_transit_time', f: 'g_transit_flux', fe: 'g_transit_flux_error', m: 'g_transit_mag', rej: 'variability_flag_g_reject' },
+        { band: 'BP', t: 'bp_obs_time', f: 'bp_flux', fe: 'bp_flux_error', m: 'bp_mag', rej: 'variability_flag_bp_reject' },
+        { band: 'RP', t: 'rp_obs_time', f: 'rp_flux', fe: 'rp_flux_error', m: 'rp_mag', rej: 'variability_flag_rp_reject' },
+      ];
+      for (const b of bands) {
+        const ts = parseArrayCell(r[b.t]);
+        const fs = parseArrayCell(r[b.f]);
+        const fes = parseArrayCell(r[b.fe]);
+        const ms = parseArrayCell(r[b.m]);
+        const rejs = b.rej ? (r[b.rej] ?? '').replace(/^[[(]|[\])]$/g, '').split(/[\s,]+/) : [];
+        for (let i = 0; i < ts.length; i++) {
+          const time = ts[i];
+          const flux = fs[i] ?? null;
+          if (time === null || flux === null || flux <= 0) continue;
+          points.push({
+            time,
+            band: b.band,
+            mag: ms[i] ?? 15,
+            flux,
+            fluxError: Math.max(fes[i] ?? flux * 0.005, 1e-6),
+            rejectedByPhotometry: false,
+            rejectedByVariability: toBool(rejs[i] ?? 'false'),
+          });
+        }
+      }
+      continue;
+    }
+
+    // Flat layout (DATAMODEL_STANDARD, formerly INDIVIDUAL): one photometric point per row.
     const bandRaw = (r.band ?? 'G').toUpperCase();
     const band: 'G' | 'BP' | 'RP' = bandRaw === 'BP' ? 'BP' : bandRaw === 'RP' ? 'RP' : 'G';
     const time = toNum(r.time ?? r.g_transit_time ?? r.bp_obs_time ?? r.rp_obs_time);

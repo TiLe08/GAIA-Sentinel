@@ -608,6 +608,21 @@ export function trainNeuralClassifier(params: {
     );
   }
 
+  // Guard against training on stars whose light curve never downloaded. When the Gaia
+  // DataLink download fails, every photometric feature is exactly zero for every star, so the
+  // network can only learn from a handful of astrometric columns and the model is useless.
+  // (Feature 0 = BLS SNR, 6 = Lomb-Scargle power, 7 = aperiodic dip score.)
+  const lacksLightCurve = (s: MlTrainingSampleRecord) =>
+    (s.features[0] ?? 0) === 0 && (s.features[6] ?? 0) === 0 && (s.features[7] ?? 0) === 0;
+  const emptyCount = samples.filter(lacksLightCurve).length;
+  if (emptyCount / samples.length >= 0.75) {
+    throw new Error(
+      `${emptyCount} of ${samples.length} training stars have no Gaia light curve, so the model would have nothing to learn from. ` +
+        'This usually means the Gaia DataLink download failed (check the server console for "[gaia-datalink]" warnings). ' +
+        'Click "Seed Expanded Gaia Dataset" again after updating, then retrain.'
+    );
+  }
+
   // Research-tuned compact bottleneck MLP architecture for sparse Gaia DR3 tabular features:
   // Fewer weights per network (24 -> 12 -> 6 -> 1) + Bagged Ensemble + AdamW + Dropout + Early Stopping
   const inputDim = ML_FEATURE_NAMES.length;
