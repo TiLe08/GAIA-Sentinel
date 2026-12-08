@@ -186,6 +186,11 @@ export const api = {
   listBenchmarks: () => requestJson<{ runs: BenchmarkRunRecord[] }>('/api/benchmark/runs'),
 
   runBenchmark: () => requestJson<{ run: BenchmarkRunRecord }>('/api/benchmark/run', { method: 'POST' }),
+
+  getCalibrationReport: (includeSelfTest = true) =>
+    requestJson<Record<string, unknown>>(
+      `/api/calibration/report?includeSelfTest=${includeSelfTest ? 'true' : 'false'}`
+    ),
 };
 
 export function formatClassLabel(c: AnomalyClass): string {

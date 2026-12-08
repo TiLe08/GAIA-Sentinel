@@ -881,3 +881,71 @@ export function getDashboardStats(): {
     databasePath: DB_PATH,
   };
 }
+
+export function getCachedStarCoverage(): {
+  totalStars: number;
+  byRelease: Record<string, number>;
+  withEpochPhotometry: number;
+  withXpSpectrum: number;
+  withRvsSpectrum: number;
+  withNssOrbit: number;
+  withGaiaTransitHint: number;
+  withCoMovingCompanions: number;
+  avgLightCurvePoints: number;
+  avgXpPoints: number;
+} {
+  const rows = db.prepare(`SELECT release, payload_json FROM gaia_stars`).all() as Array<{
+    release: string;
+    payload_json: string;
+  }>;
+
+  const byRelease: Record<string, number> = {};
+  let withEpochPhotometry = 0;
+  let withXpSpectrum = 0;
+  let withRvsSpectrum = 0;
+  let withNssOrbit = 0;
+  let withGaiaTransitHint = 0;
+  let withCoMovingCompanions = 0;
+  let totalLcPoints = 0;
+  let totalXpPoints = 0;
+
+  for (const row of rows) {
+    const rel = String(row.release || 'unknown');
+    byRelease[rel] = (byRelease[rel] ?? 0) + 1;
+    try {
+      const star = JSON.parse(String(row.payload_json)) as GaiaStarRecord;
+      if (Array.isArray(star.epochPhotometry) && star.epochPhotometry.length > 0) {
+        withEpochPhotometry++;
+        totalLcPoints += star.epochPhotometry.length;
+      }
+      if (Array.isArray(star.xpSpectrum) && star.xpSpectrum.length > 0) {
+        withXpSpectrum++;
+        totalXpPoints += star.xpSpectrum.length;
+      }
+      if (Array.isArray(star.rvsSpectrum) && star.rvsSpectrum.length > 0) {
+        withRvsSpectrum++;
+      }
+      if (star.nssOrbit) withNssOrbit++;
+      if (star.gaiaTransitHint) withGaiaTransitHint++;
+      if (Array.isArray(star.coMovingCompanions) && star.coMovingCompanions.length > 0) {
+        withCoMovingCompanions++;
+      }
+    } catch {
+      // Ignore malformed cached payload
+    }
+  }
+
+  return {
+    totalStars: rows.length,
+    byRelease,
+    withEpochPhotometry,
+    withXpSpectrum,
+    withRvsSpectrum,
+    withNssOrbit,
+    withGaiaTransitHint,
+    withCoMovingCompanions,
+    avgLightCurvePoints: withEpochPhotometry > 0 ? Number((totalLcPoints / withEpochPhotometry).toFixed(1)) : 0,
+    avgXpPoints: withXpSpectrum > 0 ? Number((totalXpPoints / withXpSpectrum).toFixed(1)) : 0,
+  };
+}
+

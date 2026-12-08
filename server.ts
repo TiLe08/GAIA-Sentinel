@@ -29,6 +29,7 @@ import {
   trainNeuralClassifier,
 } from './src/server/mlEngine.ts';
 import { scanOrchestrator } from './src/server/scanManager.ts';
+import { buildCalibrationReport } from './src/server/calibrationReport.ts';
 import { runGaiaSelfTest } from './src/server/selfTest.ts';
 import type { ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
 
@@ -115,6 +116,26 @@ async function startServer() {
     try {
       const report = await runGaiaSelfTest();
       res.type('application/json').send(JSON.stringify(report, null, 2));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/calibration/report', async (req, res) => {
+    try {
+      const includeSelfTest = req.query.includeSelfTest !== 'false' && req.query.includeSelfTest !== '0';
+      const download = req.query.download === 'true' || req.query.download === '1';
+      const report = await buildCalibrationReport({ includeSelfTest });
+      const json = JSON.stringify(report, null, 2);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (download) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="gaia-sentinel-calibration-report-${stamp}.json"`
+        );
+      }
+      res.send(json);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
