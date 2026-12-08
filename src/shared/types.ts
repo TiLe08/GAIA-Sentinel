@@ -293,6 +293,88 @@ export interface ScanConfig {
     multipleSystems: boolean;
   };
   autoGeminiTopScore: boolean;
+  storeOnlyInteresting?: boolean;
+}
+
+export interface DatabaseDiskStats {
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  totalSizeBytes: number;
+  cachedStarsCount: number;
+  unreferencedCachedStars: number;
+  quietCandidateCount: number;
+  mlSampleCount: number;
+  mlModelCount: number;
+  nasaCacheCount: number;
+}
+
+export interface MlPoolSummary {
+  total: number;
+  positives: number;
+  negatives: number;
+  manualLabels: number;
+  bySubCategory: Record<string, number>;
+}
+
+export interface MlSeedProgress {
+  active: boolean;
+  stopRequested: boolean;
+  phase: string;
+  detail: string;
+  targetCount: number;
+  wave: number;
+  totalAdded: number;
+  positiveAdded: number;
+  negativeAdded: number;
+  skippedNoLightCurve: number;
+  completedShards: number;
+  totalShards: number;
+  matchedStars: number;
+  processedStars: number;
+  totalTasks: number;
+  startedAtMs: number;
+  elapsedSec: number;
+  lastError: string | null;
+  lastSummary: {
+    addedCount: number;
+    positiveCount: number;
+    negativeCount: number;
+    withLightCurveCount: number;
+    skippedNoLightCurveCount: number;
+    clearedCount: number;
+    stoppedEarly: boolean;
+    breakdown: {
+      confirmedPlanets: number;
+      compactBinaries: number;
+      eclipsingBinaries: number;
+      variableDecoys: number;
+      ordinaryBinaries: number;
+      quietControls: number;
+    };
+  } | null;
+}
+
+export interface MlTrainProgress {
+  active: boolean;
+  stopRequested: boolean;
+  phase: string;
+  detail: string;
+  currentRound: number;
+  totalRounds: number;
+  currentFold: number;
+  totalFolds: number;
+  currentEpoch: number;
+  maxEpochs: number;
+  sampleCount: number;
+  bestAccuracy: number | null;
+  bestRocAuc: number | null;
+  bestF1: number | null;
+  bestRound: number | null;
+  startedAtMs: number;
+  elapsedSec: number;
+  lastError: string | null;
+  lastModel: MlModelRecord | null;
+  lastRescoredCount: number;
 }
 
 export interface ScanJobRecord {
@@ -350,6 +432,8 @@ export interface MlModelMetrics {
   trainingMode?: 'fresh' | 'continued';
   parentModelName?: string | null;
   generation?: number;
+  trainingRounds?: number;
+  bestRound?: number;
   evaluationMethod?: string;
   truePositives: number;
   falsePositives: number;

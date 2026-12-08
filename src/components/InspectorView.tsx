@@ -667,8 +667,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               </div>
 
               {detail.dsp.multipleSystem.champagneAlert && (
-                <div className="mb-3 border border-amber-400/70 bg-amber-500/15 p-2.5 text-xs font-semibold text-amber-300">
-                  CHAMPAGNE ALERT: {detail.dsp.multipleSystem.multiplicityOrder}-star hierarchical system detected!
+                <div className="mb-3 border border-amber-400/70 bg-amber-500/15 p-2.5 font-mono text-xs font-semibold text-amber-300">
+                  HIGH-ORDER HIERARCHY: {detail.dsp.multipleSystem.multiplicityOrder}-component gravitationally bound system candidate
                 </div>
               )}
 

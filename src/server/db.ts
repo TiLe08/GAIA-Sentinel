@@ -6,11 +6,13 @@ import type {
   BenchmarkRunRecord,
   CandidateDetail,
   CandidateSummary,
+  DatabaseDiskStats,
   DspAnalysisResult,
   GaiaStarRecord,
   GeminiDossier,
   MlModelMetrics,
   MlModelRecord,
+  MlPoolSummary,
   MlTrainingSampleRecord,
   MultipleSystemAnalysis,
   NasaExoplanetMatch,
@@ -234,6 +236,9 @@ function mapJobRow(row: Record<string, unknown>): ScanJobRecord {
   if (parsedConfig.channels && parsedConfig.channels.multipleSystems === undefined) {
     parsedConfig.channels.multipleSystems = true;
   }
+  if (parsedConfig.storeOnlyInteresting === undefined) {
+    parsedConfig.storeOnlyInteresting = true;
+  }
   return {
     id: String(row.id),
     config: parsedConfig,
@@ -298,6 +303,14 @@ export function recordBatchCheckpoint(params: {
     params.errorMessage ?? null,
     new Date().toISOString()
   );
+  // Keep at most the latest 50 checkpoints per scan job so overnight runs never bloat SQLite
+  db.prepare(`
+    DELETE FROM scan_checkpoints
+    WHERE job_id = ?
+      AND id NOT IN (
+        SELECT id FROM scan_checkpoints WHERE job_id = ? ORDER BY id DESC LIMIT 50
+      )
+  `).run(params.jobId, params.jobId);
 }
 
 export function listJobCheckpoints(jobId: string): Array<{
@@ -750,6 +763,59 @@ export function listMlTrainingSamples(): MlTrainingSampleRecord[] {
   }));
 }
 
+export function listMlTrainingSamplesPreview(limit = 150): MlTrainingSampleRecord[] {
+  const safeLimit = Math.min(Math.max(Math.round(limit), 10), 500);
+  const rows = db
+    .prepare(`SELECT * FROM ml_training_samples ORDER BY id DESC LIMIT ?`)
+    .all(safeLimit) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: Number(r.id),
+    sourceId: String(r.source_id),
+    label: String(r.label) as MlTrainingSampleRecord['label'],
+    subCategory: String(r.sub_category),
+    provenance: String(r.provenance),
+    features: JSON.parse(String(r.features_json)) as number[],
+    createdAt: String(r.created_at),
+  }));
+}
+
+export function listMlSampleSourceIds(): Set<string> {
+  const rows = db.prepare(`SELECT source_id FROM ml_training_samples`).all() as Array<{
+    source_id: string;
+  }>;
+  return new Set(rows.map((r) => String(r.source_id)));
+}
+
+export function getMlPoolSummary(): MlPoolSummary {
+  const totals = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN label = 'planet_or_exotic' THEN 1 ELSE 0 END) AS positives,
+        SUM(CASE WHEN label != 'planet_or_exotic' THEN 1 ELSE 0 END) AS negatives,
+        SUM(CASE WHEN provenance = 'Analyst Manual Label' THEN 1 ELSE 0 END) AS manual_labels
+      FROM ml_training_samples
+    `)
+    .get() as Record<string, unknown>;
+
+  const subRows = db
+    .prepare(`SELECT sub_category, COUNT(*) AS c FROM ml_training_samples GROUP BY sub_category`)
+    .all() as Array<{ sub_category: string; c: number }>;
+
+  const bySubCategory: Record<string, number> = {};
+  for (const r of subRows) {
+    bySubCategory[String(r.sub_category)] = Number(r.c);
+  }
+
+  return {
+    total: Number(totals?.total ?? 0),
+    positives: Number(totals?.positives ?? 0),
+    negatives: Number(totals?.negatives ?? 0),
+    manualLabels: Number(totals?.manual_labels ?? 0),
+    bySubCategory,
+  };
+}
+
 export function saveTrainedMlModel(params: {
   name: string;
   architecture: string;
@@ -778,6 +844,13 @@ export function saveTrainedMlModel(params: {
       JSON.stringify(params.metrics),
       now
     );
+
+  // Keep only the active model + 9 most recent historical snapshots to prevent weight-blob buildup
+  db.prepare(`
+    DELETE FROM ml_models
+    WHERE active = 0
+      AND id NOT IN (SELECT id FROM ml_models ORDER BY id DESC LIMIT 10)
+  `).run();
 
   return {
     id: Number(res.lastInsertRowid),
@@ -861,6 +934,135 @@ export function listBenchmarkRuns(): BenchmarkRunRecord[] {
   }));
 }
 
+function safeFileSize(filePath: string): number {
+  try {
+    return fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function getDatabaseDiskStats(): DatabaseDiskStats {
+  const dbSizeBytes = safeFileSize(DB_PATH);
+  const walSizeBytes = safeFileSize(`${DB_PATH}-wal`);
+  const cachedStars = db.prepare(`SELECT COUNT(*) AS c FROM gaia_stars`).get() as { c: number };
+  const unreferencedStars = db
+    .prepare(`SELECT COUNT(*) AS c FROM gaia_stars WHERE source_id NOT IN (SELECT DISTINCT source_id FROM candidates)`)
+    .get() as { c: number };
+  const quietCands = db
+    .prepare(`
+      SELECT COUNT(*) AS c FROM candidates
+      WHERE primary_class = 'quiet_star'
+        AND triage_status != 'watchlist'
+        AND novelty_status != 'known_planet'
+        AND job_id != 'benchmark-calibration'
+        AND TRIM(COALESCE(user_notes, '')) = ''
+    `)
+    .get() as { c: number };
+  const mlSamples = db.prepare(`SELECT COUNT(*) AS c FROM ml_training_samples`).get() as { c: number };
+  const mlModels = db.prepare(`SELECT COUNT(*) AS c FROM ml_models`).get() as { c: number };
+  const nasaCache = db.prepare(`SELECT COUNT(*) AS c FROM nasa_crossmatches`).get() as { c: number };
+
+  return {
+    dbSizeBytes,
+    walSizeBytes,
+    totalSizeBytes: dbSizeBytes + walSizeBytes,
+    cachedStarsCount: Number(cachedStars.c),
+    unreferencedCachedStars: Number(unreferencedStars.c),
+    quietCandidateCount: Number(quietCands.c),
+    mlSampleCount: Number(mlSamples.c),
+    mlModelCount: Number(mlModels.c),
+    nasaCacheCount: Number(nasaCache.c),
+  };
+}
+
+export function pruneAndCompactDatabase(options?: { removeQuietCandidates?: boolean }): {
+  bytesBefore: number;
+  bytesAfter: number;
+  bytesReclaimed: number;
+  quietCandidatesRemoved: number;
+  orphanedStarsRemoved: number;
+  orphanedNasaRemoved: number;
+  oldModelsRemoved: number;
+  oldCheckpointsRemoved: number;
+  storage: DatabaseDiskStats;
+} {
+  const before = getDatabaseDiskStats();
+  const removeQuiet = options?.removeQuietCandidates !== false;
+
+  let quietCandidatesRemoved = 0;
+  if (removeQuiet) {
+    const res = db
+      .prepare(`
+        DELETE FROM candidates
+        WHERE primary_class = 'quiet_star'
+          AND triage_status != 'watchlist'
+          AND novelty_status != 'known_planet'
+          AND job_id != 'benchmark-calibration'
+          AND TRIM(COALESCE(user_notes, '')) = ''
+      `)
+      .run();
+    quietCandidatesRemoved = Number(res.changes ?? 0);
+  }
+
+  // Delete raw Gaia star telemetry blobs that are no longer referenced by any curated candidate
+  const starsRes = db
+    .prepare(`DELETE FROM gaia_stars WHERE source_id NOT IN (SELECT DISTINCT source_id FROM candidates)`)
+    .run();
+  const orphanedStarsRemoved = Number(starsRes.changes ?? 0);
+
+  // Delete negative NASA cross-match rows for stars that were never kept as candidates
+  const nasaRes = db
+    .prepare(`DELETE FROM nasa_crossmatches WHERE source_id NOT IN (SELECT DISTINCT source_id FROM candidates)`)
+    .run();
+  const orphanedNasaRemoved = Number(nasaRes.changes ?? 0);
+
+  // Trim old inactive ML snapshots beyond the latest 8 and old benchmark runs beyond 10
+  const modelsRes = db
+    .prepare(`
+      DELETE FROM ml_models
+      WHERE active = 0
+        AND id NOT IN (SELECT id FROM ml_models ORDER BY id DESC LIMIT 8)
+    `)
+    .run();
+  const oldModelsRemoved = Number(modelsRes.changes ?? 0);
+
+  db.prepare(`
+    DELETE FROM benchmark_runs
+    WHERE id NOT IN (SELECT id FROM benchmark_runs ORDER BY created_at DESC LIMIT 10)
+  `).run();
+
+  const cpRes = db
+    .prepare(`
+      DELETE FROM scan_checkpoints
+      WHERE id NOT IN (
+        SELECT id FROM scan_checkpoints ORDER BY id DESC LIMIT 200
+      )
+    `)
+    .run();
+  const oldCheckpointsRemoved = Number(cpRes.changes ?? 0);
+
+  // Reclaim disk pages and truncate WAL file back to zero
+  try {
+    db.exec(`PRAGMA wal_checkpoint(TRUNCATE); VACUUM;`);
+  } catch {
+    // Non-fatal if another read holds a brief lock
+  }
+
+  const after = getDatabaseDiskStats();
+  return {
+    bytesBefore: before.totalSizeBytes,
+    bytesAfter: after.totalSizeBytes,
+    bytesReclaimed: Math.max(0, before.totalSizeBytes - after.totalSizeBytes),
+    quietCandidatesRemoved,
+    orphanedStarsRemoved,
+    orphanedNasaRemoved,
+    oldModelsRemoved,
+    oldCheckpointsRemoved,
+    storage: after,
+  };
+}
+
 export function getDashboardStats(): {
   totalCachedStars: number;
   totalCandidates: number;
@@ -872,6 +1074,7 @@ export function getDashboardStats(): {
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
+  storage: DatabaseDiskStats;
 } {
   const stars = db.prepare(`SELECT COUNT(*) AS c FROM gaia_stars`).get() as { c: number };
   const cands = db.prepare(`SELECT COUNT(*) AS c FROM candidates`).get() as { c: number };
@@ -905,6 +1108,7 @@ export function getDashboardStats(): {
     watchlistCount: Number(watch.c),
     activeJobs: Number(running.c),
     databasePath: DB_PATH,
+    storage: getDatabaseDiskStats(),
   };
 }
 

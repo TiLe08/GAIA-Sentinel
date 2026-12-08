@@ -6,7 +6,12 @@ import {
   updateCandidateMlScore,
 } from './db.ts';
 import { ML_FEATURE_NAMES } from './dspEngine.ts';
-import type { MlModelMetrics, MlModelRecord, MlTrainingSampleRecord } from '../shared/types.ts';
+import type {
+  MlModelMetrics,
+  MlModelRecord,
+  MlTrainProgress,
+  MlTrainingSampleRecord,
+} from '../shared/types.ts';
 
 interface LegacyMlpWeights {
   inputDim: number;
@@ -314,7 +319,11 @@ interface SingleMemberTrainResult {
   valPredictions: number[];
 }
 
-function trainSingleMemberOnce(params: {
+async function yieldEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+async function trainSingleMemberOnce(params: {
   trainSamples: MlTrainingSampleRecord[];
   valSamples: MlTrainingSampleRecord[];
   inputDim: number;
@@ -327,7 +336,9 @@ function trainSingleMemberOnce(params: {
   seed: number;
   sampleEpochs: number[];
   initialMember?: EnsembleMemberWeights | null;
-}): SingleMemberTrainResult {
+  shouldStop?: () => boolean;
+  onEpoch?: (epoch: number) => void;
+}): Promise<SingleMemberTrainResult> {
   const {
     trainSamples,
     valSamples,
@@ -341,6 +352,8 @@ function trainSingleMemberOnce(params: {
     seed,
     sampleEpochs,
     initialMember,
+    shouldStop,
+    onEpoch,
   } = params;
 
   const { mean, std } = computeStandardization(trainSamples, inputDim);
@@ -393,9 +406,16 @@ function trainSingleMemberOnce(params: {
   const posWeight = trainData.length / (2 * nPos);
   const negWeight = trainData.length / (2 * nNeg);
 
-  // Label smoothing & Gaia measurement jitter close the train/val generalization gap
-  const labelSmooth = 0.05;
-  const featureJitterSigma = initialMember ? 0.04 : 0.06;
+  // Adaptive label smoothing & feature jitter: strong on small datasets, tighter on 1,000-10,000+ star pools
+  const largePool = trainData.length >= 1200;
+  const labelSmooth = largePool ? 0.015 : trainData.length >= 350 ? 0.03 : 0.05;
+  const featureJitterSigma = initialMember
+    ? largePool
+      ? 0.015
+      : 0.03
+    : largePool
+      ? 0.025
+      : 0.055;
 
   const computeBce = (dataset: Array<{ x: number[]; y: number }>): number => {
     if (dataset.length === 0) return 0;
@@ -411,7 +431,15 @@ function trainSingleMemberOnce(params: {
   const beta1 = 0.9;
   const beta2 = 0.999;
   const eps = 1e-8;
-  const batchSize = Math.min(16, Math.max(6, Math.floor(trainData.length / 8)));
+  // Scale mini-batch size cleanly with dataset size so 10,000 stars trains smoothly and fast
+  const batchSize =
+    trainData.length >= 4000
+      ? 128
+      : trainData.length >= 1200
+        ? 64
+        : trainData.length >= 300
+          ? 32
+          : Math.min(16, Math.max(6, Math.floor(trainData.length / 8)));
   const p1 = dropoutRate;
   const p2 = Number((dropoutRate * 0.6).toFixed(3));
 
@@ -420,17 +448,29 @@ function trainSingleMemberOnce(params: {
   let bestEpoch = initialMember ? 0 : 1;
   let bestSnapshot = cloneWeights(w);
   let epochsWithoutImprove = 0;
-  const patience = Math.max(22, Math.floor(epochs * 0.34));
+  const patience = Math.max(25, Math.min(180, Math.floor(epochs * 0.34)));
   const recordSet = new Set(sampleEpochs);
   const epochLosses: Array<{ epoch: number; trainLoss: number; valLoss: number }> = [];
+  const yieldStride = trainData.length >= 1500 ? 1 : trainData.length >= 400 ? 2 : 6;
+
+  // Reusable gradient buffers to minimize GC pressure across thousands of stars/epochs
+  const gw1 = Array.from({ length: h1Dim }, () => new Array<number>(inputDim).fill(0));
+  const gb1 = new Array<number>(h1Dim).fill(0);
+  const gw2 = Array.from({ length: h2Dim }, () => new Array<number>(h1Dim).fill(0));
+  const gb2 = new Array<number>(h2Dim).fill(0);
+  const gw3 = new Array<number>(h2Dim).fill(0);
+  const dA2 = new Array<number>(h2Dim).fill(0);
+  const dA1 = new Array<number>(h1Dim).fill(0);
+  const order = trainData.map((_, i) => i);
 
   for (let epoch = 1; epoch <= epochs; epoch++) {
-    // Cosine learning rate decay down to 8% of baseLr
+    if (shouldStop?.()) break;
+
+    // Cosine learning rate decay down to 6% of baseLr
     const progress = (epoch - 1) / Math.max(1, epochs - 1);
-    const lr = baseLr * (0.08 + 0.92 * 0.5 * (1 + Math.cos(Math.PI * progress)));
+    const lr = baseLr * (0.06 + 0.94 * 0.5 * (1 + Math.cos(Math.PI * progress)));
 
     // Deterministic Fisher-Yates shuffle
-    const order = trainData.map((_, i) => i);
     for (let i = order.length - 1; i > 0; i--) {
       const j = Math.floor(rng() * (i + 1));
       const tmp = order[i];
@@ -442,16 +482,19 @@ function trainSingleMemberOnce(params: {
       const end = Math.min(order.length, start + batchSize);
       const curBatchLen = end - start;
 
-      const gw1 = Array.from({ length: h1Dim }, () => new Array<number>(inputDim).fill(0));
-      const gb1 = new Array<number>(h1Dim).fill(0);
-      const gw2 = Array.from({ length: h2Dim }, () => new Array<number>(h1Dim).fill(0));
-      const gb2 = new Array<number>(h2Dim).fill(0);
-      const gw3 = new Array<number>(h2Dim).fill(0);
+      for (let j = 0; j < h1Dim; j++) {
+        gw1[j].fill(0);
+        gb1[j] = 0;
+      }
+      for (let k = 0; k < h2Dim; k++) {
+        gw2[k].fill(0);
+        gb2[k] = 0;
+        gw3[k] = 0;
+      }
       let gb3 = 0;
 
       for (let b = start; b < end; b++) {
         const sample = trainData[order[b]];
-        // Physics-aware feature noise augmentation simulating Gaia photometric/astrometric uncertainty
         const xAug = sample.x.map((val) => val + gaussianRand(rng) * featureJitterSigma);
         const ySmooth = sample.y === 1 ? 1 - labelSmooth : labelSmooth;
         const sampleWeight = sample.y === 1 ? posWeight : negWeight;
@@ -466,28 +509,29 @@ function trainSingleMemberOnce(params: {
         );
 
         const dLogit = (prob - ySmooth) * sampleWeight;
-        const dA2 = new Array<number>(h2Dim);
-
         for (let k = 0; k < h2Dim; k++) {
           dA2[k] = dLogit * w.w3[k];
           gw3[k] += dLogit * a2[k];
         }
         gb3 += dLogit;
 
-        const dA1 = new Array<number>(h1Dim).fill(0);
+        dA1.fill(0);
         for (let k = 0; k < h2Dim; k++) {
           const dZ2 = dA2[k] * mask2[k] * leakyReluDeriv(z2[k]);
+          const w2Row = w.w2[k];
+          const gw2Row = gw2[k];
           for (let j = 0; j < h1Dim; j++) {
-            dA1[j] += dZ2 * w.w2[k][j];
-            gw2[k][j] += dZ2 * a1[j];
+            dA1[j] += dZ2 * w2Row[j];
+            gw2Row[j] += dZ2 * a1[j];
           }
           gb2[k] += dZ2;
         }
 
         for (let j = 0; j < h1Dim; j++) {
           const dZ1 = dA1[j] * mask1[j] * leakyReluDeriv(z1[j]);
+          const gw1Row = gw1[j];
           for (let i = 0; i < inputDim; i++) {
-            gw1[j][i] += dZ1 * xAug[i];
+            gw1Row[i] += dZ1 * xAug[i];
           }
           gb1[j] += dZ1;
         }
@@ -556,16 +600,23 @@ function trainSingleMemberOnce(params: {
     }
 
     if (recordSet.has(epoch)) {
+      // On very large datasets, sample up to 1,200 training points for the plot's train-loss trace
+      const trainEvalSlice = trainData.length > 1200 ? trainData.slice(0, 1200) : trainData;
       epochLosses.push({
         epoch,
-        trainLoss: computeBce(trainData),
+        trainLoss: computeBce(trainEvalSlice),
         valLoss,
       });
     }
 
-    if (epochsWithoutImprove >= patience && epoch >= Math.min(35, epochs)) {
-      // Pad remaining sampled epochs cleanly with final restored loss for uniform averaging
-      const finalTrain = computeBce(trainData);
+    onEpoch?.(epoch);
+    if (epoch % yieldStride === 0) {
+      await yieldEventLoop();
+    }
+
+    if (epochsWithoutImprove >= patience && epoch >= Math.min(40, epochs)) {
+      const trainEvalSlice = trainData.length > 1200 ? trainData.slice(0, 1200) : trainData;
+      const finalTrain = computeBce(trainEvalSlice);
       for (const ep of sampleEpochs) {
         if (ep > epoch) {
           epochLosses.push({ epoch: ep, trainLoss: finalTrain, valLoss: bestValLoss });
@@ -591,7 +642,7 @@ function trainSingleMemberOnce(params: {
   return { member, epochLosses, valPredictions };
 }
 
-function trainSingleMember(params: {
+async function trainSingleMember(params: {
   trainSamples: MlTrainingSampleRecord[];
   valSamples: MlTrainingSampleRecord[];
   inputDim: number;
@@ -605,12 +656,15 @@ function trainSingleMember(params: {
   sampleEpochs: number[];
   initialMember?: EnsembleMemberWeights | null;
   restarts?: number;
-}): SingleMemberTrainResult {
+  shouldStop?: () => boolean;
+  onEpoch?: (epoch: number) => void;
+}): Promise<SingleMemberTrainResult> {
   const attempts = params.initialMember ? 1 : Math.max(1, params.restarts ?? 2);
-  let best = trainSingleMemberOnce(params);
+  let best = await trainSingleMemberOnce(params);
 
   for (let r = 1; r < attempts; r++) {
-    const candidate = trainSingleMemberOnce({
+    if (params.shouldStop?.()) break;
+    const candidate = await trainSingleMemberOnce({
       ...params,
       seed: params.seed + r * 17903,
     });
@@ -621,20 +675,33 @@ function trainSingleMember(params: {
   return best;
 }
 
+/** Exact O(N log N) Mann-Whitney U / Wilcoxon rank-sum ROC-AUC (fast even at 25,000+ stars). */
 function computeRocAuc(scores: Array<{ prob: number; y: number }>): number {
-  const pos = scores.filter((s) => s.y === 1);
-  const neg = scores.filter((s) => s.y === 0);
-  if (pos.length === 0 || neg.length === 0) return 0.5;
-
-  // Exact Mann-Whitney U / Wilcoxon rank-sum formulation of ROC-AUC
-  let wins = 0;
-  for (const p of pos) {
-    for (const n of neg) {
-      if (p.prob > n.prob) wins += 1;
-      else if (p.prob === n.prob) wins += 0.5;
-    }
+  let nPos = 0;
+  let nNeg = 0;
+  for (const s of scores) {
+    if (s.y === 1) nPos++;
+    else nNeg++;
   }
-  return wins / (pos.length * neg.length);
+  if (nPos === 0 || nNeg === 0) return 0.5;
+
+  const sorted = [...scores].sort((a, b) => a.prob - b.prob);
+  let rankSumPos = 0;
+  let i = 0;
+  while (i < sorted.length) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1].prob === sorted[i].prob) {
+      j++;
+    }
+    const avgRank = (i + j) * 0.5 + 1;
+    for (let k = i; k <= j; k++) {
+      if (sorted[k].y === 1) rankSumPos += avgRank;
+    }
+    i = j + 1;
+  }
+
+  const u = rankSumPos - (nPos * (nPos + 1)) / 2;
+  return u / (nPos * nNeg);
 }
 
 function calibrateDecisionThreshold(scores: Array<{ prob: number; y: number }>): {
@@ -812,15 +879,60 @@ function buildStratifiedFolds(
   return folds;
 }
 
-export function trainNeuralClassifier(params: {
+export interface TrainNeuralParams {
   name?: string;
   epochs?: number;
+  trainingRounds?: number;
   learningRate?: number;
   ensembleSize?: number;
   dropoutRate?: number;
   maxTrainingSamples?: number | null;
   continueFromActiveModel?: boolean;
-}): MlModelRecord {
+}
+
+const trainProgress: MlTrainProgress = {
+  active: false,
+  stopRequested: false,
+  phase: 'idle',
+  detail: '',
+  currentRound: 0,
+  totalRounds: 1,
+  currentFold: 0,
+  totalFolds: 0,
+  currentEpoch: 0,
+  maxEpochs: 0,
+  sampleCount: 0,
+  bestAccuracy: null,
+  bestRocAuc: null,
+  bestF1: null,
+  bestRound: null,
+  startedAtMs: 0,
+  elapsedSec: 0,
+  lastError: null,
+  lastModel: null,
+  lastRescoredCount: 0,
+};
+
+export function getMlTrainProgress(): MlTrainProgress {
+  return {
+    ...trainProgress,
+    elapsedSec:
+      trainProgress.active && trainProgress.startedAtMs > 0
+        ? Number(((Date.now() - trainProgress.startedAtMs) / 1000).toFixed(1))
+        : trainProgress.elapsedSec,
+  };
+}
+
+export function stopMlTrainingJob(): MlTrainProgress {
+  if (trainProgress.active) {
+    trainProgress.stopRequested = true;
+    trainProgress.detail =
+      'Stop requested — finishing current fold and saving the highest-accuracy checkpoint...';
+  }
+  return getMlTrainProgress();
+}
+
+function validateAndPrepareTrainingSetup(params: TrainNeuralParams) {
   const allSamples = listMlTrainingSamples();
   if (allSamples.length < 6) {
     throw new Error(
@@ -832,7 +944,7 @@ export function trainNeuralClassifier(params: {
     typeof params.maxTrainingSamples === 'number' &&
     Number.isFinite(params.maxTrainingSamples) &&
     params.maxTrainingSamples >= 6
-      ? Math.min(allSamples.length, Math.round(params.maxTrainingSamples))
+      ? Math.min(allSamples.length, Math.min(50000, Math.round(params.maxTrainingSamples)))
       : allSamples.length;
 
   const samples =
@@ -848,8 +960,6 @@ export function trainNeuralClassifier(params: {
     );
   }
 
-  // Guard against training on stars whose light curve AND NSS orbit never downloaded.
-  // (Feature 0 = BLS SNR, 6 = Lomb-Scargle power, 7 = aperiodic dip score, 11 = Dark Companion Mass, 12 = Binary Mass Function.)
   const lacksSignal = (s: MlTrainingSampleRecord) =>
     (s.features[0] ?? 0) === 0 &&
     (s.features[6] ?? 0) === 0 &&
@@ -860,14 +970,13 @@ export function trainNeuralClassifier(params: {
   if (emptyCount / samples.length >= 0.75) {
     throw new Error(
       `${emptyCount} of ${samples.length} training stars have no Gaia light curve or NSS orbit, so the model would have nothing to learn from. ` +
-        'Check the server console for "[gaia-datalink]" warnings, then harvest fresh training stars and retrain.'
+        'Harvest fresh training stars and retrain.'
     );
   }
 
   const inputDim = ML_FEATURE_NAMES.length;
   const wantsContinue = Boolean(params.continueFromActiveModel);
 
-  // Load parent ensemble if continuing training from the active model
   let parentWeights: SerializedEnsembleWeights | null = null;
   let parentModelName: string | null = null;
   let generation = 1;
@@ -896,28 +1005,78 @@ export function trainNeuralClassifier(params: {
     }
   }
 
-  // Adaptive capacity: keep the compact 24->12->6->1 bottleneck below 220 stars to maximize
-  // generalization on sparse tabular Gaia data; expand to 16->8 only for large pools (>= 220 stars).
-  // When continuing training, inherit the active model's exact hidden dimensions seamlessly.
-  const h1Dim = parentWeights ? parentWeights.h1Dim : samples.length >= 220 ? 16 : 12;
-  const h2Dim = parentWeights ? parentWeights.h2Dim : samples.length >= 220 ? 8 : 6;
+  // Adaptive capacity scales smoothly up to 10,000+ stars so high-N datasets can achieve 98-99%+ accuracy
+  const h1Dim = parentWeights
+    ? parentWeights.h1Dim
+    : samples.length >= 4000
+      ? 64
+      : samples.length >= 1000
+        ? 48
+        : samples.length >= 220
+          ? 24
+          : 12;
+  const h2Dim = parentWeights
+    ? parentWeights.h2Dim
+    : samples.length >= 4000
+      ? 32
+      : samples.length >= 1000
+        ? 24
+        : samples.length >= 220
+          ? 12
+          : 6;
 
-  const epochs = Math.min(Math.max(Math.round(params.epochs ?? (parentWeights ? 70 : 120)), 20), 400);
-  const rawLr = Math.min(Math.max(params.learningRate ?? 0.012, 0.0005), 0.15);
-  // Use gentler fine-tuning learning rate when warm-starting to refine weights without catastrophic forgetting
-  const effectiveLr = parentWeights ? Math.max(0.001, Number((rawLr * 0.4).toFixed(5))) : rawLr;
-  const ensembleSize = Math.min(
-    Math.max(Math.round(params.ensembleSize ?? 5), 3),
-    7
-  );
-  const dropoutRate = Math.min(Math.max(Number(params.dropoutRate ?? 0.25), 0.0), 0.45);
-  const weightDecay = 0.04;
-
-  // Deterministic source_id-hashed K-fold assignment prevents any cross-fold leakage across generations
+  const epochs = Math.min(Math.max(Math.round(params.epochs ?? (parentWeights ? 80 : 140)), 20), 5000);
+  const trainingRounds = Math.min(Math.max(Math.round(params.trainingRounds ?? 1), 1), 100);
+  const rawLr = Math.min(Math.max(params.learningRate ?? 0.012, 0.0002), 0.15);
+  const effectiveLr = parentWeights ? Math.max(0.0008, Number((rawLr * 0.45).toFixed(5))) : rawLr;
+  const ensembleSize = Math.min(Math.max(Math.round(params.ensembleSize ?? 5), 3), 7);
+  const dropoutRate = Math.min(Math.max(Number(params.dropoutRate ?? (samples.length >= 2000 ? 0.15 : 0.25)), 0.0), 0.45);
+  const weightDecay =
+    samples.length >= 4000 ? 0.003 : samples.length >= 1000 ? 0.008 : samples.length >= 220 ? 0.02 : 0.04;
   const kFolds = Math.max(2, Math.min(ensembleSize, posCount, negCount));
+
+  return {
+    samples,
+    inputDim,
+    h1Dim,
+    h2Dim,
+    epochs,
+    trainingRounds,
+    effectiveLr,
+    ensembleSize,
+    dropoutRate,
+    weightDecay,
+    kFolds,
+    parentWeights,
+    parentModelName,
+    generation,
+    name: params.name,
+  };
+}
+
+async function runNeuralTrainingInternal(
+  setup: ReturnType<typeof validateAndPrepareTrainingSetup>
+): Promise<{ model: MlModelRecord; rescoredCount: number }> {
+  const {
+    samples,
+    inputDim,
+    h1Dim,
+    h2Dim,
+    epochs,
+    trainingRounds,
+    effectiveLr,
+    ensembleSize,
+    dropoutRate,
+    weightDecay,
+    kFolds,
+    parentWeights,
+    parentModelName,
+    generation,
+    name,
+  } = setup;
+
   const folds = buildStratifiedFolds(samples, kFolds);
 
-  // Build shared epoch sampling schedule for averaged loss curve
   const stride = Math.max(1, Math.floor(epochs / 25));
   const sampleEpochs: number[] = [];
   for (let ep = 1; ep <= epochs; ep++) {
@@ -926,115 +1085,187 @@ export function trainNeuralClassifier(params: {
     }
   }
 
-  const members: EnsembleMemberWeights[] = [];
-  const oofScores: Array<{ prob: number; y: number }> = [];
-  const lossAccum = new Map<number, { trainSum: number; valSum: number; count: number }>();
+  // Use 3 inner bags on small datasets to crush variance; scale cleanly to 1 bag/fold at 1,000+ stars for speed
+  const bagsPerFold = samples.length >= 1000 ? 1 : samples.length >= 300 ? 2 : 3;
+  const restartsPerMember = samples.length >= 1000 ? 1 : 2;
 
-  // Train 3 diverse inner-bagged MLPs per fold (strictly never seeing the fold's validation split!)
-  // Averaging 3 inner seeds per fold cuts small-sample variance and improves honest OOF accuracy & AUC.
-  const bagsPerFold = 3;
-  const baseSeed = 42071 + generation * 1009;
-  for (let foldIdx = 0; foldIdx < kFolds; foldIdx++) {
-    const valSamples = folds[foldIdx];
-    const trainSamples = folds.flatMap((f, idx) => (idx === foldIdx ? [] : f));
-    const valProbSum = new Array<number>(valSamples.length).fill(0);
+  interface RoundResult {
+    round: number;
+    members: EnsembleMemberWeights[];
+    cal: ReturnType<typeof calibrateDecisionThreshold>;
+    rocAuc: number;
+    lossHistory: Array<{ epoch: number; trainLoss: number; valLoss: number }>;
+    compositeScore: number;
+    roundLr: number;
+  }
 
-    for (let bagIdx = 0; bagIdx < bagsPerFold; bagIdx++) {
-      const parentIdx = foldIdx * bagsPerFold + bagIdx;
-      const initialMember = parentWeights
-        ? parentWeights.members[parentIdx % parentWeights.members.length]
+  let bestRoundResult: RoundResult | null = null;
+  let currentInitMembers: EnsembleMemberWeights[] | null = parentWeights ? parentWeights.members : null;
+
+  for (let round = 1; round <= trainingRounds; round++) {
+    if (trainProgress.stopRequested && bestRoundResult) break;
+
+    trainProgress.currentRound = round;
+    trainProgress.phase = 'training';
+    const roundLr =
+      round === 1
+        ? effectiveLr
+        : Math.max(0.0004, Number((effectiveLr * Math.pow(0.78, round - 1)).toFixed(5)));
+
+    const members: EnsembleMemberWeights[] = [];
+    const oofScores: Array<{ prob: number; y: number }> = [];
+    const lossAccum = new Map<number, { trainSum: number; valSum: number; count: number }>();
+    const baseSeed = 42071 + generation * 1009 + round * 7919;
+
+    for (let foldIdx = 0; foldIdx < kFolds; foldIdx++) {
+      if (trainProgress.stopRequested && bestRoundResult) break;
+      trainProgress.currentFold = foldIdx + 1;
+      const valSamples = folds[foldIdx];
+      const trainSamples = folds.flatMap((f, idx) => (idx === foldIdx ? [] : f));
+      const valProbSum = new Array<number>(valSamples.length).fill(0);
+
+      for (let bagIdx = 0; bagIdx < bagsPerFold; bagIdx++) {
+        const parentIdx = foldIdx * bagsPerFold + bagIdx;
+        const initialMember = currentInitMembers
+          ? currentInitMembers[parentIdx % currentInitMembers.length]
+          : null;
+
+        const result = await trainSingleMember({
+          trainSamples,
+          valSamples,
+          inputDim,
+          h1Dim,
+          h2Dim,
+          epochs,
+          baseLr: roundLr,
+          dropoutRate,
+          weightDecay,
+          seed: baseSeed + foldIdx * 997 + bagIdx * 5113,
+          sampleEpochs,
+          initialMember,
+          restarts: initialMember ? 1 : restartsPerMember,
+          shouldStop: () => trainProgress.stopRequested && bestRoundResult !== null,
+          onEpoch: (ep) => {
+            trainProgress.currentEpoch = ep;
+            trainProgress.detail = `Round ${round}/${trainingRounds} · Fold ${foldIdx + 1}/${kFolds} · Epoch ${ep}/${epochs}${
+              trainProgress.bestAccuracy !== null
+                ? ` · Peak OOF ${(trainProgress.bestAccuracy * 100).toFixed(2)}% (AUC ${trainProgress.bestRocAuc?.toFixed(3)})`
+                : ''
+            }`;
+          },
+        });
+
+        members.push(result.member);
+
+        for (let i = 0; i < valSamples.length; i++) {
+          valProbSum[i] += result.valPredictions[i];
+        }
+
+        for (const pt of result.epochLosses) {
+          const cur = lossAccum.get(pt.epoch) ?? { trainSum: 0, valSum: 0, count: 0 };
+          cur.trainSum += pt.trainLoss;
+          cur.valSum += pt.valLoss;
+          cur.count += 1;
+          lossAccum.set(pt.epoch, cur);
+        }
+      }
+
+      for (let i = 0; i < valSamples.length; i++) {
+        oofScores.push({
+          prob: valProbSum[i] / bagsPerFold,
+          y: valSamples[i].label === 'planet_or_exotic' ? 1 : 0,
+        });
+      }
+    }
+
+    if (trainProgress.stopRequested && bestRoundResult && oofScores.length < samples.length) {
+      break;
+    }
+
+    // Add extra bootstrap members if ensembleSize > kFolds
+    for (let extra = kFolds; extra < ensembleSize; extra++) {
+      if (trainProgress.stopRequested && bestRoundResult) break;
+      const valSamples = folds[extra % kFolds];
+      const trainSamples = folds.flatMap((f, idx) => (idx === extra % kFolds ? [] : f));
+      const initialMember = currentInitMembers
+        ? currentInitMembers[extra % currentInitMembers.length]
         : null;
 
-      const result = trainSingleMember({
+      const result = await trainSingleMember({
         trainSamples,
         valSamples,
         inputDim,
         h1Dim,
         h2Dim,
         epochs,
-        baseLr: effectiveLr,
+        baseLr: roundLr,
         dropoutRate,
         weightDecay,
-        seed: baseSeed + foldIdx * 997 + bagIdx * 5113,
+        seed: 77101 + extra * 1337 + generation * 97 + round * 313,
         sampleEpochs,
         initialMember,
-        restarts: parentWeights ? 1 : 2,
+        restarts: initialMember ? 1 : restartsPerMember,
+        shouldStop: () => trainProgress.stopRequested && bestRoundResult !== null,
       });
-
       members.push(result.member);
-
-      for (let i = 0; i < valSamples.length; i++) {
-        valProbSum[i] += result.valPredictions[i];
-      }
-
-      for (const pt of result.epochLosses) {
-        const cur = lossAccum.get(pt.epoch) ?? { trainSum: 0, valSum: 0, count: 0 };
-        cur.trainSum += pt.trainLoss;
-        cur.valSum += pt.valLoss;
-        cur.count += 1;
-        lossAccum.set(pt.epoch, cur);
-      }
     }
 
-    for (let i = 0; i < valSamples.length; i++) {
-      oofScores.push({
-        prob: valProbSum[i] / bagsPerFold,
-        y: valSamples[i].label === 'planet_or_exotic' ? 1 : 0,
-      });
-    }
-  }
+    const cal = calibrateDecisionThreshold(oofScores);
+    const rocAuc = computeRocAuc(oofScores);
+    const compositeScore = 0.55 * cal.accuracy + 0.30 * rocAuc + 0.15 * cal.f1;
 
-  // If user requested more folds than available classes allowed, add diverse bootstrap-seeded members
-  for (let extra = kFolds; extra < ensembleSize; extra++) {
-    const valSamples = folds[extra % kFolds];
-    const trainSamples = folds.flatMap((f, idx) => (idx === extra % kFolds ? [] : f));
-    const initialMember = parentWeights
-      ? parentWeights.members[extra % parentWeights.members.length]
-      : null;
+    const lossHistory = sampleEpochs
+      .map((epoch) => {
+        const acc = lossAccum.get(epoch);
+        if (!acc || acc.count === 0) return null;
+        return {
+          epoch,
+          trainLoss: Number((acc.trainSum / acc.count).toFixed(4)),
+          valLoss: Number((acc.valSum / acc.count).toFixed(4)),
+        };
+      })
+      .filter((pt): pt is { epoch: number; trainLoss: number; valLoss: number } => pt !== null);
 
-    const result = trainSingleMember({
-      trainSamples,
-      valSamples,
-      inputDim,
-      h1Dim,
-      h2Dim,
-      epochs,
-      baseLr: effectiveLr,
-      dropoutRate,
-      weightDecay,
-      seed: 77101 + extra * 1337 + generation * 97,
-      sampleEpochs,
-      initialMember,
-      restarts: parentWeights ? 1 : 2,
-    });
-    members.push(result.member);
-  }
-
-  // Calibrate OOF decision threshold and compute strict out-of-fold metrics
-  const cal = calibrateDecisionThreshold(oofScores);
-  const rocAuc = computeRocAuc(oofScores);
-
-  const lossHistory = sampleEpochs
-    .map((epoch) => {
-      const acc = lossAccum.get(epoch);
-      if (!acc || acc.count === 0) return null;
-      return {
-        epoch,
-        trainLoss: Number((acc.trainSum / acc.count).toFixed(4)),
-        valLoss: Number((acc.valSum / acc.count).toFixed(4)),
+    // Monotonic best-round retention: only replace best checkpoint if OOF accuracy/AUC/F1 improved
+    if (!bestRoundResult || compositeScore >= bestRoundResult.compositeScore) {
+      bestRoundResult = {
+        round,
+        members,
+        cal,
+        rocAuc,
+        lossHistory,
+        compositeScore,
+        roundLr,
       };
-    })
-    .filter((pt): pt is { epoch: number; trainLoss: number; valLoss: number } => pt !== null);
+      trainProgress.bestAccuracy = Number(cal.accuracy.toFixed(4));
+      trainProgress.bestRocAuc = Number(rocAuc.toFixed(4));
+      trainProgress.bestF1 = Number(cal.f1.toFixed(4));
+      trainProgress.bestRound = round;
+    }
+
+    // Next round warm-starts from the best weights discovered so far (SGDR cosine warm restarts)
+    currentInitMembers = bestRoundResult.members;
+    trainProgress.detail = `Completed Round ${round}/${trainingRounds} · Peak OOF Accuracy ${(
+      bestRoundResult.cal.accuracy * 100
+    ).toFixed(2)}% (AUC ${bestRoundResult.rocAuc.toFixed(3)}, Best Round #${bestRoundResult.round})`;
+    await yieldEventLoop();
+  }
+
+  if (!bestRoundResult) {
+    throw new Error('Training was interrupted before any checkpoint completed.');
+  }
+
+  const { members, cal, rocAuc, lossHistory, round: bestRound, roundLr } = bestRoundResult;
 
   // Aggregate L1 input-layer feature importance across all ensemble members
-  const rawImportance = ML_FEATURE_NAMES.map((name, i) => {
+  const rawImportance = ML_FEATURE_NAMES.map((featName, i) => {
     let mag = 0;
     for (const m of members) {
       for (let j = 0; j < h1Dim; j++) {
         mag += Math.abs(m.w1[j][i]);
       }
     }
-    return { name, weight: mag / Math.max(1, members.length) };
+    return { name: featName, weight: mag / Math.max(1, members.length) };
   });
   const maxImp = Math.max(...rawImportance.map((r) => r.weight), 1e-6);
   const featureImportance = rawImportance
@@ -1067,7 +1298,9 @@ export function trainNeuralClassifier(params: {
     trainingMode: parentWeights ? 'continued' : 'fresh',
     parentModelName,
     generation,
-    evaluationMethod: `${kFolds}-Fold Stratified Out-of-Fold CV`,
+    trainingRounds,
+    bestRound,
+    evaluationMethod: `${kFolds}-Fold Stratified OOF CV${trainingRounds > 1 ? ` · ${trainingRounds} SGDR Rounds` : ''}`,
     truePositives: cal.tp,
     falsePositives: cal.fp,
     trueNegatives: cal.tn,
@@ -1076,20 +1309,99 @@ export function trainNeuralClassifier(params: {
     featureImportance,
   };
 
-  const modeTag = parentWeights ? ` · Gen #${generation} Fine-Tune` : '';
-  return saveTrainedMlModel({
+  const modeTag = parentWeights ? ` · Gen #${generation}` : '';
+  const roundsTag = trainingRounds > 1 ? ` · ${trainingRounds} Rounds` : '';
+  const model = saveTrainedMlModel({
     name:
-      params.name?.trim() ||
+      name?.trim() ||
       (parentModelName
         ? `${parentModelName.replace(/-gen\d+$/i, '')}-gen${generation}`
         : `Gaia-Ensemble-MLP-${new Date().toISOString().slice(0, 10)}`),
-    architecture: `${members.length}x Bagged MLP (${inputDim}→${h1Dim}→${h2Dim}→1 · AdamW · Dropout ${Math.round(dropoutRate * 100)}%${modeTag})`,
+    architecture: `${members.length}x Bagged MLP (${inputDim}→${h1Dim}→${h2Dim}→1 · AdamW · Dropout ${Math.round(dropoutRate * 100)}%${modeTag}${roundsTag})`,
     sampleCount: samples.length,
-    epochs,
-    learningRate: effectiveLr,
+    epochs: epochs * trainingRounds,
+    learningRate: roundLr,
     weightsJson: JSON.stringify(weightsPayload),
     metrics,
   });
+
+  trainProgress.phase = 'rescoring';
+  trainProgress.detail = 'Rescoring curated discoveries with the new active neural ensemble...';
+  await yieldEventLoop();
+  const rescoredCount = rescoreAllCandidatesWithActiveModel();
+
+  return { model, rescoredCount };
+}
+
+export function startNeuralTrainingJob(params: TrainNeuralParams): MlTrainProgress {
+  if (trainProgress.active) {
+    throw new Error('A neural network training run is already active. Stop it or wait for completion.');
+  }
+
+  const setup = validateAndPrepareTrainingSetup(params);
+
+  trainProgress.active = true;
+  trainProgress.stopRequested = false;
+  trainProgress.phase = 'initializing';
+  trainProgress.detail = `Starting ${setup.trainingRounds} round${setup.trainingRounds === 1 ? '' : 's'} × ${setup.epochs} epochs on ${setup.samples.length.toLocaleString()} stars (${setup.inputDim}→${setup.h1Dim}→${setup.h2Dim}→1)...`;
+  trainProgress.currentRound = 1;
+  trainProgress.totalRounds = setup.trainingRounds;
+  trainProgress.currentFold = 0;
+  trainProgress.totalFolds = setup.kFolds;
+  trainProgress.currentEpoch = 0;
+  trainProgress.maxEpochs = setup.epochs;
+  trainProgress.sampleCount = setup.samples.length;
+  trainProgress.bestAccuracy = null;
+  trainProgress.bestRocAuc = null;
+  trainProgress.bestF1 = null;
+  trainProgress.bestRound = null;
+  trainProgress.startedAtMs = Date.now();
+  trainProgress.elapsedSec = 0;
+  trainProgress.lastError = null;
+  trainProgress.lastModel = null;
+  trainProgress.lastRescoredCount = 0;
+
+  void runNeuralTrainingInternal(setup)
+    .then(({ model, rescoredCount }) => {
+      trainProgress.lastModel = model;
+      trainProgress.lastRescoredCount = rescoredCount;
+      trainProgress.detail = `Trained "${model.name}" · OOF Accuracy ${(model.metrics.accuracy * 100).toFixed(2)}% · AUC ${(model.metrics.rocAuc ?? 0).toFixed(3)} · Rescored ${rescoredCount} candidates.`;
+    })
+    .catch((err) => {
+      trainProgress.lastError = err instanceof Error ? err.message : String(err);
+      trainProgress.detail = `Training error: ${trainProgress.lastError}`;
+    })
+    .finally(() => {
+      trainProgress.elapsedSec =
+        trainProgress.startedAtMs > 0
+          ? Number(((Date.now() - trainProgress.startedAtMs) / 1000).toFixed(1))
+          : 0;
+      trainProgress.active = false;
+      trainProgress.stopRequested = false;
+      trainProgress.phase = 'idle';
+    });
+
+  return getMlTrainProgress();
+}
+
+export async function trainNeuralClassifier(params: TrainNeuralParams): Promise<MlModelRecord> {
+  if (trainProgress.active) {
+    throw new Error('A neural network training run is already active.');
+  }
+  const setup = validateAndPrepareTrainingSetup(params);
+  trainProgress.active = true;
+  trainProgress.stopRequested = false;
+  trainProgress.startedAtMs = Date.now();
+  try {
+    const { model, rescoredCount } = await runNeuralTrainingInternal(setup);
+    trainProgress.lastModel = model;
+    trainProgress.lastRescoredCount = rescoredCount;
+    return model;
+  } finally {
+    trainProgress.active = false;
+    trainProgress.stopRequested = false;
+    trainProgress.phase = 'idle';
+  }
 }
 
 export function rescoreAllCandidatesWithActiveModel(): number {

@@ -33,13 +33,13 @@ function renderLightCurveCanvas(detail: CandidateDetail, width: number, height: 
   const ctx = canvas.getContext('2d');
   if (!ctx) return canvas;
 
-  ctx.fillStyle = '#070B10';
+  ctx.fillStyle = '#06090E';
   ctx.fillRect(0, 0, width, height);
   ctx.strokeStyle = '#1C2633';
   ctx.lineWidth = 1;
   ctx.strokeRect(0.5, 0.5, width - 1, height - 1);
 
-  const padL = 44;
+  const padL = 50;
   const padR = 14;
   const padT = 24;
   const padB = 26;
@@ -47,46 +47,58 @@ function renderLightCurveCanvas(detail: CandidateDetail, width: number, height: 
   const plotH = height - padT - padB;
 
   ctx.fillStyle = '#94A3B8';
-  ctx.font = '600 11px monospace';
+  ctx.font = '600 10.5px monospace';
   ctx.fillText(
     detail.dsp.detrendedPoints.length > 0
-      ? `PHASE-FOLDED PHOTOMETRY (P = ${fmt(detail.dsp.blsPeriodDays, 4, ' d')}, SNR ${detail.dsp.blsSnr.toFixed(1)})`
+      ? `PHASE-FOLDED PHOTOMETRY · P = ${fmt(detail.dsp.blsPeriodDays, 4, ' d')} · SNR ${detail.dsp.blsSnr.toFixed(1)}`
       : 'PHOTOMETRIC TIME-SERIES (NO EPOCH PHOTOMETRY)',
     12,
-    16
+    15
   );
 
   const pts = detail.dsp.detrendedPoints.filter((p) => !p.isOutlier);
   if (pts.length === 0) {
     ctx.fillStyle = '#64748B';
-    ctx.font = '12px sans-serif';
-    ctx.fillText('Non-photometric / astrometric-only target', padL + 10, padT + plotH / 2);
+    ctx.font = '11px monospace';
+    ctx.fillText('Astrometric / spectroscopic target (no epoch photometry)', padL + 10, padT + plotH / 2);
     return canvas;
   }
 
   const ys = pts.map((p) => p.detrendedFlux);
-  const yMin = Math.min(...ys, 0.985) - 0.004;
-  const yMax = Math.max(...ys, 1.01) + 0.004;
+  const depthFrac = detail.dsp.blsDepthPpm ? detail.dsp.blsDepthPpm / 1e6 : 0;
+  const yMin = Math.min(...ys, 1.0 - depthFrac, 0.992) - 0.003;
+  const yMax = Math.max(...ys, 1.006) + 0.003;
 
-  // Grid lines
-  ctx.strokeStyle = '#15202E';
-  ctx.lineWidth = 1;
+  const mapX = (ph: number) => padL + ((ph + 0.5) / 1.0) * plotW;
+  const mapY = (f: number) => padT + ((yMax - f) / Math.max(1e-5, yMax - yMin)) * plotH;
+
+  // Grid lines & inward major ticks
   for (let i = 0; i <= 4; i++) {
     const gy = padT + (i / 4) * plotH;
+    ctx.strokeStyle = '#111923';
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padL, gy);
     ctx.lineTo(width - padR, gy);
     ctx.stroke();
 
+    ctx.strokeStyle = '#475569';
+    ctx.beginPath();
+    ctx.moveTo(padL, gy);
+    ctx.lineTo(padL + 4, gy);
+    ctx.moveTo(width - padR - 4, gy);
+    ctx.lineTo(width - padR, gy);
+    ctx.stroke();
+
     const val = yMax - (i / 4) * (yMax - yMin);
-    ctx.fillStyle = '#64748B';
-    ctx.font = '10px monospace';
-    ctx.fillText(val.toFixed(3), 6, gy + 3);
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '9.5px monospace';
+    ctx.fillText(val.toFixed(4), 4, gy + 3);
   }
 
   // Baseline y = 1.0
-  const baseY = padT + ((yMax - 1.0) / (yMax - yMin)) * plotH;
-  ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+  const baseY = mapY(1.0);
+  ctx.strokeStyle = '#334155';
   ctx.setLineDash([4, 3]);
   ctx.beginPath();
   ctx.moveTo(padL, baseY);
@@ -94,23 +106,76 @@ function renderLightCurveCanvas(detail: CandidateDetail, width: number, height: 
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Scatter points
+  // Unbinned epochs (muted slate)
   for (const p of pts) {
-    const px = padL + ((p.phase + 0.5) / 1.0) * plotW;
-    const py = padT + ((yMax - p.detrendedFlux) / (yMax - yMin)) * plotH;
-    const inDip = Math.abs(p.phase) < 0.08 && p.detrendedFlux < 0.996;
-    ctx.fillStyle = inDip ? '#EAB308' : '#10B981';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
     ctx.beginPath();
-    ctx.arc(px, py, inDip ? 3.2 : 2.3, 0, Math.PI * 2);
+    ctx.arc(mapX(p.phase), mapY(p.detrendedFlux), 2.0, 0, Math.PI * 2);
     ctx.fill();
   }
 
+  // Phase-binned weighted averages with error bars
+  if (pts.length >= 8) {
+    const bins = Math.min(18, Math.max(8, Math.floor(pts.length / 3)));
+    for (let b = 0; b < bins; b++) {
+      const x0 = -0.5 + b / bins;
+      const x1 = x0 + 1 / bins;
+      const bp = pts.filter((p) => p.phase >= x0 && (b === bins - 1 ? p.phase <= x1 : p.phase < x1));
+      if (bp.length === 0) continue;
+      const mx = bp.reduce((a, p) => a + p.phase, 0) / bp.length;
+      const my = bp.reduce((a, p) => a + p.detrendedFlux, 0) / bp.length;
+      const sd =
+        bp.length > 1
+          ? Math.sqrt(bp.reduce((a, p) => a + (p.detrendedFlux - my) ** 2, 0) / (bp.length - 1)) /
+            Math.sqrt(bp.length)
+          : 0.001;
+      const cx = mapX(mx);
+      const cy = mapY(my);
+      ctx.strokeStyle = 'rgba(234, 179, 8, 0.78)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(cx, Math.max(padT, mapY(my + sd)));
+      ctx.lineTo(cx, Math.min(padT + plotH, mapY(my - sd)));
+      ctx.stroke();
+      ctx.fillStyle = '#F8FAFC';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
+  // Trapezoid transit model curve
+  if (detail.dsp.blsPeriodDays && detail.dsp.blsDepthPpm && detail.dsp.blsDepthPpm > 100 && detail.dsp.blsDurationHours) {
+    const halfDur = Math.min(0.16, Math.max(0.012, (detail.dsp.blsDurationHours / 24 / detail.dsp.blsPeriodDays) * 0.5));
+    const dropF = 1.0 - detail.dsp.blsDepthPpm / 1e6;
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(mapX(-0.5), mapY(1.0));
+    ctx.lineTo(mapX(-halfDur), mapY(1.0));
+    ctx.lineTo(mapX(-halfDur * 0.78), mapY(dropF));
+    ctx.lineTo(mapX(halfDur * 0.78), mapY(dropF));
+    ctx.lineTo(mapX(halfDur), mapY(1.0));
+    ctx.lineTo(mapX(0.5), mapY(1.0));
+    ctx.stroke();
+  }
+
+  // 4-sided scientific frame
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 1.1;
+  ctx.strokeRect(padL, padT, plotW, plotH);
+
   // Phase axis ticks
-  ctx.fillStyle = '#64748B';
-  ctx.font = '10px monospace';
-  ['-0.5', '-0.25', '0.0', '+0.25', '+0.5'].forEach((lbl, idx) => {
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '9.5px monospace';
+  ['-0.50', '-0.25', '0.00', '+0.25', '+0.50'].forEach((lbl, idx) => {
     const x = padL + (idx / 4) * plotW;
-    ctx.fillText(lbl, x - 12, height - 8);
+    ctx.beginPath();
+    ctx.moveTo(x, padT + plotH - 4);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    ctx.fillText(lbl, x - 14, height - 8);
   });
 
   return canvas;
@@ -192,12 +257,12 @@ export async function exportTwitterJpeg(
 
   // Subtle corner overlay tag on 3D frame
   ctx.fillStyle = 'rgba(5,7,10,0.88)';
-  ctx.fillRect(p3dX + 12, p3dY + 12, 260, 28);
+  ctx.fillRect(p3dX + 12, p3dY + 12, 270, 28);
   ctx.strokeStyle = '#1C2633';
-  ctx.strokeRect(p3dX + 12, p3dY + 12, 260, 28);
+  ctx.strokeRect(p3dX + 12, p3dY + 12, 270, 28);
   ctx.fillStyle = '#10B981';
-  ctx.font = '600 12px monospace';
-  ctx.fillText('3D SIMULATED SYSTEM PREVIEW', p3dX + 22, p3dY + 30);
+  ctx.font = '600 11.5px monospace';
+  ctx.fillText('KEPLERIAN ORBITAL & ASTROMETRIC MODEL', p3dX + 20, p3dY + 30);
 
   if (detail.multiplicityOrder >= 3) {
     const label = `${detail.multiplicityLabel.toUpperCase()} (${detail.multiplicityOrder}-STAR SYSTEM)`;

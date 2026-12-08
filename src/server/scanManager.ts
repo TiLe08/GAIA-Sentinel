@@ -2,16 +2,18 @@ import { EventEmitter } from 'events';
 import {
   clearSeededMlTrainingSamples,
   createScanJob,
+  deleteSeededMlTrainingSample,
   getCandidateDetail,
   getScanJob,
-  listMlTrainingSamples,
+  listMlSampleSourceIds,
   listScanJobs,
   recordBatchCheckpoint,
   saveBenchmarkRun,
+  saveCachedNasaMatch,
+  saveCachedStar,
   saveCandidateGeminiDossier,
   saveScanJobState,
   upsertCandidate,
-  deleteSeededMlTrainingSample,
   upsertMlTrainingSample,
 } from './db.ts';
 import { runMultiModalDsp, type DspParams } from './dspEngine.ts';
@@ -33,6 +35,7 @@ import type {
   BenchmarkTargetResult,
   CandidateSummary,
   GaiaStarRecord,
+  MlSeedProgress,
   ScanConfig,
   ScanJobRecord,
   ScanStreamEvent,
@@ -147,6 +150,7 @@ class ScanOrchestrator extends EventEmitter {
     config: ScanConfig
   ): Promise<{
     candidateId: number;
+    persisted: boolean;
     primaryClass: CandidateSummary['primaryClass'];
     detectedCategories: CandidateSummary['detectedCategories'];
     multiplicityOrder: number;
@@ -155,10 +159,15 @@ class ScanOrchestrator extends EventEmitter {
     combinedScore: number;
     nasaMatched: boolean;
   }> {
+    const storeOnlyInteresting = config.storeOnlyInteresting !== false;
+    const forcePersist =
+      !storeOnlyInteresting || config.cohort === 'custom_ids' || config.cohort === 'benchmark';
+
     const enriched = await enrichStarWithDataLink(starBase, {
       fetchPhotometry: config.channels.photometry,
       fetchSpectra: config.channels.spectra,
       fetchCompanions: config.channels.multipleSystems !== false,
+      persistToStarCache: false,
     });
 
     const dspParams: DspParams = {
@@ -170,7 +179,9 @@ class ScanOrchestrator extends EventEmitter {
     };
 
     const dsp = runMultiModalDsp(enriched, dspParams);
-    const nasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec);
+    const nasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec, {
+      persistCache: false,
+    });
     const mlScore = predictWithActiveModel(dsp.featureVector);
 
     let noveltyStatus: CandidateSummary['noveltyStatus'] = 'novel';
@@ -180,33 +191,48 @@ class ScanOrchestrator extends EventEmitter {
       noveltyStatus = 'known_binary';
     }
 
-    const candidateId = upsertCandidate({
-      star: enriched,
-      jobId,
-      dsp,
-      nasaMatch,
-      mlScore,
-      noveltyStatus,
-    });
-
     const combinedScore =
       mlScore !== null ? Number((dsp.dspAnomalyScore * 0.6 + mlScore * 100 * 0.4).toFixed(2)) : dsp.dspAnomalyScore;
 
-    // Optional automatic Gemini triage on very high-scoring novel candidates
-    if (config.autoGeminiTopScore && combinedScore >= 78 && dsp.primaryClass !== 'quiet_star') {
-      const detail = getCandidateDetail(candidateId);
-      if (detail && !detail.geminiDossier) {
-        try {
-          const dossier = await generateAstrophysicalReview(detail);
-          saveCandidateGeminiDossier(candidateId, dossier);
-        } catch {
-          // Non-fatal during batch scanning; user can trigger manual Gemini review in Inspector
+    const isInteresting =
+      nasaMatch.matched ||
+      dsp.multipleSystem.multiplicityOrder >= 3 ||
+      (dsp.primaryClass !== 'quiet_star' &&
+        (dsp.primaryClass !== 'eclipsing_binary' || combinedScore >= 55)) ||
+      (mlScore !== null && mlScore >= 0.65);
+
+    const shouldPersist = forcePersist || isInteresting;
+    let candidateId = 0;
+
+    if (shouldPersist) {
+      saveCachedStar(enriched);
+      saveCachedNasaMatch(enriched.sourceId, nasaMatch);
+      candidateId = upsertCandidate({
+        star: enriched,
+        jobId,
+        dsp,
+        nasaMatch,
+        mlScore,
+        noveltyStatus,
+      });
+
+      // Optional automatic Gemini triage on very high-scoring novel candidates
+      if (config.autoGeminiTopScore && combinedScore >= 78 && dsp.primaryClass !== 'quiet_star') {
+        const detail = getCandidateDetail(candidateId);
+        if (detail && !detail.geminiDossier) {
+          try {
+            const dossier = await generateAstrophysicalReview(detail);
+            saveCandidateGeminiDossier(candidateId, dossier);
+          } catch {
+            // Non-fatal during batch scanning; user can trigger manual Gemini review in Inspector
+          }
         }
       }
     }
 
     return {
       candidateId,
+      persisted: shouldPersist,
       primaryClass: dsp.primaryClass,
       detectedCategories: dsp.detectedCategories,
       multiplicityOrder: dsp.multipleSystem.multiplicityOrder,
@@ -306,10 +332,11 @@ class ScanOrchestrator extends EventEmitter {
         let batchAnomalies = 0;
         let starsProcessedInBatch = 0;
 
-        // One DataLink request per product for the whole batch instead of ~3 per star
+        // Hydrate light curves/spectra in RAM only; boring quiet stars are discarded without touching disk
         await prefetchDataLinkBatch(batchStars, {
           fetchPhotometry: job.config.channels.photometry,
           fetchSpectra: job.config.channels.spectra,
+          persistToStarCache: false,
         });
 
         for (const star of batchStars) {
@@ -336,11 +363,12 @@ class ScanOrchestrator extends EventEmitter {
                 ? res.detectedCategories.map((c) => c.replace(/_/g, ' ')).join(' + ')
                 : res.primaryClass.replace(/_/g, ' ');
             const multNote = res.multiplicityOrder >= 3 ? ` · ${res.multiplicityLabel} (${res.multiplicityOrder}★)` : '';
+            const storageNote = res.persisted ? '' : ' [discarded — quiet]';
             this.emitEvent({
               type: 'star_processed',
               jobId,
               timestamp: new Date().toISOString(),
-              message: `Gaia ${star.sourceId} -> ${catsStr}${multNote} (score ${res.combinedScore.toFixed(1)}${res.nasaMatched ? ', NASA match' : ''})`,
+              message: `Gaia ${star.sourceId} -> ${catsStr}${multNote} (score ${res.combinedScore.toFixed(1)}${res.nasaMatched ? ', NASA match' : ''})${storageNote}`,
               sourceId: star.sourceId,
               batchIndex: batchNumber,
               processedCount: job.processedCount,
@@ -638,38 +666,95 @@ class ScanOrchestrator extends EventEmitter {
     return runRecord;
   }
 
-  private seedProgress: {
-    active: boolean;
-    phase: string;
-    detail: string;
-    targetCount: number;
-    completedShards: number;
-    totalShards: number;
-    matchedStars: number;
-    processedStars: number;
-    totalTasks: number;
-    startedAtMs: number;
-  } = {
+  private seedProgress: MlSeedProgress = {
     active: false,
+    stopRequested: false,
     phase: 'idle',
     detail: '',
     targetCount: 0,
+    wave: 0,
+    totalAdded: 0,
+    positiveAdded: 0,
+    negativeAdded: 0,
+    skippedNoLightCurve: 0,
     completedShards: 0,
     totalShards: 0,
     matchedStars: 0,
     processedStars: 0,
     totalTasks: 0,
     startedAtMs: 0,
+    elapsedSec: 0,
+    lastError: null,
+    lastSummary: null,
   };
 
-  public getSeedProgress() {
+  public getSeedProgress(): MlSeedProgress {
     return {
       ...this.seedProgress,
       elapsedSec:
         this.seedProgress.active && this.seedProgress.startedAtMs > 0
           ? Number(((Date.now() - this.seedProgress.startedAtMs) / 1000).toFixed(1))
-          : 0,
+          : this.seedProgress.elapsedSec,
     };
+  }
+
+  public stopSeedHarvest(): MlSeedProgress {
+    if (this.seedProgress.active) {
+      this.seedProgress.stopRequested = true;
+      this.seedProgress.detail =
+        'Stop requested — finishing current star and keeping all waves saved to SQLite...';
+    }
+    return this.getSeedProgress();
+  }
+
+  public startSeedLiveMlTrainingDataset(
+    options:
+      | 'standard'
+      | 'expanded'
+      | {
+          mode?: 'standard' | 'expanded' | 'deep' | 'custom';
+          targetCount?: number;
+          replaceSeeded?: boolean;
+        } = 'expanded'
+  ): MlSeedProgress {
+    if (this.seedProgress.active) {
+      throw new Error('A Gaia DR3 training harvest is already in progress. Stop it or wait for completion.');
+    }
+
+    const opts = typeof options === 'string' ? { mode: options } : options;
+    const mode = opts.mode ?? 'expanded';
+    const defaultTotal = mode === 'standard' ? 120 : mode === 'deep' ? 2000 : 500;
+    const targetTotal = Math.min(Math.max(Math.round(opts.targetCount ?? defaultTotal), 24), 25000);
+
+    this.seedProgress = {
+      active: true,
+      stopRequested: false,
+      phase: 'querying_catalogs',
+      detail: `Initializing multi-wave Gaia DR3 harvest for ${targetTotal.toLocaleString()} stars (zero raw-cache bloat)...`,
+      targetCount: targetTotal,
+      wave: 0,
+      totalAdded: 0,
+      positiveAdded: 0,
+      negativeAdded: 0,
+      skippedNoLightCurve: 0,
+      completedShards: 0,
+      totalShards: 0,
+      matchedStars: 0,
+      processedStars: 0,
+      totalTasks: targetTotal,
+      startedAtMs: Date.now(),
+      elapsedSec: 0,
+      lastError: null,
+      lastSummary: null,
+    };
+
+    void this.runSeedHarvestBackground({
+      mode,
+      targetCount: targetTotal,
+      replaceSeeded: Boolean(opts.replaceSeeded),
+    });
+
+    return this.getSeedProgress();
   }
 
   public async seedLiveMlTrainingDataset(
@@ -681,45 +766,55 @@ class ScanOrchestrator extends EventEmitter {
           targetCount?: number;
           replaceSeeded?: boolean;
         } = 'expanded'
-  ): Promise<{
-    addedCount: number;
-    positiveCount: number;
-    negativeCount: number;
-    withLightCurveCount: number;
-    skippedNoLightCurveCount: number;
-    clearedCount: number;
-    breakdown: {
-      confirmedPlanets: number;
-      compactBinaries: number;
-      eclipsingBinaries: number;
-      variableDecoys: number;
-      ordinaryBinaries: number;
-      quietControls: number;
-    };
-  }> {
-    if (this.seedProgress.active) {
-      throw new Error('A Gaia DR3 training harvest is already in progress. Wait for it to complete.');
-    }
-
+  ): Promise<NonNullable<MlSeedProgress['lastSummary']>> {
     const opts = typeof options === 'string' ? { mode: options } : options;
     const mode = opts.mode ?? 'expanded';
-    const defaultTotal = mode === 'standard' ? 48 : mode === 'deep' ? 180 : 120;
-    const targetTotal = Math.min(Math.max(Math.round(opts.targetCount ?? defaultTotal), 24), 240);
-    const replaceSeeded = Boolean(opts.replaceSeeded);
+    const defaultTotal = mode === 'standard' ? 120 : mode === 'deep' ? 2000 : 500;
+    const targetTotal = Math.min(Math.max(Math.round(opts.targetCount ?? defaultTotal), 24), 25000);
+
+    if (this.seedProgress.active) {
+      throw new Error('A Gaia DR3 training harvest is already in progress. Stop it or wait for completion.');
+    }
 
     this.seedProgress = {
       active: true,
+      stopRequested: false,
       phase: 'querying_catalogs',
-      detail: 'Querying ESA Gaia DR3 & NASA Exoplanet Archive catalogs...',
+      detail: `Initializing multi-wave Gaia DR3 harvest for ${targetTotal.toLocaleString()} stars...`,
       targetCount: targetTotal,
+      wave: 0,
+      totalAdded: 0,
+      positiveAdded: 0,
+      negativeAdded: 0,
+      skippedNoLightCurve: 0,
       completedShards: 0,
       totalShards: 0,
       matchedStars: 0,
       processedStars: 0,
-      totalTasks: 0,
+      totalTasks: targetTotal,
       startedAtMs: Date.now(),
+      elapsedSec: 0,
+      lastError: null,
+      lastSummary: null,
     };
 
+    const summary = await this.runSeedHarvestBackground({
+      mode,
+      targetCount: targetTotal,
+      replaceSeeded: Boolean(opts.replaceSeeded),
+    });
+    if (!summary) {
+      throw new Error(this.seedProgress.lastError || 'Harvest ended without adding samples.');
+    }
+    return summary;
+  }
+
+  private async runSeedHarvestBackground(opts: {
+    mode: 'standard' | 'expanded' | 'deep' | 'custom';
+    targetCount: number;
+    replaceSeeded: boolean;
+  }): Promise<NonNullable<MlSeedProgress['lastSummary']> | null> {
+    const targetTotal = opts.targetCount;
     try {
       const dspParams: DspParams = {
         detrendSigma: 3.5,
@@ -736,30 +831,14 @@ class ScanOrchestrator extends EventEmitter {
       };
 
       let clearedCount = 0;
-      if (replaceSeeded) {
+      if (opts.replaceSeeded) {
         clearedCount = clearSeededMlTrainingSamples();
       }
 
-      // Track already-stored IDs so incremental harvests pull genuinely fresh unseen Gaia DR3 stars
-      const existingIds = new Set(listMlTrainingSamples().map((s) => s.sourceId));
+      // Lightweight ID-only query (scales effortlessly to 25,000+ stored stars)
+      const existingIds = listMlSampleSourceIds();
 
-      // Balanced ~50/50 split across all 7 real astronomical classes, optimized for tight HEALPix8
-      // shard clustering so 120 stars download in ~20-35 seconds instead of scattering across 40+ shards:
-      // - Keep all 7 core benchmarks + up to 6 extra NASA transits (scattered across sky)
-      // - Scale transiting positives via source_id-ordered vari_planetary_transit (packs 30-80 planets into 2-4 shards!)
-      // - Scale astrometric planets & ordinary binaries via NSS TAP tables (instant, 0 CDN downloads needed!)
-      const half = Math.max(12, Math.round(targetTotal / 2));
-      const targetNasaCount = Math.min(6, Math.max(4, Math.round(half * 0.12)));
-      const targetNssPlanetCount = Math.max(5, Math.round(half * 0.24));
-      const targetVptCount = Math.max(8, half - targetNasaCount - targetNssPlanetCount);
-
-      const targetEbCount = Math.max(6, Math.round(half * 0.28));
-      const targetRrCount = Math.max(4, Math.round(half * 0.16));
-      const targetRotModCount = Math.max(5, Math.round(half * 0.20));
-      const targetOrdBinCount = Math.max(5, Math.round(half * 0.18));
-      const targetQuietCount = Math.max(6, Math.round(half * 0.22));
-
-      // 1. Core ground-truth positive benchmarks (verified Gaia DR3 IDs with light curves or NSS orbits)
+      // Core 7 ground-truth benchmarks (always prioritized on wave 1 if missing)
       const coreBenchmarks: Array<{
         sourceId: string;
         subCategory: string;
@@ -774,301 +853,58 @@ class ScanOrchestrator extends EventEmitter {
         { sourceId: '4373465352415301632', subCategory: 'compact_binary_bh', provenance: 'Gaia DR3 BH1 (Black Hole)', bucket: 'compactBinaries' },
         { sourceId: '5870569352746779008', subCategory: 'compact_binary_bh', provenance: 'Gaia DR3 BH2 (Black Hole)', bucket: 'compactBinaries' },
       ];
+      const coreById = new Map(coreBenchmarks.map((b) => [b.sourceId, b]));
 
       const seedErrors: string[] = [];
       const noteSeedError = (what: string, err: unknown): [] => {
         const msg = err instanceof Error ? err.message : String(err);
-        seedErrors.push(`${what}: ${msg.slice(0, 200)}`);
+        seedErrors.push(`${what}: ${msg.slice(0, 160)}`);
         console.warn(`[gaia-seed] ${what} failed: ${msg}`);
         return [];
       };
 
-      // Oversize candidate pools when appending so we can pick unseen stars beyond what is already in SQLite
-      const poolBoost = Math.min(240, existingIds.size + 40);
-      const pickFresh = (rows: Array<Record<string, unknown>>, want: number, alreadyUsed: Set<string>): string[] => {
-        const out: string[] = [];
-        for (const r of rows) {
-          const id = String(r.source_id ?? '');
-          if (!id || alreadyUsed.has(id) || existingIds.has(id)) continue;
-          alreadyUsed.add(id);
-          out.push(id);
-          if (out.length >= want) break;
-        }
-        // If all rows were already present (fresh reseed or saturated small table), backfill cleanly
-        if (out.length < want) {
-          for (const r of rows) {
-            const id = String(r.source_id ?? '');
-            if (!id || alreadyUsed.has(id)) continue;
-            alreadyUsed.add(id);
-            out.push(id);
-            if (out.length >= want) break;
-          }
-        }
-        return out;
+      // Pre-fetch NASA confirmed planets once (sorted by source_id so consecutive waves cluster CDN shards!)
+      const nasaFetchLimit = Math.min(3500, Math.max(30, Math.round(targetTotal * 0.32)));
+      this.seedProgress.detail = `Fetching NASA Exoplanet Archive confirmed planet catalog (up to ${nasaFetchLimit.toLocaleString()} hosts)...`;
+      const nasaRawList = await fetchConfirmedPlanetGaiaIds(nasaFetchLimit).catch((err) =>
+        noteSeedError('NASA confirmed list', err)
+      );
+      const nasaSorted = [...nasaRawList]
+        .filter((item) => !existingIds.has(item.sourceId))
+        .sort((a, b) => (BigInt(a.sourceId) < BigInt(b.sourceId) ? -1 : 1));
+      const nasaMetaById = new Map(nasaSorted.map((item) => [item.sourceId, item]));
+      let nasaCursorIdx = 0;
+
+      // Per-catalog Gaia DR3 source_id cursors so consecutive waves march monotonically across the sky
+      // without ever re-fetching or repeating already-scanned IDs
+      const cursors = {
+        vpt: '0',
+        nssValidated: '0',
+        nssSearch: '0',
+        nssCompact: '0',
+        eb: '0',
+        rr: '0',
+        rotMod: '0',
+        ordBin: '0',
+        quiet: '0',
+      };
+      const exhausted = {
+        vpt: false,
+        nssValidated: false,
+        nssSearch: false,
+        nssCompact: false,
+        eb: false,
+        rr: false,
+        rotMod: false,
+        ordBin: false,
+        quiet: false,
       };
 
-      // 2. Fetch lightweight ID lists across all 7 real Gaia DR3 + NASA classes in parallel
-      const nasaPromise = fetchConfirmedPlanetGaiaIds(Math.min(40, targetNasaCount + 15)).catch((err) =>
-        noteSeedError('NASA list', err)
-      );
-
-      const [vptRows, nssPlanetRows, ebRows, rrRows, rotModRows, ordBinRows, quietRows] = await Promise.all([
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(250, targetVptCount + poolBoost)} source_id FROM gaiadr3.vari_planetary_transit WHERE num_in_transit >= 4 ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('vari_planetary_transit', err)),
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(120, targetNssPlanetCount + poolBoost)} source_id FROM gaiadr3.nss_two_body_orbit WHERE nss_solution_type = 'OrbitalTargetedSearchValidated' ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('nss_validated_planets', err)),
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(250, targetEbCount + poolBoost)} source_id FROM gaiadr3.vari_eclipsing_binary WHERE frequency BETWEEN 0.2 AND 3.0 ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('vari_eclipsing_binary', err)),
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(200, targetRrCount + poolBoost)} source_id FROM gaiadr3.vari_rrlyrae ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('vari_rrlyrae', err)),
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(250, targetRotModCount + poolBoost)} source_id FROM gaiadr3.vari_rotation_modulation WHERE best_rotation_period BETWEEN 1.2 AND 25 ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('vari_rotation_modulation', err)),
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(200, targetOrdBinCount + poolBoost)} source_id FROM gaiadr3.nss_two_body_orbit WHERE nss_solution_type = 'SB1' AND semi_amplitude_primary BETWEEN 20 AND 65 AND period BETWEEN 5 AND 120 ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('ordinary_nss_binaries', err)),
-        runGaiaTapQuery(
-          `SELECT TOP ${Math.min(250, targetQuietCount + poolBoost)} source_id FROM gaiadr3.gaia_source WHERE has_epoch_photometry = 'true' AND phot_variable_flag = 'NOT_AVAILABLE' AND ruwe < 1.15 AND phot_g_mean_mag BETWEEN 10.5 AND 15.5 ORDER BY source_id ASC`
-        ).catch((err) => noteSeedError('quiet_controls_gaps', err)),
-      ]);
-
-      const nasaConfirmedList = await nasaPromise;
-      const usedIds = new Set<string>();
-      const coreTargets = coreBenchmarks.filter((b) => replaceSeeded || !existingIds.has(b.sourceId));
-      for (const b of coreTargets) usedIds.add(b.sourceId);
-
-      // Sort NASA stars by source_id so nearby stars share CDN77 shards whenever possible
-      const nasaSorted = [...nasaConfirmedList].sort((a, b) =>
-        BigInt(a.sourceId) < BigInt(b.sourceId) ? -1 : 1
-      );
-      const nasaMetaById = new Map(nasaSorted.map((item) => [item.sourceId, item]));
-      const nasaPickedIds: string[] = [];
-      for (const item of nasaSorted) {
-        if (usedIds.has(item.sourceId) || existingIds.has(item.sourceId)) continue;
-        usedIds.add(item.sourceId);
-        nasaPickedIds.push(item.sourceId);
-        if (nasaPickedIds.length >= targetNasaCount) break;
-      }
-
-      const vptIdSet = new Set(pickFresh(vptRows, targetVptCount, usedIds));
-      const nssPlanetIdSet = new Set(pickFresh(nssPlanetRows, targetNssPlanetCount, usedIds));
-      const ebIdSet = new Set(pickFresh(ebRows, targetEbCount, usedIds));
-      const rrIdSet = new Set(pickFresh(rrRows, targetRrCount, usedIds));
-      const rotModIdSet = new Set(pickFresh(rotModRows, targetRotModCount, usedIds));
-      const ordBinIdSet = new Set(pickFresh(ordBinRows, targetOrdBinCount, usedIds));
-      const quietIdSet = new Set(pickFresh(quietRows, targetQuietCount, usedIds));
-
-      const allTargetIds = [
-        ...coreTargets.map((b) => b.sourceId),
-        ...nasaPickedIds,
-        ...Array.from(vptIdSet),
-        ...Array.from(nssPlanetIdSet),
-        ...Array.from(ebIdSet),
-        ...Array.from(rrIdSet),
-        ...Array.from(rotModIdSet),
-        ...Array.from(ordBinIdSet),
-        ...Array.from(quietIdSet),
-      ];
-
-      this.seedProgress.phase = 'hydrating_metadata';
-      this.seedProgress.detail = `Fetching Gaia DR3 astrometry & NSS orbits for ${allTargetIds.length} stars...`;
-
-      // Chunk TAP metadata lookup into batches of 55 IDs in parallel
-      const hydratedStars: GaiaStarRecord[] = [];
-      const lookupChunkSize = 55;
-      const chunkPromises: Array<Promise<GaiaStarRecord[]>> = [];
-      for (let i = 0; i < allTargetIds.length; i += lookupChunkSize) {
-        const slice = allTargetIds.slice(i, i + lookupChunkSize);
-        const chunkNum = Math.floor(i / lookupChunkSize) + 1;
-        chunkPromises.push(
-          fetchStarsBySourceIds(slice, 'gaiadr3').catch((err) =>
-            noteSeedError(`star lookup chunk ${chunkNum}`, err)
-          )
-        );
-      }
-      const chunkResults = await Promise.all(chunkPromises);
-      for (const batch of chunkResults) hydratedStars.push(...batch);
-
-      interface SeedTask {
-        star: GaiaStarRecord;
-        label: 'planet_or_exotic' | 'false_positive_or_quiet';
-        subCategory: string;
-        provenance: string;
-        orbitBased: boolean;
-        bucket:
-          | 'confirmedPlanets'
-          | 'compactBinaries'
-          | 'eclipsingBinaries'
-          | 'variableDecoys'
-          | 'ordinaryBinaries'
-          | 'quietControls';
-      }
-
-      const tasks: SeedTask[] = [];
-      const seenIds = new Set<string>();
-      const coreById = new Map(coreBenchmarks.map((b) => [b.sourceId, b]));
-
-      for (const star of hydratedStars) {
-        if (seenIds.has(star.sourceId)) continue;
-        const core = coreById.get(star.sourceId);
-        if (core) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'planet_or_exotic',
-            subCategory: core.subCategory,
-            provenance: core.provenance,
-            orbitBased: core.subCategory === 'compact_binary_bh' || core.subCategory === 'rv_astrometric_planet',
-            bucket: core.bucket,
-          });
-          continue;
-        }
-
-        const nasaMeta = nasaMetaById.get(star.sourceId);
-        if (nasaMeta && (star.hasEpochPhotometry || star.nssOrbit !== null)) {
-          seenIds.add(star.sourceId);
-          const isRv = nasaMeta.discoveryMethod.toLowerCase().includes('radial');
-          tasks.push({
-            star,
-            label: 'planet_or_exotic',
-            subCategory: isRv ? 'rv_astrometric_planet' : 'confirmed_transiting_planet',
-            provenance: `NASA Confirmed (${nasaMeta.planetName})`,
-            orbitBased: isRv || (!star.hasEpochPhotometry && star.nssOrbit !== null),
-            bucket: 'confirmedPlanets',
-          });
-          continue;
-        }
-
-        if (vptIdSet.has(star.sourceId)) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'planet_or_exotic',
-            subCategory: 'gaia_vari_planetary_transit',
-            provenance: 'Gaia DR3 vari_planetary_transit',
-            orbitBased: false,
-            bucket: 'confirmedPlanets',
-          });
-          continue;
-        }
-
-        if (nssPlanetIdSet.has(star.sourceId) && star.nssOrbit !== null) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'planet_or_exotic',
-            subCategory: 'rv_astrometric_planet',
-            provenance: 'Gaia DR3 OrbitalTargetedSearchValidated',
-            orbitBased: true,
-            bucket: 'confirmedPlanets',
-          });
-          continue;
-        }
-
-        if (ebIdSet.has(star.sourceId)) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'false_positive_or_quiet',
-            subCategory: 'eclipsing_binary',
-            provenance: 'Gaia DR3 vari_eclipsing_binary',
-            orbitBased: false,
-            bucket: 'eclipsingBinaries',
-          });
-          continue;
-        }
-
-        if (rrIdSet.has(star.sourceId)) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'false_positive_or_quiet',
-            subCategory: 'variable_decoy_rr_lyrae',
-            provenance: 'Gaia DR3 Variable Decoy (RR Lyrae)',
-            orbitBased: false,
-            bucket: 'variableDecoys',
-          });
-          continue;
-        }
-
-        if (rotModIdSet.has(star.sourceId)) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'false_positive_or_quiet',
-            subCategory: 'variable_decoy_rotmod',
-            provenance: 'Gaia DR3 Starspot Rotator (vari_rotation_modulation)',
-            orbitBased: false,
-            bucket: 'variableDecoys',
-          });
-          continue;
-        }
-
-        if (ordBinIdSet.has(star.sourceId) && star.nssOrbit !== null) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'false_positive_or_quiet',
-            subCategory: 'ordinary_nss_binary',
-            provenance: 'Gaia DR3 Ordinary SB1 Binary (nss_two_body_orbit)',
-            orbitBased: true,
-            bucket: 'ordinaryBinaries',
-          });
-          continue;
-        }
-
-        if (quietIdSet.has(star.sourceId)) {
-          seenIds.add(star.sourceId);
-          tasks.push({
-            star,
-            label: 'false_positive_or_quiet',
-            subCategory: 'quiet_control_star',
-            provenance: 'Gaia DR3 Quiet Control (GAPS Constant Star)',
-            orbitBased: false,
-            bucket: 'quietControls',
-          });
-        }
-      }
-
-      if (tasks.length === 0) {
-        const tapError = getLastTapError();
-        if (tapError) seedErrors.push(`star lookup: ${tapError.slice(0, 200)}`);
-        throw new Error(
-          seedErrors.length > 0
-            ? `ESA Gaia Archive returned no new training stars. Errors: ${seedErrors.join(' | ')}`
-            : 'No new training stars found (all fetched IDs may already be in your pool).'
-        );
-      }
-
-      this.seedProgress.totalTasks = tasks.length;
-      this.seedProgress.phase = 'downloading_photometry';
-      this.seedProgress.detail = `Streaming Gaia DR3 epoch photometry for ${tasks.length} stars...`;
-
-      // Batch-download light curves ONLY (skip giant 100 MB XP/RVS spectral shards during ML seeding!)
-      const lcStars = tasks.filter((t) => !t.orbitBased || t.star.hasEpochPhotometry).map((t) => t.star);
-      await prefetchDataLinkBatch(lcStars, {
-        fetchPhotometry: true,
-        fetchSpectra: false,
-        onProgress: (info) => {
-          this.seedProgress.completedShards = info.completedShards;
-          this.seedProgress.totalShards = info.totalShards;
-          this.seedProgress.matchedStars = info.matchedStars;
-          this.seedProgress.detail = `Streaming ESA CDN77 light curves: ${info.completedShards}/${info.totalShards} shards (${info.matchedStars}/${info.totalStars} stars)...`;
-        },
-      });
-
-      this.seedProgress.phase = 'extracting_features';
-      this.seedProgress.detail = `Running multi-modal DSP feature extraction on ${tasks.length} stars...`;
-
-      let added = 0;
-      let skippedNoLightCurve = 0;
-      let withLightCurve = 0;
-      let positives = 0;
-      let negatives = 0;
+      let totalAdded = 0;
+      let totalPositives = 0;
+      let totalNegatives = 0;
+      let totalWithLightCurve = 0;
+      let totalSkippedNoLc = 0;
       const breakdown = {
         confirmedPlanets: 0,
         compactBinaries: 0,
@@ -1078,25 +914,445 @@ class ScanOrchestrator extends EventEmitter {
         quietControls: 0,
       };
 
-      let idx = 0;
-      const worker = async () => {
-        while (idx < tasks.length) {
-          const myIdx = idx++;
-          const task = tasks[myIdx];
-          try {
-            const enriched = await enrichStarWithDataLink(task.star, {
-              fetchPhotometry: !task.orbitBased || task.star.hasEpochPhotometry,
-              fetchSpectra: false,
-              fetchCompanions: false,
+      const maxWaves = Math.min(180, Math.ceil(targetTotal / 120) + 12);
+      let emptyWaveStreak = 0;
+
+      for (let wave = 1; wave <= maxWaves; wave++) {
+        if (this.seedProgress.stopRequested || totalAdded >= targetTotal) break;
+
+        this.seedProgress.wave = wave;
+        const remainingTotal = targetTotal - totalAdded;
+        // Adaptive wave size: 160-260 stars per wave keeps memory tiny and persists progress frequently
+        const waveTarget = Math.min(Math.max(40, remainingTotal), targetTotal >= 1000 ? 260 : 180);
+
+        // Balance each wave to keep overall positive/negative ratio right around 50/50
+        const idealPosSoFar = Math.round((totalAdded + waveTarget) / 2);
+        const wavePosTarget = Math.max(8, Math.min(waveTarget - 8, idealPosSoFar - totalPositives));
+        const waveNegTarget = Math.max(8, waveTarget - wavePosTarget);
+
+        this.seedProgress.phase = 'querying_catalogs';
+        this.seedProgress.detail = `Wave ${wave}: querying ESA Gaia DR3 catalogs (${totalAdded.toLocaleString()}/${targetTotal.toLocaleString()} harvested)...`;
+
+        const wantVpt = exhausted.vpt ? 0 : Math.max(8, Math.round(wavePosTarget * 0.28));
+        const wantNssVal = exhausted.nssValidated ? 0 : Math.max(6, Math.round(wavePosTarget * 0.16));
+        const wantNssSearch = exhausted.nssSearch ? 0 : Math.max(10, Math.round(wavePosTarget * 0.34));
+        const wantNssCompact = exhausted.nssCompact ? 0 : Math.max(6, Math.round(wavePosTarget * 0.18));
+
+        const wantEb = exhausted.eb ? 0 : Math.max(6, Math.round(waveNegTarget * 0.24));
+        const wantRr = exhausted.rr ? 0 : Math.max(4, Math.round(waveNegTarget * 0.16));
+        const wantRotMod = exhausted.rotMod ? 0 : Math.max(6, Math.round(waveNegTarget * 0.20));
+        const wantOrdBin = exhausted.ordBin ? 0 : Math.max(8, Math.round(waveNegTarget * 0.22));
+        const wantQuiet = exhausted.quiet ? 0 : Math.max(6, Math.round(waveNegTarget * 0.20));
+
+        const queryPaged = async (
+          key: keyof typeof cursors,
+          want: number,
+          sqlBuilder: (topN: number, cursor: string) => string,
+          label: string
+        ): Promise<string[]> => {
+          if (want <= 0 || exhausted[key]) return [];
+          const topN = Math.min(450, Math.max(want * 2 + 25, 60));
+          const rows = await runGaiaTapQuery(sqlBuilder(topN, cursors[key])).catch((err) =>
+            noteSeedError(label, err)
+          );
+          if (rows.length === 0) {
+            exhausted[key] = true;
+            return [];
+          }
+          const lastRowId = String(rows[rows.length - 1]?.source_id ?? '');
+          if (lastRowId && /^\d+$/.test(lastRowId)) {
+            cursors[key] = lastRowId;
+          }
+          if (rows.length < Math.min(topN, 15)) {
+            exhausted[key] = true;
+          }
+          const picked: string[] = [];
+          for (const r of rows) {
+            const id = String(r.source_id ?? '');
+            if (!id || existingIds.has(id)) continue;
+            picked.push(id);
+            if (picked.length >= want) break;
+          }
+          return picked;
+        };
+
+        const [
+          vptPicked,
+          nssValPicked,
+          nssSearchPicked,
+          nssCompactPicked,
+          ebPicked,
+          rrPicked,
+          rotModPicked,
+          ordBinPicked,
+          quietPicked,
+        ] = await Promise.all([
+          queryPaged(
+            'vpt',
+            wantVpt,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.vari_planetary_transit WHERE source_id > ${cur} AND num_in_transit >= 4 ORDER BY source_id ASC`,
+            'vari_planetary_transit'
+          ),
+          queryPaged(
+            'nssValidated',
+            wantNssVal,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.nss_two_body_orbit WHERE source_id > ${cur} AND nss_solution_type = 'OrbitalTargetedSearchValidated' ORDER BY source_id ASC`,
+            'nss_validated_planets'
+          ),
+          queryPaged(
+            'nssSearch',
+            wantNssSearch,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.nss_two_body_orbit WHERE source_id > ${cur} AND ((nss_solution_type IN ('OrbitalTargetedSearch', 'OrbitalAlternativeValidated')) OR (nss_solution_type = 'AstroSpectroSB1' AND semi_amplitude_primary BETWEEN 0.3 AND 9.0 AND period BETWEEN 15 AND 1200)) ORDER BY source_id ASC`,
+            'nss_substellar_orbits'
+          ),
+          queryPaged(
+            'nssCompact',
+            wantNssCompact,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.nss_two_body_orbit WHERE source_id > ${cur} AND semi_amplitude_primary > 75 AND period BETWEEN 2 AND 800 ORDER BY source_id ASC`,
+            'nss_compact_candidates'
+          ),
+          queryPaged(
+            'eb',
+            wantEb,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.vari_eclipsing_binary WHERE source_id > ${cur} AND frequency BETWEEN 0.2 AND 3.0 ORDER BY source_id ASC`,
+            'vari_eclipsing_binary'
+          ),
+          queryPaged(
+            'rr',
+            wantRr,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.vari_rrlyrae WHERE source_id > ${cur} ORDER BY source_id ASC`,
+            'vari_rrlyrae'
+          ),
+          queryPaged(
+            'rotMod',
+            wantRotMod,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.vari_rotation_modulation WHERE source_id > ${cur} AND best_rotation_period BETWEEN 1.2 AND 25 ORDER BY source_id ASC`,
+            'vari_rotation_modulation'
+          ),
+          queryPaged(
+            'ordBin',
+            wantOrdBin,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.nss_two_body_orbit WHERE source_id > ${cur} AND nss_solution_type = 'SB1' AND semi_amplitude_primary BETWEEN 20 AND 65 AND period BETWEEN 5 AND 120 ORDER BY source_id ASC`,
+            'ordinary_nss_binaries'
+          ),
+          queryPaged(
+            'quiet',
+            wantQuiet,
+            (topN, cur) =>
+              `SELECT TOP ${topN} source_id FROM gaiadr3.gaia_source WHERE source_id > ${cur} AND has_epoch_photometry = 'true' AND phot_variable_flag = 'NOT_AVAILABLE' AND ruwe < 1.15 AND phot_g_mean_mag BETWEEN 10.5 AND 15.5 ORDER BY source_id ASC`,
+            'quiet_controls_gaps'
+          ),
+        ]);
+
+        if (this.seedProgress.stopRequested) break;
+
+        const usedInWave = new Set<string>();
+        const dedupeWave = (ids: string[]) => {
+          const out: string[] = [];
+          for (const id of ids) {
+            if (usedInWave.has(id) || existingIds.has(id)) continue;
+            usedInWave.add(id);
+            out.push(id);
+          }
+          return out;
+        };
+
+        const coreWave = wave === 1
+          ? coreBenchmarks.filter((b) => !existingIds.has(b.sourceId)).map((b) => b.sourceId)
+          : [];
+        for (const id of coreWave) usedInWave.add(id);
+
+        const vptIdSet = new Set(dedupeWave(vptPicked));
+        const nssValIdSet = new Set(dedupeWave(nssValPicked));
+        const nssSearchIdSet = new Set(dedupeWave(nssSearchPicked));
+        const nssCompactIdSet = new Set(dedupeWave(nssCompactPicked));
+
+        // Top up wave positives with NASA confirmed planet hosts (already sorted by source_id for CDN clustering)
+        const currentPosInWave =
+          coreWave.length + vptIdSet.size + nssValIdSet.size + nssSearchIdSet.size + nssCompactIdSet.size;
+        const needNasa = Math.max(wave === 1 ? 6 : 0, wavePosTarget - currentPosInWave);
+        const nasaPickedIds: string[] = [];
+        while (nasaCursorIdx < nasaSorted.length && nasaPickedIds.length < needNasa) {
+          const item = nasaSorted[nasaCursorIdx++];
+          if (usedInWave.has(item.sourceId) || existingIds.has(item.sourceId)) continue;
+          usedInWave.add(item.sourceId);
+          nasaPickedIds.push(item.sourceId);
+        }
+
+        const ebIdSet = new Set(dedupeWave(ebPicked));
+        const rrIdSet = new Set(dedupeWave(rrPicked));
+        const rotModIdSet = new Set(dedupeWave(rotModPicked));
+        const ordBinIdSet = new Set(dedupeWave(ordBinPicked));
+        const quietIdSet = new Set(dedupeWave(quietPicked));
+
+        const allWaveIds = [
+          ...coreWave,
+          ...nasaPickedIds,
+          ...Array.from(vptIdSet),
+          ...Array.from(nssValIdSet),
+          ...Array.from(nssSearchIdSet),
+          ...Array.from(nssCompactIdSet),
+          ...Array.from(ebIdSet),
+          ...Array.from(rrIdSet),
+          ...Array.from(rotModIdSet),
+          ...Array.from(ordBinIdSet),
+          ...Array.from(quietIdSet),
+        ];
+
+        if (allWaveIds.length === 0) {
+          emptyWaveStreak++;
+          if (emptyWaveStreak >= 2) break;
+          continue;
+        }
+        emptyWaveStreak = 0;
+
+        this.seedProgress.phase = 'hydrating_metadata';
+        this.seedProgress.detail = `Wave ${wave}: fetching Gaia DR3 astrometry & NSS orbits for ${allWaveIds.length} stars (${totalAdded.toLocaleString()}/${targetTotal.toLocaleString()} stored)...`;
+
+        const hydratedStars: GaiaStarRecord[] = [];
+        const lookupChunkSize = 60;
+        const chunkPromises: Array<Promise<GaiaStarRecord[]>> = [];
+        for (let i = 0; i < allWaveIds.length; i += lookupChunkSize) {
+          const slice = allWaveIds.slice(i, i + lookupChunkSize);
+          chunkPromises.push(
+            fetchStarsBySourceIds(slice, 'gaiadr3').catch((err) =>
+              noteSeedError(`wave ${wave} lookup`, err)
+            )
+          );
+        }
+        const chunkResults = await Promise.all(chunkPromises);
+        for (const batch of chunkResults) hydratedStars.push(...batch);
+
+        if (this.seedProgress.stopRequested) break;
+
+        interface SeedTask {
+          star: GaiaStarRecord;
+          label: 'planet_or_exotic' | 'false_positive_or_quiet';
+          subCategory: string;
+          provenance: string;
+          orbitBased: boolean;
+          bucket:
+            | 'confirmedPlanets'
+            | 'compactBinaries'
+            | 'eclipsingBinaries'
+            | 'variableDecoys'
+            | 'ordinaryBinaries'
+            | 'quietControls';
+        }
+
+        const tasks: SeedTask[] = [];
+        const seenWave = new Set<string>();
+
+        for (const star of hydratedStars) {
+          if (seenWave.has(star.sourceId) || existingIds.has(star.sourceId)) continue;
+          const core = coreById.get(star.sourceId);
+          if (core) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'planet_or_exotic',
+              subCategory: core.subCategory,
+              provenance: core.provenance,
+              orbitBased: core.subCategory === 'compact_binary_bh' || core.subCategory === 'rv_astrometric_planet',
+              bucket: core.bucket,
             });
+            continue;
+          }
+
+          const nasaMeta = nasaMetaById.get(star.sourceId);
+          if (nasaMeta && (star.hasEpochPhotometry || star.nssOrbit !== null)) {
+            seenWave.add(star.sourceId);
+            const isRv = !nasaMeta.discoveryMethod.toLowerCase().includes('transit');
+            tasks.push({
+              star,
+              label: 'planet_or_exotic',
+              subCategory: isRv ? 'rv_astrometric_planet' : 'confirmed_transiting_planet',
+              provenance: `NASA Confirmed (${nasaMeta.planetName})`,
+              orbitBased: isRv || (!star.hasEpochPhotometry && star.nssOrbit !== null),
+              bucket: 'confirmedPlanets',
+            });
+            continue;
+          }
+
+          if (vptIdSet.has(star.sourceId)) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'planet_or_exotic',
+              subCategory: 'gaia_vari_planetary_transit',
+              provenance: 'Gaia DR3 vari_planetary_transit',
+              orbitBased: false,
+              bucket: 'confirmedPlanets',
+            });
+            continue;
+          }
+
+          if (nssValIdSet.has(star.sourceId) && star.nssOrbit !== null) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'planet_or_exotic',
+              subCategory: 'rv_astrometric_planet',
+              provenance: 'Gaia DR3 OrbitalTargetedSearchValidated',
+              orbitBased: true,
+              bucket: 'confirmedPlanets',
+            });
+            continue;
+          }
+
+          if (nssSearchIdSet.has(star.sourceId) && star.nssOrbit !== null) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'planet_or_exotic',
+              subCategory: 'rv_astrometric_planet',
+              provenance: `Gaia DR3 ${star.nssOrbit.nssSolutionType}`,
+              orbitBased: true,
+              bucket: 'confirmedPlanets',
+            });
+            continue;
+          }
+
+          if (nssCompactIdSet.has(star.sourceId) && star.nssOrbit !== null) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'planet_or_exotic',
+              subCategory: 'compact_binary_candidate',
+              provenance: 'Gaia DR3 High-Amplitude NSS Dark Companion',
+              orbitBased: true,
+              bucket: 'compactBinaries',
+            });
+            continue;
+          }
+
+          if (ebIdSet.has(star.sourceId)) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'false_positive_or_quiet',
+              subCategory: 'eclipsing_binary',
+              provenance: 'Gaia DR3 vari_eclipsing_binary',
+              orbitBased: false,
+              bucket: 'eclipsingBinaries',
+            });
+            continue;
+          }
+
+          if (rrIdSet.has(star.sourceId)) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'false_positive_or_quiet',
+              subCategory: 'variable_decoy_rr_lyrae',
+              provenance: 'Gaia DR3 Variable Decoy (RR Lyrae)',
+              orbitBased: false,
+              bucket: 'variableDecoys',
+            });
+            continue;
+          }
+
+          if (rotModIdSet.has(star.sourceId)) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'false_positive_or_quiet',
+              subCategory: 'variable_decoy_rotmod',
+              provenance: 'Gaia DR3 Starspot Rotator (vari_rotation_modulation)',
+              orbitBased: false,
+              bucket: 'variableDecoys',
+            });
+            continue;
+          }
+
+          if (ordBinIdSet.has(star.sourceId) && star.nssOrbit !== null) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'false_positive_or_quiet',
+              subCategory: 'ordinary_nss_binary',
+              provenance: 'Gaia DR3 Ordinary SB1 Binary (nss_two_body_orbit)',
+              orbitBased: true,
+              bucket: 'ordinaryBinaries',
+            });
+            continue;
+          }
+
+          if (quietIdSet.has(star.sourceId)) {
+            seenWave.add(star.sourceId);
+            tasks.push({
+              star,
+              label: 'false_positive_or_quiet',
+              subCategory: 'quiet_control_star',
+              provenance: 'Gaia DR3 Quiet Control (GAPS Constant Star)',
+              orbitBased: false,
+              bucket: 'quietControls',
+            });
+          }
+        }
+
+        if (tasks.length === 0) continue;
+
+        this.seedProgress.phase = 'downloading_photometry';
+        this.seedProgress.completedShards = 0;
+        this.seedProgress.totalShards = 0;
+        this.seedProgress.matchedStars = 0;
+
+        // Hydrate light curves in RAM ONLY (persistToStarCache: false -> 0 bytes written to gaia_stars!)
+        const lcStars = tasks
+          .filter((t) => !t.orbitBased && t.star.hasEpochPhotometry)
+          .map((t) => t.star);
+
+        if (lcStars.length > 0) {
+          this.seedProgress.detail = `Wave ${wave}: streaming Gaia DR3 light curves in memory for ${lcStars.length} stars...`;
+          await prefetchDataLinkBatch(lcStars, {
+            fetchPhotometry: true,
+            fetchSpectra: false,
+            persistToStarCache: false,
+            onProgress: (info) => {
+              this.seedProgress.completedShards = info.completedShards;
+              this.seedProgress.totalShards = info.totalShards;
+              this.seedProgress.matchedStars = info.matchedStars;
+              this.seedProgress.detail = `Wave ${wave}: ESA CDN77 shards ${info.completedShards}/${info.totalShards} (${info.matchedStars}/${info.totalStars} curves) · ${totalAdded.toLocaleString()}/${targetTotal.toLocaleString()} stored`;
+            },
+          });
+        }
+
+        if (this.seedProgress.stopRequested) break;
+
+        this.seedProgress.phase = 'extracting_features';
+        for (let i = 0; i < tasks.length; i++) {
+          if (this.seedProgress.stopRequested || totalAdded >= targetTotal) break;
+          const task = tasks[i];
+          try {
+            const enriched = task.orbitBased
+              ? task.star
+              : await enrichStarWithDataLink(task.star, {
+                  fetchPhotometry: task.star.hasEpochPhotometry,
+                  fetchSpectra: false,
+                  fetchCompanions: false,
+                  persistToStarCache: false,
+                });
+
             if (!task.orbitBased && enriched.epochPhotometry.length < 12) {
-              skippedNoLightCurve++;
+              totalSkippedNoLc++;
+              this.seedProgress.skippedNoLightCurve = totalSkippedNoLc;
               deleteSeededMlTrainingSample(task.star.sourceId);
               continue;
             }
-            // Yield event loop so Express & /api/ml/seed-status remain responsive between CPU-bound BLS runs
+
+            // Yield event loop cleanly so API polling & UI remain responsive
             await new Promise<void>((resolve) => setImmediate(resolve));
             const dsp = runMultiModalDsp(enriched, dspParams);
+            // Store ONLY the compact ~250-byte 24-dim ML feature vector; drop raw light curve from RAM immediately
             upsertMlTrainingSample({
               sourceId: task.star.sourceId,
               label: task.label,
@@ -1104,33 +1360,63 @@ class ScanOrchestrator extends EventEmitter {
               provenance: task.provenance,
               features: dsp.featureVector,
             });
-            added++;
-            if (enriched.epochPhotometry.length >= 12) withLightCurve++;
-            if (task.label === 'planet_or_exotic') positives++;
-            else negatives++;
+            enriched.epochPhotometry = [];
+            existingIds.add(task.star.sourceId);
+
+            totalAdded++;
+            if (task.label === 'planet_or_exotic') totalPositives++;
+            else totalNegatives++;
+            if (!task.orbitBased) totalWithLightCurve++;
             breakdown[task.bucket]++;
+
+            this.seedProgress.totalAdded = totalAdded;
+            this.seedProgress.positiveAdded = totalPositives;
+            this.seedProgress.negativeAdded = totalNegatives;
           } catch {
-            // Skip individual transient error without aborting batch
+            // Skip individual transient error cleanly
           } finally {
             this.seedProgress.processedStars++;
-            this.seedProgress.detail = `Extracting DSP features: ${this.seedProgress.processedStars}/${tasks.length} stars...`;
+            this.seedProgress.detail = `Wave ${wave}: extracted ${totalAdded.toLocaleString()}/${targetTotal.toLocaleString()} stars (+${totalPositives.toLocaleString()} / -${totalNegatives.toLocaleString()})`;
           }
         }
-      };
+      }
 
-      await worker();
+      if (totalAdded === 0 && !this.seedProgress.stopRequested) {
+        const tapError = getLastTapError();
+        if (tapError) seedErrors.push(`star lookup: ${tapError.slice(0, 160)}`);
+        const errMsg =
+          seedErrors.length > 0
+            ? `ESA Gaia Archive returned no new training stars. Errors: ${seedErrors.slice(0, 3).join(' | ')}`
+            : 'No new unseen training stars found in this range.';
+        this.seedProgress.lastError = errMsg;
+        return null;
+      }
 
-      return {
-        addedCount: added,
-        positiveCount: positives,
-        negativeCount: negatives,
-        withLightCurveCount: withLightCurve,
-        skippedNoLightCurveCount: skippedNoLightCurve,
+      const summary = {
+        addedCount: totalAdded,
+        positiveCount: totalPositives,
+        negativeCount: totalNegatives,
+        withLightCurveCount: totalWithLightCurve,
+        skippedNoLightCurveCount: totalSkippedNoLc,
         clearedCount,
+        stoppedEarly: this.seedProgress.stopRequested,
         breakdown,
       };
+      this.seedProgress.lastSummary = summary;
+      this.seedProgress.detail = this.seedProgress.stopRequested
+        ? `Harvest stopped cleanly after ${totalAdded.toLocaleString()} stars saved to SQLite.`
+        : `Completed harvest of ${totalAdded.toLocaleString()} real Gaia DR3 stars (+${totalPositives.toLocaleString()} / -${totalNegatives.toLocaleString()}).`;
+      return summary;
+    } catch (err) {
+      this.seedProgress.lastError = err instanceof Error ? err.message : String(err);
+      return null;
     } finally {
+      this.seedProgress.elapsedSec =
+        this.seedProgress.startedAtMs > 0
+          ? Number(((Date.now() - this.seedProgress.startedAtMs) / 1000).toFixed(1))
+          : 0;
       this.seedProgress.active = false;
+      this.seedProgress.stopRequested = false;
       this.seedProgress.phase = 'idle';
     }
   }
