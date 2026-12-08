@@ -137,7 +137,11 @@ export const api = {
       models: MlModelRecord[];
     }>('/api/ml/status'),
 
-  seedMlDataset: (mode: 'standard' | 'expanded' = 'expanded') =>
+  seedMlDataset: (options?: {
+    mode?: 'standard' | 'expanded' | 'deep' | 'custom';
+    targetCount?: number;
+    replaceSeeded?: boolean;
+  }) =>
     requestJson<{
       summary: {
         addedCount: number;
@@ -145,18 +149,20 @@ export const api = {
         negativeCount: number;
         withLightCurveCount?: number;
         skippedNoLightCurveCount?: number;
+        clearedCount?: number;
         breakdown: {
           confirmedPlanets: number;
           compactBinaries: number;
           eclipsingBinaries: number;
           variableDecoys: number;
+          ordinaryBinaries?: number;
           quietControls: number;
         };
       };
       samples: MlTrainingSampleRecord[];
     }>('/api/ml/seed-dataset', {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(options ?? { mode: 'expanded' }),
     }),
 
   addMlSample: (candidateId: number, label: 'planet_or_exotic' | 'false_positive_or_quiet') =>
@@ -171,6 +177,8 @@ export const api = {
     learningRate: number;
     ensembleSize?: number;
     dropoutRate?: number;
+    maxTrainingSamples?: number | null;
+    continueFromActiveModel?: boolean;
   }) =>
     requestJson<{ model: MlModelRecord; rescoredCount: number; models: MlModelRecord[] }>(
       '/api/ml/train',

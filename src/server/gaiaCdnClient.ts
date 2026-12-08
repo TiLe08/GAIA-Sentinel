@@ -323,9 +323,9 @@ export async function fetchProductsFromEsaCdn(
     }
   }
 
-  // Scan up to 2 shards in parallel for brisk, polite CDN throughput
+  // Scan up to 4 static CDN77 shards in parallel for fast bulk harvesting
   const entries = Array.from(shardGroups.entries());
-  const concurrency = 2;
+  const concurrency = 4;
   let cursor = 0;
 
   const worker = async () => {

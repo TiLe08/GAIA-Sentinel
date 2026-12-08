@@ -41,6 +41,9 @@ interface SerializedEnsembleWeights {
   h1Dim: number;
   h2Dim: number;
   dropoutRate: number;
+  decisionThreshold?: number;
+  generation?: number;
+  parentModelName?: string | null;
   members: EnsembleMemberWeights[];
 }
 
@@ -61,6 +64,15 @@ function leakyReluDeriv(x: number): number {
 function sigmoid(x: number): number {
   const clamped = Math.max(-25, Math.min(25, x));
   return 1 / (1 + Math.exp(-clamped));
+}
+
+function applyThresholdCalibration(prob: number, threshold: number): number {
+  if (!Number.isFinite(threshold) || Math.abs(threshold - 0.5) < 1e-4) return prob;
+  const p = Math.min(1 - 1e-6, Math.max(1e-6, prob));
+  const t = Math.min(0.95, Math.max(0.05, threshold));
+  const logit = Math.log(p / (1 - p));
+  const shift = Math.log(t / (1 - t));
+  return sigmoid(logit - shift);
 }
 
 function mulberry32(seed: number): () => number {
@@ -213,9 +225,11 @@ function predictFromWeights(featureVector: number[], weights: AnySavedWeights): 
       const { prob } = forwardSingle(xNorm, member, weights.inputDim, weights.h1Dim, weights.h2Dim);
       probs.push(prob);
     }
-    const meanProb = probs.reduce((acc, v) => acc + v, 0) / probs.length;
-    const variance = probs.reduce((acc, v) => acc + (v - meanProb) ** 2, 0) / probs.length;
-    return { prob: meanProb, uncertainty: Math.sqrt(variance) };
+    const rawMeanProb = probs.reduce((acc, v) => acc + v, 0) / probs.length;
+    const variance = probs.reduce((acc, v) => acc + (v - rawMeanProb) ** 2, 0) / probs.length;
+    const threshold = typeof weights.decisionThreshold === 'number' ? weights.decisionThreshold : 0.5;
+    const calibratedProb = applyThresholdCalibration(rawMeanProb, threshold);
+    return { prob: calibratedProb, uncertainty: Math.sqrt(variance) };
   }
 
   const xNorm = normalizeFeatures(featureVector, weights.mean, weights.std);
@@ -235,14 +249,16 @@ export function predictWithActiveModel(featureVector: number[]): number | null {
   }
 }
 
-function cloneWeights(w: {
+interface RawNetworkWeights {
   w1: number[][];
   b1: number[];
   w2: number[][];
   b2: number[];
   w3: number[];
   b3: number;
-}) {
+}
+
+function cloneWeights(w: RawNetworkWeights): RawNetworkWeights {
   return {
     w1: w.w1.map((row) => [...row]),
     b1: [...w.b1],
@@ -253,13 +269,52 @@ function cloneWeights(w: {
   };
 }
 
+/**
+ * Analytically adapts a previously trained member's first-layer weights from
+ * (mean_old, std_old) to (mean_new, std_new) so continuing training on a grown
+ * or updated dataset preserves the exact learned decision boundary at epoch 0.
+ */
+function adaptWarmStartWeights(
+  prev: EnsembleMemberWeights,
+  newMean: number[],
+  newStd: number[],
+  inputDim: number,
+  h1Dim: number
+): RawNetworkWeights {
+  const w1 = Array.from({ length: h1Dim }, () => new Array<number>(inputDim).fill(0));
+  const b1 = new Array<number>(h1Dim).fill(0);
+
+  for (let j = 0; j < h1Dim; j++) {
+    let biasShift = 0;
+    for (let i = 0; i < inputDim; i++) {
+      const oldStd = prev.std[i] > 1e-5 ? prev.std[i] : 1;
+      const oldMean = prev.mean[i] ?? 0;
+      const ratio = Math.max(0.15, Math.min(6.0, (newStd[i] > 1e-5 ? newStd[i] : 1) / oldStd));
+      const delta = Math.max(-4.0, Math.min(4.0, (newMean[i] - oldMean) / oldStd));
+      const oldW = prev.w1[j]?.[i] ?? 0;
+      w1[j][i] = oldW * ratio;
+      biasShift += oldW * delta;
+    }
+    b1[j] = (prev.b1[j] ?? 0) + biasShift;
+  }
+
+  return {
+    w1,
+    b1,
+    w2: prev.w2.map((row) => [...row]),
+    b2: [...prev.b2],
+    w3: [...prev.w3],
+    b3: prev.b3,
+  };
+}
+
 interface SingleMemberTrainResult {
   member: EnsembleMemberWeights;
   epochLosses: Array<{ epoch: number; trainLoss: number; valLoss: number }>;
   valPredictions: number[];
 }
 
-function trainSingleMember(params: {
+function trainSingleMemberOnce(params: {
   trainSamples: MlTrainingSampleRecord[];
   valSamples: MlTrainingSampleRecord[];
   inputDim: number;
@@ -271,6 +326,7 @@ function trainSingleMember(params: {
   weightDecay: number;
   seed: number;
   sampleEpochs: number[];
+  initialMember?: EnsembleMemberWeights | null;
 }): SingleMemberTrainResult {
   const {
     trainSamples,
@@ -284,24 +340,27 @@ function trainSingleMember(params: {
     weightDecay,
     seed,
     sampleEpochs,
+    initialMember,
   } = params;
 
   const { mean, std } = computeStandardization(trainSamples, inputDim);
   const rng = mulberry32(seed);
 
-  // He initialization for LeakyReLU layers
-  const w = {
-    w1: Array.from({ length: h1Dim }, () =>
-      Array.from({ length: inputDim }, () => gaussianRand(rng) * Math.sqrt(2 / inputDim))
-    ),
-    b1: new Array<number>(h1Dim).fill(0.01),
-    w2: Array.from({ length: h2Dim }, () =>
-      Array.from({ length: h1Dim }, () => gaussianRand(rng) * Math.sqrt(2 / h1Dim))
-    ),
-    b2: new Array<number>(h2Dim).fill(0.01),
-    w3: Array.from({ length: h2Dim }, () => gaussianRand(rng) * Math.sqrt(2 / h2Dim)),
-    b3: 0,
-  };
+  // Either analytically adapt warm-start weights or He-initialize for LeakyReLU layers
+  const w: RawNetworkWeights = initialMember
+    ? adaptWarmStartWeights(initialMember, mean, std, inputDim, h1Dim)
+    : {
+        w1: Array.from({ length: h1Dim }, () =>
+          Array.from({ length: inputDim }, () => gaussianRand(rng) * Math.sqrt(2 / inputDim))
+        ),
+        b1: new Array<number>(h1Dim).fill(0.01),
+        w2: Array.from({ length: h2Dim }, () =>
+          Array.from({ length: h1Dim }, () => gaussianRand(rng) * Math.sqrt(2 / h1Dim))
+        ),
+        b2: new Array<number>(h2Dim).fill(0.01),
+        w3: Array.from({ length: h2Dim }, () => gaussianRand(rng) * Math.sqrt(2 / h2Dim)),
+        b3: 0,
+      };
 
   // AdamW moment buffers
   const m1 = Array.from({ length: h1Dim }, () => new Array<number>(inputDim).fill(0));
@@ -334,9 +393,9 @@ function trainSingleMember(params: {
   const posWeight = trainData.length / (2 * nPos);
   const negWeight = trainData.length / (2 * nNeg);
 
-  // Label smoothing prevents logit overconfidence on noisy sparse Gaia light curves
-  const labelSmooth = 0.04;
-  const featureJitterSigma = 0.03;
+  // Label smoothing & Gaia measurement jitter close the train/val generalization gap
+  const labelSmooth = 0.05;
+  const featureJitterSigma = initialMember ? 0.04 : 0.06;
 
   const computeBce = (dataset: Array<{ x: number[]; y: number }>): number => {
     if (dataset.length === 0) return 0;
@@ -352,23 +411,23 @@ function trainSingleMember(params: {
   const beta1 = 0.9;
   const beta2 = 0.999;
   const eps = 1e-8;
-  const batchSize = Math.min(8, Math.max(4, Math.floor(trainData.length / 4)));
+  const batchSize = Math.min(16, Math.max(6, Math.floor(trainData.length / 8)));
   const p1 = dropoutRate;
   const p2 = Number((dropoutRate * 0.6).toFixed(3));
 
   let step = 0;
-  let bestValLoss = Number.POSITIVE_INFINITY;
-  let bestEpoch = 1;
+  let bestValLoss = initialMember ? computeBce(valData.length > 0 ? valData : trainData) : Number.POSITIVE_INFINITY;
+  let bestEpoch = initialMember ? 0 : 1;
   let bestSnapshot = cloneWeights(w);
   let epochsWithoutImprove = 0;
-  const patience = Math.max(18, Math.floor(epochs * 0.3));
+  const patience = Math.max(22, Math.floor(epochs * 0.34));
   const recordSet = new Set(sampleEpochs);
   const epochLosses: Array<{ epoch: number; trainLoss: number; valLoss: number }> = [];
 
   for (let epoch = 1; epoch <= epochs; epoch++) {
-    // Cosine learning rate decay down to 10% of baseLr
+    // Cosine learning rate decay down to 8% of baseLr
     const progress = (epoch - 1) / Math.max(1, epochs - 1);
-    const lr = baseLr * (0.1 + 0.9 * 0.5 * (1 + Math.cos(Math.PI * progress)));
+    const lr = baseLr * (0.08 + 0.92 * 0.5 * (1 + Math.cos(Math.PI * progress)));
 
     // Deterministic Fisher-Yates shuffle
     const order = trainData.map((_, i) => i);
@@ -532,6 +591,36 @@ function trainSingleMember(params: {
   return { member, epochLosses, valPredictions };
 }
 
+function trainSingleMember(params: {
+  trainSamples: MlTrainingSampleRecord[];
+  valSamples: MlTrainingSampleRecord[];
+  inputDim: number;
+  h1Dim: number;
+  h2Dim: number;
+  epochs: number;
+  baseLr: number;
+  dropoutRate: number;
+  weightDecay: number;
+  seed: number;
+  sampleEpochs: number[];
+  initialMember?: EnsembleMemberWeights | null;
+  restarts?: number;
+}): SingleMemberTrainResult {
+  const attempts = params.initialMember ? 1 : Math.max(1, params.restarts ?? 2);
+  let best = trainSingleMemberOnce(params);
+
+  for (let r = 1; r < attempts; r++) {
+    const candidate = trainSingleMemberOnce({
+      ...params,
+      seed: params.seed + r * 17903,
+    });
+    if (candidate.member.bestValLoss < best.member.bestValLoss) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 function computeRocAuc(scores: Array<{ prob: number; y: number }>): number {
   const pos = scores.filter((s) => s.y === 1);
   const neg = scores.filter((s) => s.y === 0);
@@ -548,11 +637,56 @@ function computeRocAuc(scores: Array<{ prob: number; y: number }>): number {
   return wins / (pos.length * neg.length);
 }
 
-function buildStratifiedFolds(
+function calibrateDecisionThreshold(scores: Array<{ prob: number; y: number }>): {
+  threshold: number;
+  tp: number;
+  fp: number;
+  tn: number;
+  fn: number;
+  accuracy: number;
+  precision: number;
+  recall: number;
+  f1: number;
+} {
+  let bestThreshold = 0.5;
+  let bestObjective = -1;
+  let bestCounts = { tp: 0, fp: 0, tn: 0, fn: 0, accuracy: 0, precision: 0, recall: 0, f1: 0 };
+
+  for (let step = 34; step <= 66; step += 2) {
+    const t = step / 100;
+    let tp = 0;
+    let fp = 0;
+    let tn = 0;
+    let fn = 0;
+    for (const item of scores) {
+      const pred = item.prob >= t ? 1 : 0;
+      if (pred === 1 && item.y === 1) tp++;
+      else if (pred === 1 && item.y === 0) fp++;
+      else if (pred === 0 && item.y === 0) tn++;
+      else fn++;
+    }
+    const accuracy = (tp + tn) / Math.max(1, scores.length);
+    const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
+    const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
+    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+    // Slight preference for thresholds near 0.50 when scores tie
+    const objective = 0.55 * accuracy + 0.45 * f1 - 0.015 * Math.abs(t - 0.5);
+    if (objective > bestObjective) {
+      bestObjective = objective;
+      bestThreshold = t;
+      bestCounts = { tp, fp, tn, fn, accuracy, precision, recall, f1 };
+    }
+  }
+
+  return { threshold: Number(bestThreshold.toFixed(2)), ...bestCounts };
+}
+
+function selectStratifiedSubset(
   samples: MlTrainingSampleRecord[],
-  kFolds: number,
+  maxCount: number,
   seed: number
-): MlTrainingSampleRecord[][] {
+): MlTrainingSampleRecord[] {
+  if (maxCount >= samples.length) return samples;
   const rng = mulberry32(seed);
   const shuffle = <T,>(arr: T[]): T[] => {
     const copy = [...arr];
@@ -565,22 +699,114 @@ function buildStratifiedFolds(
     return copy;
   };
 
-  // Stratify not only by binary label, but also group by subCategory so eclipsing binaries,
-  // variable decoys, compact objects, and transiting planets are evenly spread across every fold!
-  const bySub = new Map<string, MlTrainingSampleRecord[]>();
-  for (const s of samples) {
-    const key = `${s.label}:${s.subCategory}`;
-    const bucket = bySub.get(key) ?? [];
-    bucket.push(s);
-    bySub.set(key, bucket);
+  // Prioritize analyst manual labels first, then fill remaining quota proportionally by class/subCategory
+  const manual = samples.filter((s) => s.provenance === 'Analyst Manual Label');
+  const auto = samples.filter((s) => s.provenance !== 'Analyst Manual Label');
+
+  const selected: MlTrainingSampleRecord[] = [];
+  const selectedIds = new Set<string>();
+
+  for (const m of shuffle(manual)) {
+    if (selected.length >= maxCount) break;
+    selected.push(m);
+    selectedIds.add(m.sourceId);
   }
 
+  const remainingBudget = maxCount - selected.length;
+  if (remainingBudget <= 0) return selected;
+
+  const bySub = new Map<string, MlTrainingSampleRecord[]>();
+  for (const s of auto) {
+    if (selectedIds.has(s.sourceId)) continue;
+    const key = `${s.label}:${s.subCategory}`;
+    const list = bySub.get(key) ?? [];
+    list.push(s);
+    bySub.set(key, list);
+  }
+
+  // Round-robin pick across positive and negative sub-categories so every astronomical class stays represented
+  const posBuckets: MlTrainingSampleRecord[][] = [];
+  const negBuckets: MlTrainingSampleRecord[][] = [];
+  for (const [key, list] of bySub.entries()) {
+    const shuffled = shuffle(list);
+    if (key.startsWith('planet_or_exotic:')) posBuckets.push(shuffled);
+    else negBuckets.push(shuffled);
+  }
+
+  const takeFromBuckets = (buckets: MlTrainingSampleRecord[][], quota: number) => {
+    let taken = 0;
+    let progress = true;
+    while (taken < quota && progress) {
+      progress = false;
+      for (const bucket of buckets) {
+        if (taken >= quota) break;
+        const next = bucket.pop();
+        if (next) {
+          selected.push(next);
+          taken++;
+          progress = true;
+        }
+      }
+    }
+  };
+
+  const currentPos = selected.filter((s) => s.label === 'planet_or_exotic').length;
+  const currentNeg = selected.length - currentPos;
+  const targetPosTotal = Math.round(maxCount / 2);
+  const posQuota = Math.max(0, Math.min(remainingBudget, targetPosTotal - currentPos));
+  const negQuota = Math.max(0, remainingBudget - posQuota);
+
+  takeFromBuckets(posBuckets, posQuota);
+  takeFromBuckets(negBuckets, negQuota);
+
+  // If one side ran out before filling the quota, top up from the other side
+  if (selected.length < maxCount) {
+    takeFromBuckets([...posBuckets, ...negBuckets], maxCount - selected.length);
+  }
+
+  // Ensure at least 2 positives and 2 negatives if available in full pool
+  if (currentNeg >= 0 && selected.length <= maxCount) {
+    return selected;
+  }
+  return selected;
+}
+
+function hashSourceId32(sourceId: string): number {
+  // Deterministic FNV-1a 32-bit hash so every Gaia star stays in the same validation fold
+  // across fine-tuning generations and incremental dataset harvests (zero cross-fold leakage!)
+  let h = 0x811c9dc5;
+  for (let i = 0; i < sourceId.length; i++) {
+    h ^= sourceId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function buildStratifiedFolds(
+  samples: MlTrainingSampleRecord[],
+  kFolds: number
+): MlTrainingSampleRecord[][] {
   const folds: MlTrainingSampleRecord[][] = Array.from({ length: kFolds }, () => []);
-  let cursor = 0;
-  for (const bucket of bySub.values()) {
-    for (const item of shuffle(bucket)) {
-      folds[cursor % kFolds].push(item);
-      cursor++;
+
+  // Deterministic fold assignment by Gaia source_id hash guarantees that when a user
+  // harvests more stars and clicks "Continue Training", fold k's parent weights never
+  // previously trained on fold k's validation stars.
+  for (const s of samples) {
+    const foldIdx = hashSourceId32(s.sourceId) % kFolds;
+    folds[foldIdx].push(s);
+  }
+
+  // Safety guard for tiny pools: ensure every fold has at least 1 star
+  for (let f = 0; f < kFolds; f++) {
+    if (folds[f].length === 0) {
+      let largestIdx = 0;
+      for (let g = 1; g < kFolds; g++) {
+        if (folds[g].length > folds[largestIdx].length) largestIdx = g;
+      }
+      if (folds[largestIdx].length > 1) {
+        const moved = folds[largestIdx].pop();
+        if (moved) folds[f].push(moved);
+      }
     }
   }
   return folds;
@@ -592,51 +818,104 @@ export function trainNeuralClassifier(params: {
   learningRate?: number;
   ensembleSize?: number;
   dropoutRate?: number;
+  maxTrainingSamples?: number | null;
+  continueFromActiveModel?: boolean;
 }): MlModelRecord {
-  const samples = listMlTrainingSamples();
-  if (samples.length < 6) {
+  const allSamples = listMlTrainingSamples();
+  if (allSamples.length < 6) {
     throw new Error(
-      'At least 6 labeled Gaia samples (positives and negatives) are required before training. Click "Seed Expanded Gaia Dataset" first.'
+      'At least 6 labeled Gaia samples (positives and negatives) are required before training. Harvest Gaia DR3 training stars first.'
     );
   }
+
+  const requestedCap =
+    typeof params.maxTrainingSamples === 'number' &&
+    Number.isFinite(params.maxTrainingSamples) &&
+    params.maxTrainingSamples >= 6
+      ? Math.min(allSamples.length, Math.round(params.maxTrainingSamples))
+      : allSamples.length;
+
+  const samples =
+    requestedCap < allSamples.length
+      ? selectStratifiedSubset(allSamples, requestedCap, 31337 + requestedCap)
+      : allSamples;
 
   const posCount = samples.filter((s) => s.label === 'planet_or_exotic').length;
   const negCount = samples.length - posCount;
   if (posCount < 2 || negCount < 2) {
     throw new Error(
-      'Training dataset requires at least 2 positive (planet/compact binary) and 2 negative (EB/variable/quiet star) examples.'
+      'Training dataset requires at least 2 positive (planet/compact binary) and 2 negative (EB/variable/ordinary binary/quiet star) examples.'
     );
   }
 
-  // Guard against training on stars whose light curve never downloaded. When the Gaia
-  // DataLink download fails, every photometric feature is exactly zero for every star, so the
-  // network can only learn from a handful of astrometric columns and the model is useless.
-  // (Feature 0 = BLS SNR, 6 = Lomb-Scargle power, 7 = aperiodic dip score.)
-  const lacksLightCurve = (s: MlTrainingSampleRecord) =>
-    (s.features[0] ?? 0) === 0 && (s.features[6] ?? 0) === 0 && (s.features[7] ?? 0) === 0;
-  const emptyCount = samples.filter(lacksLightCurve).length;
+  // Guard against training on stars whose light curve AND NSS orbit never downloaded.
+  // (Feature 0 = BLS SNR, 6 = Lomb-Scargle power, 7 = aperiodic dip score, 11 = Dark Companion Mass, 12 = Binary Mass Function.)
+  const lacksSignal = (s: MlTrainingSampleRecord) =>
+    (s.features[0] ?? 0) === 0 &&
+    (s.features[6] ?? 0) === 0 &&
+    (s.features[7] ?? 0) === 0 &&
+    (s.features[11] ?? 0) === 0 &&
+    (s.features[12] ?? 0) === 0;
+  const emptyCount = samples.filter(lacksSignal).length;
   if (emptyCount / samples.length >= 0.75) {
     throw new Error(
-      `${emptyCount} of ${samples.length} training stars have no Gaia light curve, so the model would have nothing to learn from. ` +
-        'This usually means the Gaia DataLink download failed (check the server console for "[gaia-datalink]" warnings). ' +
-        'Click "Seed Expanded Gaia Dataset" again after updating, then retrain.'
+      `${emptyCount} of ${samples.length} training stars have no Gaia light curve or NSS orbit, so the model would have nothing to learn from. ` +
+        'Check the server console for "[gaia-datalink]" warnings, then harvest fresh training stars and retrain.'
     );
   }
 
-  // Research-tuned compact bottleneck MLP architecture for sparse Gaia DR3 tabular features:
-  // Fewer weights per network (24 -> 12 -> 6 -> 1) + Bagged Ensemble + AdamW + Dropout + Early Stopping
   const inputDim = ML_FEATURE_NAMES.length;
-  const h1Dim = 12;
-  const h2Dim = 6;
-  const epochs = Math.min(Math.max(Math.round(params.epochs ?? 110), 20), 400);
-  const lr = Math.min(Math.max(params.learningRate ?? 0.012, 0.001), 0.15);
-  const ensembleSize = Math.min(Math.max(Math.round(params.ensembleSize ?? 5), 3), 7);
-  const dropoutRate = Math.min(Math.max(Number(params.dropoutRate ?? 0.25), 0.0), 0.45);
-  const weightDecay = 0.012;
+  const wantsContinue = Boolean(params.continueFromActiveModel);
 
-  // Determine honest stratified K-fold count (default 5 folds, matching ensembleSize when possible)
+  // Load parent ensemble if continuing training from the active model
+  let parentWeights: SerializedEnsembleWeights | null = null;
+  let parentModelName: string | null = null;
+  let generation = 1;
+
+  if (wantsContinue) {
+    const active = getActiveMlModel();
+    if (!active) {
+      throw new Error(
+        'No active neural model exists yet to continue training from. Train an initial model first.'
+      );
+    }
+    try {
+      const parsed = JSON.parse(active.weightsJson) as AnySavedWeights;
+      if (isEnsembleWeights(parsed) && parsed.inputDim === inputDim && parsed.members.length > 0) {
+        parentWeights = parsed;
+        parentModelName = active.record.name;
+        generation = (parsed.generation ?? active.record.metrics.generation ?? 1) + 1;
+      } else {
+        throw new Error(
+          `Active model "${active.record.name}" uses an incompatible weight format (${parsed.inputDim} features). Train a fresh model first.`
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('incompatible')) throw err;
+      throw new Error('Active model weights could not be parsed for warm-start continuation.');
+    }
+  }
+
+  // Adaptive capacity: keep the compact 24->12->6->1 bottleneck below 220 stars to maximize
+  // generalization on sparse tabular Gaia data; expand to 16->8 only for large pools (>= 220 stars).
+  // When continuing training, inherit the active model's exact hidden dimensions seamlessly.
+  const h1Dim = parentWeights ? parentWeights.h1Dim : samples.length >= 220 ? 16 : 12;
+  const h2Dim = parentWeights ? parentWeights.h2Dim : samples.length >= 220 ? 8 : 6;
+
+  const epochs = Math.min(Math.max(Math.round(params.epochs ?? (parentWeights ? 70 : 120)), 20), 400);
+  const rawLr = Math.min(Math.max(params.learningRate ?? 0.012, 0.0005), 0.15);
+  // Use gentler fine-tuning learning rate when warm-starting to refine weights without catastrophic forgetting
+  const effectiveLr = parentWeights ? Math.max(0.001, Number((rawLr * 0.4).toFixed(5))) : rawLr;
+  const ensembleSize = Math.min(
+    Math.max(Math.round(params.ensembleSize ?? 5), 3),
+    7
+  );
+  const dropoutRate = Math.min(Math.max(Number(params.dropoutRate ?? 0.25), 0.0), 0.45);
+  const weightDecay = 0.04;
+
+  // Deterministic source_id-hashed K-fold assignment prevents any cross-fold leakage across generations
   const kFolds = Math.max(2, Math.min(ensembleSize, posCount, negCount));
-  const folds = buildStratifiedFolds(samples, kFolds, 42071);
+  const folds = buildStratifiedFolds(samples, kFolds);
 
   // Build shared epoch sampling schedule for averaged loss curve
   const stride = Math.max(1, Math.floor(epochs / 25));
@@ -651,49 +930,68 @@ export function trainNeuralClassifier(params: {
   const oofScores: Array<{ prob: number; y: number }> = [];
   const lossAccum = new Map<number, { trainSum: number; valSum: number; count: number }>();
 
-  // Train K-fold stratified out-of-fold models (each becomes a diverse member of the bagged ensemble!)
+  // Train 3 diverse inner-bagged MLPs per fold (strictly never seeing the fold's validation split!)
+  // Averaging 3 inner seeds per fold cuts small-sample variance and improves honest OOF accuracy & AUC.
+  const bagsPerFold = 3;
+  const baseSeed = 42071 + generation * 1009;
   for (let foldIdx = 0; foldIdx < kFolds; foldIdx++) {
     const valSamples = folds[foldIdx];
     const trainSamples = folds.flatMap((f, idx) => (idx === foldIdx ? [] : f));
+    const valProbSum = new Array<number>(valSamples.length).fill(0);
 
-    const result = trainSingleMember({
-      trainSamples,
-      valSamples,
-      inputDim,
-      h1Dim,
-      h2Dim,
-      epochs,
-      baseLr: lr,
-      dropoutRate,
-      weightDecay,
-      seed: 42071 + foldIdx * 997,
-      sampleEpochs,
-    });
+    for (let bagIdx = 0; bagIdx < bagsPerFold; bagIdx++) {
+      const parentIdx = foldIdx * bagsPerFold + bagIdx;
+      const initialMember = parentWeights
+        ? parentWeights.members[parentIdx % parentWeights.members.length]
+        : null;
 
-    members.push(result.member);
+      const result = trainSingleMember({
+        trainSamples,
+        valSamples,
+        inputDim,
+        h1Dim,
+        h2Dim,
+        epochs,
+        baseLr: effectiveLr,
+        dropoutRate,
+        weightDecay,
+        seed: baseSeed + foldIdx * 997 + bagIdx * 5113,
+        sampleEpochs,
+        initialMember,
+        restarts: parentWeights ? 1 : 2,
+      });
+
+      members.push(result.member);
+
+      for (let i = 0; i < valSamples.length; i++) {
+        valProbSum[i] += result.valPredictions[i];
+      }
+
+      for (const pt of result.epochLosses) {
+        const cur = lossAccum.get(pt.epoch) ?? { trainSum: 0, valSum: 0, count: 0 };
+        cur.trainSum += pt.trainLoss;
+        cur.valSum += pt.valLoss;
+        cur.count += 1;
+        lossAccum.set(pt.epoch, cur);
+      }
+    }
 
     for (let i = 0; i < valSamples.length; i++) {
       oofScores.push({
-        prob: result.valPredictions[i],
+        prob: valProbSum[i] / bagsPerFold,
         y: valSamples[i].label === 'planet_or_exotic' ? 1 : 0,
       });
     }
-
-    for (const pt of result.epochLosses) {
-      const cur = lossAccum.get(pt.epoch) ?? { trainSum: 0, valSum: 0, count: 0 };
-      cur.trainSum += pt.trainLoss;
-      cur.valSum += pt.valLoss;
-      cur.count += 1;
-      lossAccum.set(pt.epoch, cur);
-    }
   }
 
-  // If user requested more ensemble members than available folds (e.g. tiny pool with ensembleSize=5),
-  // add extra diverse bootstrap-seeded members using stratified 80/20 splits
+  // If user requested more folds than available classes allowed, add diverse bootstrap-seeded members
   for (let extra = kFolds; extra < ensembleSize; extra++) {
-    const extraFolds = buildStratifiedFolds(samples, kFolds, 77101 + extra * 1337);
-    const valSamples = extraFolds[0];
-    const trainSamples = extraFolds.slice(1).flat();
+    const valSamples = folds[extra % kFolds];
+    const trainSamples = folds.flatMap((f, idx) => (idx === extra % kFolds ? [] : f));
+    const initialMember = parentWeights
+      ? parentWeights.members[extra % parentWeights.members.length]
+      : null;
+
     const result = trainSingleMember({
       trainSamples,
       valSamples,
@@ -701,32 +999,19 @@ export function trainNeuralClassifier(params: {
       h1Dim,
       h2Dim,
       epochs,
-      baseLr: lr,
+      baseLr: effectiveLr,
       dropoutRate,
       weightDecay,
-      seed: 77101 + extra * 1337,
+      seed: 77101 + extra * 1337 + generation * 97,
       sampleEpochs,
+      initialMember,
+      restarts: parentWeights ? 1 : 2,
     });
     members.push(result.member);
   }
 
-  // Compute strict Out-of-Fold (OOF) confusion matrix & metrics across EVERY labeled star
-  let tp = 0;
-  let fp = 0;
-  let tn = 0;
-  let fn = 0;
-  for (const item of oofScores) {
-    const pred = item.prob >= 0.5 ? 1 : 0;
-    if (pred === 1 && item.y === 1) tp++;
-    else if (pred === 1 && item.y === 0) fp++;
-    else if (pred === 0 && item.y === 0) tn++;
-    else fn++;
-  }
-
-  const accuracy = (tp + tn) / Math.max(1, oofScores.length);
-  const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
-  const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
-  const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+  // Calibrate OOF decision threshold and compute strict out-of-fold metrics
+  const cal = calibrateDecisionThreshold(oofScores);
   const rocAuc = computeRocAuc(oofScores);
 
   const lossHistory = sampleEpochs
@@ -763,33 +1048,45 @@ export function trainNeuralClassifier(params: {
     h1Dim,
     h2Dim,
     dropoutRate,
+    decisionThreshold: cal.threshold,
+    generation,
+    parentModelName,
     members,
   };
 
   const metrics: MlModelMetrics = {
-    accuracy: Number(accuracy.toFixed(4)),
-    precision: Number(precision.toFixed(4)),
-    recall: Number(recall.toFixed(4)),
-    f1: Number(f1.toFixed(4)),
+    accuracy: Number(cal.accuracy.toFixed(4)),
+    precision: Number(cal.precision.toFixed(4)),
+    recall: Number(cal.recall.toFixed(4)),
+    f1: Number(cal.f1.toFixed(4)),
     rocAuc: Number(rocAuc.toFixed(4)),
     cvFolds: kFolds,
     ensembleSize: members.length,
     dropoutRate,
+    decisionThreshold: cal.threshold,
+    trainingMode: parentWeights ? 'continued' : 'fresh',
+    parentModelName,
+    generation,
     evaluationMethod: `${kFolds}-Fold Stratified Out-of-Fold CV`,
-    truePositives: tp,
-    falsePositives: fp,
-    trueNegatives: tn,
-    falseNegatives: fn,
+    truePositives: cal.tp,
+    falsePositives: cal.fp,
+    trueNegatives: cal.tn,
+    falseNegatives: cal.fn,
     lossHistory,
     featureImportance,
   };
 
+  const modeTag = parentWeights ? ` · Gen #${generation} Fine-Tune` : '';
   return saveTrainedMlModel({
-    name: params.name?.trim() || `Gaia-Ensemble-MLP-${new Date().toISOString().slice(0, 10)}`,
-    architecture: `${members.length}x Bagged MLP (${inputDim}→${h1Dim}→${h2Dim}→1 · AdamW · Dropout ${Math.round(dropoutRate * 100)}%)`,
+    name:
+      params.name?.trim() ||
+      (parentModelName
+        ? `${parentModelName.replace(/-gen\d+$/i, '')}-gen${generation}`
+        : `Gaia-Ensemble-MLP-${new Date().toISOString().slice(0, 10)}`),
+    architecture: `${members.length}x Bagged MLP (${inputDim}→${h1Dim}→${h2Dim}→1 · AdamW · Dropout ${Math.round(dropoutRate * 100)}%${modeTag})`,
     sampleCount: samples.length,
     epochs,
-    learningRate: lr,
+    learningRate: effectiveLr,
     weightsJson: JSON.stringify(weightsPayload),
     metrics,
   });

@@ -727,6 +727,14 @@ export function deleteSeededMlTrainingSample(sourceId: string): void {
   ).run(sourceId);
 }
 
+/** Clears all automatically seeded samples while preserving every Analyst Manual Label. */
+export function clearSeededMlTrainingSamples(): number {
+  const res = db
+    .prepare(`DELETE FROM ml_training_samples WHERE provenance != 'Analyst Manual Label'`)
+    .run();
+  return Number(res.changes ?? 0);
+}
+
 export function listMlTrainingSamples(): MlTrainingSampleRecord[] {
   const rows = db
     .prepare(`SELECT * FROM ml_training_samples ORDER BY id DESC`)

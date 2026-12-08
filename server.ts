@@ -415,8 +415,23 @@ async function startServer() {
   app.post('/api/ml/seed-dataset', async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const mode = body.mode === 'standard' ? 'standard' : 'expanded';
-      const summary = await scanOrchestrator.seedLiveMlTrainingDataset(mode);
+      const rawMode = String(body.mode ?? 'expanded');
+      const mode =
+        rawMode === 'standard' || rawMode === 'expanded' || rawMode === 'deep' || rawMode === 'custom'
+          ? rawMode
+          : 'expanded';
+      const parsedTarget = Number(body.targetCount);
+      const targetCount =
+        Number.isFinite(parsedTarget) && parsedTarget > 0
+          ? Math.min(Math.max(Math.round(parsedTarget), 24), 240)
+          : undefined;
+      const replaceSeeded = Boolean(body.replaceSeeded);
+
+      const summary = await scanOrchestrator.seedLiveMlTrainingDataset({
+        mode,
+        targetCount,
+        replaceSeeded,
+      });
       res.json({
         summary,
         samples: listMlTrainingSamples(),
@@ -457,12 +472,23 @@ async function startServer() {
   app.post('/api/ml/train', (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawCap = body.maxTrainingSamples;
+      const parsedCap =
+        rawCap === null || rawCap === undefined || rawCap === '' ? null : Number(rawCap);
+      const maxTrainingSamples =
+        parsedCap !== null && Number.isFinite(parsedCap) && parsedCap >= 6
+          ? Math.round(parsedCap)
+          : null;
+      const continueFromActiveModel = Boolean(body.continueFromActiveModel);
+
       const model = trainNeuralClassifier({
-        name: typeof body.name === 'string' ? body.name : undefined,
-        epochs: Number(body.epochs ?? 110),
-        learningRate: Number(body.learningRate ?? 0.012),
-        ensembleSize: Number(body.ensembleSize ?? 5),
-        dropoutRate: Number(body.dropoutRate ?? 0.25),
+        name: typeof body.name === 'string' ? body.name.slice(0, 80) : undefined,
+        epochs: Number.isFinite(Number(body.epochs)) ? Number(body.epochs) : undefined,
+        learningRate: Number.isFinite(Number(body.learningRate)) ? Number(body.learningRate) : undefined,
+        ensembleSize: Number.isFinite(Number(body.ensembleSize)) ? Number(body.ensembleSize) : undefined,
+        dropoutRate: Number.isFinite(Number(body.dropoutRate)) ? Number(body.dropoutRate) : undefined,
+        maxTrainingSamples,
+        continueFromActiveModel,
       });
       const rescoredCount = rescoreAllCandidatesWithActiveModel();
       res.json({ model, rescoredCount, models: listMlModels() });

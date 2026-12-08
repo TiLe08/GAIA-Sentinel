@@ -346,6 +346,10 @@ export interface MlModelMetrics {
   cvFolds?: number;
   ensembleSize?: number;
   dropoutRate?: number;
+  decisionThreshold?: number;
+  trainingMode?: 'fresh' | 'continued';
+  parentModelName?: string | null;
+  generation?: number;
   evaluationMethod?: string;
   truePositives: number;
   falsePositives: number;

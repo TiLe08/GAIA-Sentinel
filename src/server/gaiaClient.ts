@@ -1008,8 +1008,15 @@ export async function prefetchDataLinkBatch(
         return !(cached && hasProduct(cached, type));
       });
 
-      for (let i = 0; i < need.length; i += DATALINK_BATCH_SIZE) {
-        const chunk = need.slice(i, i + DATALINK_BATCH_SIZE);
+      // When DataLink is bypassed on DR3, group ALL remaining stars in a single CDN77 call so
+      // shared HEALPix8 bulk shards are streamed once instead of once per small DataLink chunk.
+      for (let i = 0; i < need.length; ) {
+        const chunkSize =
+          release === 'gaiadr3' && isDataLinkCircuitOpen()
+            ? Math.max(1, need.length - i)
+            : DATALINK_BATCH_SIZE;
+        const chunk = need.slice(i, i + chunkSize);
+        i += chunk.length;
         const ids = chunk.map((s) => validateSourceId(s.sourceId));
         let rowsById = new Map<string, Array<Record<string, string>>>();
         let fetchedViaCdn = false;
