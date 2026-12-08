@@ -17,11 +17,11 @@ interface ScannerViewProps {
   onNavigateBenchmark: () => void;
 }
 
-const SCAN_CONFIG_STORAGE_KEY = 'gaia_sentinel_scan_config_v1';
+const SCAN_CONFIG_STORAGE_KEY = 'gaia_sentinel_scan_config_v2';
 
 const DEFAULT_CONFIG: ScanConfig = {
-  name: 'Gaia DR3 All-in-One Multi-Target Sweep',
-  release: 'gaiadr3',
+  name: 'Gaia DR4 All-in-One Multi-Target Sweep',
+  release: 'gaiadr4',
   cohort: 'multi_sweep',
   batchSize: 6,
   maxStars: 24,
@@ -200,8 +200,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           </div>
           <p className="mt-1 font-mono text-[10px] text-slate-500">
             {stats?.archiveTransport?.dataLinkBypassed
-              ? `ESA DataLink 503 bypassed · DR3 light curves & spectra streaming via cdn.gea.esac.esa.int (${stats.archiveTransport.mirrors.cdnBulkHits} hydrated)`
-              : 'Auto-failover: ESA TAP · ARI Heidelberg DR4 · NASA IRSA DR3 · ESA CDN77 Bulk Edge'}
+              ? `ESA DataLink bypassed · DR4/DR3 light curves streaming via cdn.gea.esac.esa.int (${stats.archiveTransport.mirrors.cdnBulkHits} hydrated · ARI DR4 ${stats.archiveTransport.mirrors.ariDr4TapHits})`
+              : `Auto-failover: ARI Heidelberg DR4 (${stats?.archiveTransport?.mirrors.ariDr4TapHits ?? 0}) · ESA TAP · NASA IRSA · ESA CDN77`}
           </p>
         </div>
 
@@ -225,8 +225,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 onChange={(e) => setConfig({ ...config, release: e.target.value as GaiaRelease })}
                 className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 font-mono text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
               >
-                <option value="gaiadr3">Gaia DR3 (Live)</option>
-                <option value="gaiadr4">Gaia DR4 (Live)</option>
+                <option value="gaiadr4">Gaia DR4 (Live · 5.5 yr)</option>
+                <option value="gaiadr3">Gaia DR3 (Legacy)</option>
               </select>
             </div>
             <div>

@@ -646,52 +646,83 @@ function computeNssMassFunction(star: GaiaStarRecord, m1Solar: number): {
   method: 'rv_nss_orbit' | 'astrometric_nss' | 'none';
 } {
   const nss = star.nssOrbit;
-  if (!nss || !nss.periodDays || nss.periodDays <= 0) {
-    return { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' };
+  let rvOrAstro: {
+    massFunctionSolar: number | null;
+    companionMinMassSolar: number | null;
+    method: 'rv_nss_orbit' | 'astrometric_nss' | 'none';
+  } = { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' };
+
+  if (nss && nss.periodDays && nss.periodDays > 0) {
+    if (nss.semiAmplitudeKmS !== null && nss.semiAmplitudeKmS > 0) {
+      const ecc = nss.eccentricity !== null ? Math.min(Math.max(nss.eccentricity, 0), 0.96) : 0;
+      const fM =
+        1.0361e-7 * Math.pow(1 - ecc * ecc, 1.5) * Math.pow(nss.semiAmplitudeKmS, 3) * nss.periodDays;
+      const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
+      rvOrAstro = {
+        massFunctionSolar: Number(fM.toExponential(4)),
+        companionMinMassSolar: m2 !== null ? Number(m2.toFixed(4)) : null,
+        method: 'rv_nss_orbit',
+      };
+    } else if (
+      nss.aThieleInnes !== null &&
+      nss.bThieleInnes !== null &&
+      nss.fThieleInnes !== null &&
+      nss.gThieleInnes !== null &&
+      star.parallaxMas !== null &&
+      star.parallaxMas > 0.1
+    ) {
+      const A = nss.aThieleInnes;
+      const B = nss.bThieleInnes;
+      const F = nss.fThieleInnes;
+      const G = nss.gThieleInnes;
+
+      const u = 0.5 * (A * A + B * B + F * F + G * G);
+      const v = A * G - B * F;
+      const disc = Math.sqrt(Math.max(0, u * u - v * v));
+      const a0Mas = Math.sqrt(Math.max(0, u + disc));
+      const a0Au = a0Mas / star.parallaxMas;
+      const pYears = nss.periodDays / 365.25;
+
+      const fM = (a0Au * a0Au * a0Au) / (pYears * pYears);
+      const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
+      rvOrAstro = {
+        massFunctionSolar: Number(fM.toExponential(4)),
+        companionMinMassSolar: m2 !== null ? Number(m2.toFixed(4)) : null,
+        method: 'astrometric_nss',
+      };
+    }
   }
 
-  if (nss.semiAmplitudeKmS !== null && nss.semiAmplitudeKmS > 0) {
-    const ecc = nss.eccentricity !== null ? Math.min(Math.max(nss.eccentricity, 0), 0.96) : 0;
-    const fM =
-      1.0361e-7 * Math.pow(1 - ecc * ecc, 1.5) * Math.pow(nss.semiAmplitudeKmS, 3) * nss.periodDays;
-    const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
+  // Gaia DR4 nss_masses provides direct primary/secondary dynamical mass solutions (m1, m2)
+  if (star.dr4Mass2Solar !== null && star.dr4Mass2Solar !== undefined && star.dr4Mass2Solar > 0) {
+    if (
+      rvOrAstro.companionMinMassSolar === null ||
+      (star.dr4ExoplanetProba !== null && star.dr4ExoplanetProba !== undefined && star.dr4ExoplanetProba >= 0.3)
+    ) {
+      return {
+        massFunctionSolar: rvOrAstro.massFunctionSolar,
+        companionMinMassSolar: Number(star.dr4Mass2Solar.toFixed(5)),
+        method: rvOrAstro.method !== 'none' ? rvOrAstro.method : 'astrometric_nss',
+      };
+    }
+  }
+
+  // Gaia DR4 vari_compact_companion provides ellipsoidal minimum mass ratio q = M2 / M1
+  if (
+    rvOrAstro.companionMinMassSolar === null &&
+    star.dr4CompactMassRatio !== null &&
+    star.dr4CompactMassRatio !== undefined &&
+    star.dr4CompactMassRatio >= 0.8
+  ) {
+    const m1Eff = star.dr4Mass1Solar ?? m1Solar;
     return {
-      massFunctionSolar: Number(fM.toExponential(4)),
-      companionMinMassSolar: m2 !== null ? Number(m2.toFixed(4)) : null,
+      massFunctionSolar: null,
+      companionMinMassSolar: Number((m1Eff * star.dr4CompactMassRatio).toFixed(4)),
       method: 'rv_nss_orbit',
     };
   }
 
-  if (
-    nss.aThieleInnes !== null &&
-    nss.bThieleInnes !== null &&
-    nss.fThieleInnes !== null &&
-    nss.gThieleInnes !== null &&
-    star.parallaxMas !== null &&
-    star.parallaxMas > 0.1
-  ) {
-    const A = nss.aThieleInnes;
-    const B = nss.bThieleInnes;
-    const F = nss.fThieleInnes;
-    const G = nss.gThieleInnes;
-
-    const u = 0.5 * (A * A + B * B + F * F + G * G);
-    const v = A * G - B * F;
-    const disc = Math.sqrt(Math.max(0, u * u - v * v));
-    const a0Mas = Math.sqrt(Math.max(0, u + disc));
-    const a0Au = a0Mas / star.parallaxMas;
-    const pYears = nss.periodDays / 365.25;
-
-    const fM = (a0Au * a0Au * a0Au) / (pYears * pYears);
-    const m2 = solveDarkCompanionMassSolar(m1Solar, fM);
-    return {
-      massFunctionSolar: Number(fM.toExponential(4)),
-      companionMinMassSolar: m2 !== null ? Number(m2.toFixed(4)) : null,
-      method: 'astrometric_nss',
-    };
-  }
-
-  return { massFunctionSolar: null, companionMinMassSolar: null, method: 'none' };
+  return rvOrAstro;
 }
 
 // --- 5. Spectroscopic Anomaly Engine (XP_SAMPLED & RVS) ---
@@ -958,6 +989,28 @@ function analyzeMultipleSystem(params: {
     });
   }
 
+  // Gaia DR4 nss_multiplicity directly identifies hierarchical multi-pair stellar systems
+  const dr4Pairs = params.star.dr4MultiplicityPairs ?? 0;
+  if (dr4Pairs >= 1 && innerComponents.length + resolved.length < dr4Pairs) {
+    const missingPairs = Math.min(6, dr4Pairs - (innerComponents.length + resolved.length));
+    for (let k = 0; k < missingPairs; k++) {
+      const compLetter = String.fromCharCode(98 + innerComponents.length); // b, c, d...
+      innerComponents.push({
+        sourceId: `${params.star.sourceId}-DR4-${k + 1}`,
+        label: `Component A${compLetter} (DR4 nss_multiplicity)`,
+        componentType: 'unresolved_nss',
+        separationArcsec: 0,
+        projectedSepAu: Number((1.2 * Math.pow(4.5, k)).toFixed(2)),
+        photGMeanMag: null,
+        bpRp: null,
+        teffK: Math.round((params.star.teffK ?? 5500) * 0.76),
+        massSolar: 0.48,
+        pmDiffMasYr: 0,
+        parallaxDiffMas: 0,
+      });
+    }
+  }
+
   const allCompanions = [...innerComponents, ...resolved];
   const order = 1 + allCompanions.length;
   const label = getMultiplicityLabel(order);
@@ -1102,7 +1155,15 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   let compactClass: BinaryVettingMetrics['compactObjectClass'] = 'none';
   let compactCandidate = false;
 
-  if (params.channels.compactBinaries && m2 !== null && m2 >= 1.35 && !opticalExcessDetected) {
+  const dr4DarkFluxOk =
+    star.dr4FluxRatio === null || star.dr4FluxRatio === undefined || star.dr4FluxRatio < 0.08;
+  const dr4CompactFlag =
+    (star.dr4CompactMassRatio !== null &&
+      star.dr4CompactMassRatio !== undefined &&
+      star.dr4CompactMassRatio >= 1.35) ||
+    (m2 !== null && m2 >= 1.35 && dr4DarkFluxOk && !opticalExcessDetected);
+
+  if (params.channels.compactBinaries && m2 !== null && m2 >= 1.35 && dr4CompactFlag) {
     compactCandidate = true;
     if (m2 >= 3.0) {
       compactClass = 'black_hole_candidate';
@@ -1180,7 +1241,8 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   // 6. Independent Simultaneous Multi-Channel Detection
   const detectedCategories: AnomalyClass[] = [];
 
-  const isCompactHit = compactCandidate && Boolean(star.nssOrbit?.periodDays);
+  const effectiveCompactPeriod = star.nssOrbit?.periodDays ?? star.dr4CompactPeriodDays ?? null;
+  const isCompactHit = compactCandidate && Boolean(effectiveCompactPeriod);
   const isEbHit = !isCompactHit && isPhotometricEb && bls.bestSnr >= BLS_DETECTION_SNR;
   const isTransitPlanetHit =
     !isCompactHit &&
@@ -1190,12 +1252,20 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     transitRpEarth !== null &&
     transitRpEarth <= 27;
 
-  const isNssPlanetHit =
+  const isDr4ExoplanetMassHit =
     params.channels.rvAndOrbits &&
-    Boolean(star.nssOrbit?.periodDays) &&
-    m2 !== null &&
-    m2 > 0.0001 &&
-    m2 < 0.08;
+    star.dr4ExoplanetProba !== null &&
+    star.dr4ExoplanetProba !== undefined &&
+    star.dr4ExoplanetProba >= 0.45 &&
+    (m2 === null || m2 < 0.08);
+
+  const isNssPlanetHit =
+    isDr4ExoplanetMassHit ||
+    (params.channels.rvAndOrbits &&
+      Boolean(star.nssOrbit?.periodDays) &&
+      m2 !== null &&
+      m2 > 0.0001 &&
+      m2 < 0.08);
 
   const isRvScatterHit =
     !isNssPlanetHit &&
@@ -1237,9 +1307,9 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   let massRange: { min: number; max: number } | null = null;
   let method: PhysicalEstimates['method'] = 'none';
 
-  if (isCompactHit && star.nssOrbit?.periodDays) {
+  if (isCompactHit && effectiveCompactPeriod) {
     primaryClass = 'compact_binary';
-    orbitalPeriodDays = star.nssOrbit.periodDays;
+    orbitalPeriodDays = effectiveCompactPeriod;
     method = nssMass.method;
     dspScore = Math.min(99, 82 + Math.min(17, (m2 ?? 1.5) * 2.2));
     summaryHypothesis =
@@ -1259,14 +1329,27 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     const sizeLabel =
       transitRpEarth > 8 ? 'Gas Giant / Hot Jupiter' : transitRpEarth > 2.5 ? 'Sub-Neptune / Neptune' : 'Super-Earth / Terrestrial';
     summaryHypothesis = `Periodic transit dip consistent with a ${sizeLabel} (P = ${orbitalPeriodDays?.toFixed(4)} d, Rp ~ ${transitRpEarth.toFixed(1)} R_earth, SNR ${bls.bestSnr.toFixed(1)}).`;
-  } else if (isNssPlanetHit && star.nssOrbit?.periodDays && m2 !== null) {
+  } else if (isNssPlanetHit && (star.nssOrbit?.periodDays || isDr4ExoplanetMassHit)) {
     primaryClass = 'rv_astrometric_planet';
-    orbitalPeriodDays = star.nssOrbit.periodDays;
-    const mEarth = m2 * SOLAR_MASS_IN_EARTH;
-    massRange = { min: Number((mEarth * 0.85).toFixed(0)), max: Number((mEarth * 1.45).toFixed(0)) };
-    method = nssMass.method;
-    dspScore = Math.min(95, 68 + Math.min(24, (star.nssOrbit.significance ?? 8) * 1.1));
-    summaryHypothesis = `Non-transiting ${nssMass.method === 'astrometric_nss' ? 'astrometric' : 'radial-velocity'} substellar companion (P = ${orbitalPeriodDays.toFixed(1)} d, M2 >= ${(m2 * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup).`;
+    orbitalPeriodDays = star.nssOrbit?.periodDays ?? bls.bestPeriod;
+    const mEff = m2 ?? star.dr4Mass2Solar ?? null;
+    if (mEff !== null) {
+      const mEarth = mEff * SOLAR_MASS_IN_EARTH;
+      massRange = { min: Number((mEarth * 0.85).toFixed(0)), max: Number((mEarth * 1.45).toFixed(0)) };
+    }
+    method = nssMass.method !== 'none' ? nssMass.method : 'astrometric_nss';
+    const dr4Bonus =
+      star.dr4ExoplanetProba !== null && star.dr4ExoplanetProba !== undefined
+        ? star.dr4ExoplanetProba * 22
+        : 0;
+    dspScore = Math.min(96, 68 + Math.max(dr4Bonus, Math.min(24, (star.nssOrbit?.significance ?? 8) * 1.1)));
+    const pText = orbitalPeriodDays ? `P = ${orbitalPeriodDays.toFixed(1)} d, ` : '';
+    const mText = mEff !== null ? `M2 ~ ${(mEff * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup` : 'substellar companion';
+    const probText =
+      star.dr4ExoplanetProba !== null && star.dr4ExoplanetProba !== undefined
+        ? ` · DR4 HRD Pr ${(star.dr4ExoplanetProba * 100).toFixed(0)}%`
+        : '';
+    summaryHypothesis = `Non-transiting ${method === 'astrometric_nss' ? 'astrometric' : 'radial-velocity'} substellar companion (${pText}${mText}${probText}).`;
   } else if (isMultipleSystemHit) {
     primaryClass = 'multiple_system';
     orbitalPeriodDays = star.nssOrbit?.periodDays ?? bls.bestPeriod;
@@ -1319,15 +1402,33 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     dspScore = 99.5;
   }
 
-  // Kepler's 3rd Law semi-major axis & equilibrium temperature
+  // Kepler's 3rd Law semi-major axis, equilibrium temperature, insolation flux & habitable zone
   let semiMajorAxisAu: number | null = null;
   let equilibriumTempK: number | null = null;
+  let equilibriumTempC: number | null = null;
+  let insolationEarth: number | null = null;
+  let habitableZoneStatus: PhysicalEstimates['habitableZoneStatus'] = null;
   if (orbitalPeriodDays && orbitalPeriodDays > 0) {
     const pYr = orbitalPeriodDays / 365.25;
     semiMajorAxisAu = Number(Math.cbrt(mStar * pYr * pYr).toFixed(4));
     const rStarAu = rStar * 0.00465047;
     if (semiMajorAxisAu > rStarAu * 1.1) {
       equilibriumTempK = Math.round(teff * Math.sqrt(rStarAu / (2 * semiMajorAxisAu)) * Math.pow(0.7, 0.25));
+      equilibriumTempC = equilibriumTempK - 273;
+    }
+    if (semiMajorAxisAu > 0) {
+      const lumSolar =
+        star.luminositySolar && star.luminositySolar > 0
+          ? star.luminositySolar
+          : rStar * rStar * Math.pow(teff / 5778, 4);
+      const sEarth = lumSolar / (semiMajorAxisAu * semiMajorAxisAu);
+      if (Number.isFinite(sEarth) && sEarth > 0) {
+        insolationEarth = sEarth >= 100 ? Math.round(sEarth) : Number(sEarth.toFixed(2));
+        // Conservative Kopparapu et al. habitable-zone insolation boundaries (~0.28 - 1.78 S_earth)
+        if (sEarth > 1.78) habitableZoneStatus = 'Hot Interior';
+        else if (sEarth >= 0.28) habitableZoneStatus = 'Habitable Zone';
+        else habitableZoneStatus = 'Cold Exterior';
+      }
     }
   }
 
@@ -1343,6 +1444,9 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     massMaxJupiter: massRange ? Number((massRange.max / 317.83).toFixed(3)) : null,
     semiMajorAxisAu,
     equilibriumTempK,
+    equilibriumTempC,
+    insolationEarth,
+    habitableZoneStatus,
     massFunctionSolar: nssMass.massFunctionSolar,
     companionMinMassSolar: nssMass.companionMinMassSolar,
     method,

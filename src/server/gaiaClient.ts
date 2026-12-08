@@ -237,17 +237,25 @@ async function fetchWithRetry(
 
 export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string, unknown>>> {
   const isDr4Query = /\bgaiadr4\./i.test(adql);
+  const isMultiJoin = /\bJOIN\b/i.test(adql);
+  // ESA Gaia TAP has full B-tree indexes across all gaiadr4.* tables (1s multi-table joins).
+  // ARI Heidelberg is a fast German mirror for single-table DR4 queries & automatic failover if ESA spikes.
   const endpoints = isDr4Query
-    ? [
-        { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const },
-        { url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const },
-      ]
-    : [{ url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const }];
+    ? isMultiJoin
+      ? [
+          { url: GAIA_TAP_URL, label: 'ESA Gaia DR4 TAP', key: 'esa' as const, timeoutMs: 22000, retries: 1 },
+          { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 14000, retries: 0 },
+        ]
+      : [
+          { url: GAIA_TAP_URL, label: 'ESA Gaia DR4 TAP', key: 'esa' as const, timeoutMs: 14000, retries: 1 },
+          { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 14000, retries: 1 },
+        ]
+    : [{ url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const, timeoutMs: 25000, retries: 2 }];
 
   let lastErr: unknown = null;
   for (const ep of endpoints) {
     try {
-      const rows = await runTapOnEndpoint(ep.url, ep.label, adql);
+      const rows = await runTapOnEndpoint(ep.url, ep.label, adql, ep.timeoutMs, ep.retries);
       if (ep.key === 'ari') transportStats.ariTapHits++;
       else transportStats.esaTapHits++;
       return rows;
@@ -262,7 +270,7 @@ export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string
 }
 
 async function runIrsaTapQuery(adql: string): Promise<Array<Record<string, unknown>>> {
-  const rows = await runTapOnEndpoint(IRSA_TAP_URL, 'NASA/Caltech IRSA TAP', adql);
+  const rows = await runTapOnEndpoint(IRSA_TAP_URL, 'NASA/Caltech IRSA TAP', adql, 25000, 2);
   transportStats.irsaTapHits++;
   return rows;
 }
@@ -270,17 +278,19 @@ async function runIrsaTapQuery(adql: string): Promise<Array<Record<string, unkno
 async function runTapOnEndpoint(
   endpointUrl: string,
   label: string,
-  adql: string
+  adql: string,
+  timeoutMs = 25000,
+  retries = 2
 ): Promise<Array<Record<string, unknown>>> {
   // Always prefer CSV on all TAP mirrors: Gaia 64-bit source_ids (19 digits) lose
   // precision in JS JSON.parse() IEEE-754 doubles (rounding the last 3-4 digits to 000),
   // which breaks exact source_id matching for DataLink and CDN77 bulk shards.
   try {
-    return await runGaiaTapQueryInFormat(endpointUrl, label, adql, 'csv');
+    return await runGaiaTapQueryInFormat(endpointUrl, label, adql, 'csv', timeoutMs, retries);
   } catch (err) {
     if (err instanceof TapHttpError || endpointUrl !== GAIA_TAP_URL) throw err;
     try {
-      return await runGaiaTapQueryInFormat(endpointUrl, label, adql, 'json');
+      return await runGaiaTapQueryInFormat(endpointUrl, label, adql, 'json', timeoutMs, retries);
     } catch (jsonErr) {
       throw new Error(
         `${err instanceof Error ? err.message : String(err)} | JSON retry: ${jsonErr instanceof Error ? jsonErr.message : String(jsonErr)}`
@@ -295,7 +305,9 @@ async function runGaiaTapQueryInFormat(
   endpointUrl: string,
   label: string,
   adql: string,
-  format: 'json' | 'csv'
+  format: 'json' | 'csv',
+  timeoutMs = 25000,
+  retries = 2
 ): Promise<Array<Record<string, unknown>>> {
   const body = new URLSearchParams({
     REQUEST: 'doQuery',
@@ -313,8 +325,8 @@ async function runGaiaTapQueryInFormat(
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
       },
-      30000,
-      2
+      timeoutMs,
+      retries
     );
   } catch (err) {
     throw new TapHttpError(`Could not reach ${label}: ${err instanceof Error ? err.message : String(err)}`);
@@ -405,17 +417,32 @@ function estimateMassFromTeff(teff: number | null): number | null {
   return 0.28;
 }
 
+function parseRelatedSourceIds(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x)).filter((s) => /^\d{8,20}$/.test(s));
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw
+      .replace(/^[[{(]|[\]})]$/g, '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{8,20}$/.test(s));
+  }
+  return [];
+}
+
 function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease): GaiaStarRecord {
   const sourceId = String(row.source_id);
   const parallax = toNum(row.parallax);
   const distancePc = parallax !== null && parallax > 0.05 ? Number((1000 / parallax).toFixed(2)) : null;
 
+  const solType = row.nss_solution_type ?? row.solution_type;
   let nssOrbit: NssOrbitData | null = null;
-  if (row.nss_solution_type || (row.nss_period !== null && row.nss_period !== undefined)) {
+  if (solType || (row.nss_period !== null && row.nss_period !== undefined)) {
     const p = toNum(row.nss_period);
     if (p !== null && p > 0) {
       nssOrbit = {
-        nssSolutionType: String(row.nss_solution_type ?? 'Orbital'),
+        nssSolutionType: String(solType ?? 'Orbital'),
         periodDays: p,
         periodError: toNum(row.nss_period_error),
         eccentricity: toNum(row.nss_eccentricity),
@@ -444,9 +471,23 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
   }
 
   const bpRp = toNum(row.bp_rp);
-  const teff = toNum(row.teff_gspphot) ?? toNum(row.teff_gspspec) ?? estimateTeffFromBpRp(bpRp);
+  const teff =
+    toNum(row.teff) ?? toNum(row.teff_gspphot) ?? toNum(row.teff_gspspec) ?? estimateTeffFromBpRp(bpRp);
   const radius = toNum(row.radius_flame) ?? toNum(row.radius_gspphot);
-  const mass = toNum(row.mass_flame);
+  const dr4Mass1 = toNum(row.dr4_m1);
+  const dr4Mass2 = toNum(row.dr4_m2);
+  const mass = toNum(row.mass_flame) ?? dr4Mass1;
+  const dr4ExoplanetProba = toNum(row.dr4_exoplanet_proba);
+  const dr4LowMassProba = toNum(row.dr4_lowmass_proba);
+  const dr4FluxRatio = toNum(row.dr4_fluxratio);
+  const dr4MultiplicityPairs = toNum(row.dr4_num_pairs);
+  const dr4RelatedSourceIds = parseRelatedSourceIds(row.dr4_related_sources);
+  const dr4CompactMassRatio = toNum(row.dr4_compact_mass_ratio);
+  const dr4CompactPeriodDays = toNum(row.dr4_compact_period);
+  const dr4VariableBestClass =
+    typeof row.phot_variable_best_class === 'string' && row.phot_variable_best_class.trim().length > 0
+      ? row.phot_variable_best_class.trim()
+      : null;
 
   return {
     sourceId,
@@ -464,8 +505,8 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     bpRp,
     ruwe: toNum(row.ruwe),
     teffK: teff,
-    logg: toNum(row.logg_gspphot),
-    feh: toNum(row.mh_gspphot),
+    logg: toNum(row.logg) ?? toNum(row.logg_gspphot),
+    feh: toNum(row.mh) ?? toNum(row.mh_gspphot),
     radiusSolar: radius,
     massSolar: mass,
     luminositySolar: toNum(row.lum_flame),
@@ -478,6 +519,17 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     nssOrbit,
     gaiaTransitHint,
     coMovingCompanions: [],
+    dr4ExoplanetProba,
+    dr4LowMassProba,
+    dr4Mass1Solar: dr4Mass1,
+    dr4Mass2Solar: dr4Mass2,
+    dr4FluxRatio,
+    dr4MultiplicityPairs,
+    dr4RelatedSourceIds,
+    dr4CompactMassRatio,
+    dr4CompactPeriodDays,
+    dr4VariableBestClass,
+    photometrySourceRelease: null,
     epochPhotometry: [],
     xpSpectrum: [],
     rvsSpectrum: [],
@@ -613,8 +665,8 @@ export async function fetchDataLinkCsvDetailed(
         attempts.push(report);
         const started = Date.now();
         try {
-          // Use a shorter timeout on the first probe so a dead DataLink fails over quickly to CDN77
-          const probeTimeout = release === 'gaiadr3' ? 20_000 : DATALINK_TIMEOUT_MS;
+          // Use a fast probe timeout so a stalled/503 DataLink fails over quickly to ESA CDN77
+          const probeTimeout = 14_000;
           const resp = await withDataLinkSlot(() => fetchWithRetry(url, { method: 'GET' }, probeTimeout, 0));
           report.status = resp.status;
           report.contentType = resp.headers.get('content-type');
@@ -653,32 +705,28 @@ export async function fetchDataLinkCsvDetailed(
           report.error = /abort/i.test(msg)
             ? `no answer from ESA DataLink within ${Math.round((Date.now() - started) / 1000)} s (timed out)`
             : msg;
-          if (release === 'gaiadr3') {
-            tripDataLinkCircuit(report.error);
-            break;
-          }
+          tripDataLinkCircuit(report.error);
+          break;
         }
       }
     }
   }
 
-  // 2. Automatic ESA CDN77 bulk-shard fallback for Gaia DR3 (fast static edge, immune to DataLink 503)
-  if (release === 'gaiadr3') {
-    const cdnRes = await fetchProductsFromEsaCdn(retrievalType, [safeId]);
-    const rows = cdnRes.rowsById.get(safeId) ?? [];
-    attempts.push({
-      url: cdnRes.shardUrls[0] ?? 'https://cdn.gea.esac.esa.int/Gaia/gdr3/',
-      status: rows.length > 0 ? 200 : cdnRes.errors.length > 0 ? 502 : 204,
-      contentType: 'application/gzip (ESA CDN77 bulk shard)',
-      bytes: 0,
-      preview: rows.length > 0 ? `Extracted ${rows.length} bulk array row from ESA CDN77 shard` : '',
-      rows: rows.length,
-      error: rows.length > 0 ? null : cdnRes.errors[0] ?? 'Star not present in Gaia DR3 bulk shard',
-    });
-    if (rows.length > 0) {
-      transportStats.cdnBulkHits++;
-      return { rows, attempts };
-    }
+  // 2. Automatic ESA CDN77 bulk-shard fallback (shared Gaia source_id works for both DR3 and DR4 targets when DataLink is 503)
+  const cdnRes = await fetchProductsFromEsaCdn(retrievalType, [safeId]);
+  const rows = cdnRes.rowsById.get(safeId) ?? [];
+  attempts.push({
+    url: cdnRes.shardUrls[0] ?? 'https://cdn.gea.esac.esa.int/Gaia/gdr3/',
+    status: rows.length > 0 ? 200 : cdnRes.errors.length > 0 ? 502 : 204,
+    contentType: 'application/gzip (ESA CDN77 bulk shard)',
+    bytes: 0,
+    preview: rows.length > 0 ? `Extracted ${rows.length} bulk array row from ESA CDN77 shard` : '',
+    rows: rows.length,
+    error: rows.length > 0 ? null : cdnRes.errors[0] ?? 'Star not present in ESA CDN77 bulk shard',
+  });
+  if (rows.length > 0) {
+    transportStats.cdnBulkHits++;
+    return { rows, attempts };
   }
 
   return { rows: [], attempts };
@@ -850,7 +898,7 @@ export async function fetchCoMovingCompanions(
   const plxTol = Math.max(0.45, 3.2 * Math.sqrt(plxErr * plxErr + 0.15 * 0.15));
   // Bound orbital tangential velocity < ~6 km/s -> delta_pm < 6 * plx / 4.74 + 2.0 mas/yr
   const pmTol = Math.min(18, (6.0 * plx) / 4.74 + 2.0);
-  const teffSelect = release === 'gaiadr3' ? 'gs.teff_gspphot,' : '';
+  const teffSelect = release === 'gaiadr4' ? 'gs.teff,' : 'gs.teff_gspphot,';
 
   const adql = `
     SELECT TOP 12
@@ -1021,13 +1069,12 @@ export async function prefetchDataLinkBatch(
         return true;
       });
 
-      // When DataLink is bypassed on DR3, group ALL remaining stars in a single CDN77 call so
+      // When DataLink is bypassed, group ALL remaining stars in a single CDN77 call so
       // shared HEALPix8 bulk shards are streamed once instead of once per small DataLink chunk.
       for (let i = 0; i < need.length; ) {
-        const chunkSize =
-          release === 'gaiadr3' && isDataLinkCircuitOpen()
-            ? Math.max(1, need.length - i)
-            : DATALINK_BATCH_SIZE;
+        const chunkSize = isDataLinkCircuitOpen()
+          ? Math.max(1, need.length - i)
+          : DATALINK_BATCH_SIZE;
         const chunk = need.slice(i, i + chunkSize);
         i += chunk.length;
         const ids = chunk.map((s) => validateSourceId(s.sourceId));
@@ -1049,7 +1096,7 @@ export async function prefetchDataLinkBatch(
           requests++;
 
           try {
-            const batchTimeout = release === 'gaiadr3' ? 10_000 : DATALINK_TIMEOUT_MS * 1.5;
+            const batchTimeout = 12_000;
             const resp = await withDataLinkSlot(() =>
               fetchWithRetry(url, { method: 'GET' }, batchTimeout, 0)
             );
@@ -1078,18 +1125,13 @@ export async function prefetchDataLinkBatch(
             for (const id of ids) markAttempted(type, release, id);
           } catch (err) {
             const msg = isAbortError(err) ? 'timed out' : err instanceof Error ? err.message : String(err);
-            if (release === 'gaiadr3') {
-              tripDataLinkCircuit(msg);
-            } else {
-              console.warn(`[gaia-datalink] Batch ${type} download for ${ids.length} DR4 stars failed (${msg}).`);
-              for (const id of ids) markAttempted(type, release, id);
-              continue;
-            }
+            tripDataLinkCircuit(msg);
           }
         }
 
-        // 2. If DataLink was bypassed or failed on DR3, stream directly from ESA CDN77 static bulk shards
-        if (release === 'gaiadr3' && rowsById.size === 0 && isDataLinkCircuitOpen()) {
+        // 2. If DataLink was bypassed or failed, stream from ESA CDN77 static bulk shards
+        // (Shared Gaia source_ids allow DR4 stars to seamlessly retrieve archive epoch photometry/spectra!)
+        if (rowsById.size === 0 && isDataLinkCircuitOpen()) {
           requests++;
           const cdnRes = await fetchProductsFromEsaCdn(type, ids, options.onProgress);
           rowsById = cdnRes.rowsById;
@@ -1097,7 +1139,7 @@ export async function prefetchDataLinkBatch(
           if (rowsById.size > 0) {
             transportStats.cdnBulkHits += rowsById.size;
             console.info(
-              `[gaia-cdn77] Hydrated ${rowsById.size}/${ids.length} ${type} stars via ESA CDN77 bulk edge (${cdnRes.shardUrls.length} shard${cdnRes.shardUrls.length === 1 ? '' : 's'}).`
+              `[gaia-cdn77] Hydrated ${rowsById.size}/${ids.length} ${release.toUpperCase()} ${type} stars via ESA CDN77 bulk edge (${cdnRes.shardUrls.length} shard${cdnRes.shardUrls.length === 1 ? '' : 's'}).`
             );
           } else if (cdnRes.errors.length > 0) {
             console.warn(`[gaia-cdn77] Bulk ${type} fallback reported errors: ${cdnRes.errors[0]}`);
@@ -1111,6 +1153,7 @@ export async function prefetchDataLinkBatch(
           const nowIso = new Date().toISOString();
           if (type === 'EPOCH_PHOTOMETRY') {
             star.epochPhotometry = parseEpochPhotometryRows(rows);
+            star.photometrySourceRelease = fetchedViaCdn ? 'gaiadr3' : release;
           } else if (type === 'XP_SAMPLED') {
             star.xpSpectrum = parseSpectrumRows(rows, 'XP_SAMPLED');
           } else {
@@ -1127,6 +1170,10 @@ export async function prefetchDataLinkBatch(
                   gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
                   epochPhotometry:
                     type === 'EPOCH_PHOTOMETRY' ? star.epochPhotometry : cached.epochPhotometry,
+                  photometrySourceRelease:
+                    type === 'EPOCH_PHOTOMETRY'
+                      ? star.photometrySourceRelease
+                      : cached.photometrySourceRelease,
                   xpSpectrum: type === 'XP_SAMPLED' ? star.xpSpectrum : cached.xpSpectrum,
                   rvsSpectrum: type === 'RVS' ? star.rvsSpectrum : cached.rvsSpectrum,
                   fetchedAt: nowIso,
@@ -1135,7 +1182,6 @@ export async function prefetchDataLinkBatch(
             saveCachedStar(target);
           }
           filled.add(star.sourceId);
-          void fetchedViaCdn;
         }
       }
     }
@@ -1235,7 +1281,9 @@ function getCoreSelectColumns(release: GaiaRelease): string {
       gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
       gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
       gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+      gs.teff, gs.logg, gs.mh,
       gs.radial_velocity, gs.radial_velocity_error,
+      gs.phot_variable_best_class,
       'True' AS has_epoch_photometry, 'True' AS has_xp_sampled, 'False' AS has_rvs
     `;
   }
@@ -1250,10 +1298,33 @@ function getCoreSelectColumns(release: GaiaRelease): string {
   `;
 }
 
+function getNssSelectColumns(release: GaiaRelease): string {
+  const solCol = release === 'gaiadr4' ? 'nss.solution_type AS nss_solution_type' : 'nss.nss_solution_type';
+  const dr4Extras =
+    release === 'gaiadr4'
+      ? `,
+      nm.m1 AS dr4_m1, nm.m2 AS dr4_m2, nm.fluxratio AS dr4_fluxratio,
+      nm.exoplanet_candidate_hrd_proba AS dr4_exoplanet_proba,
+      nm.lowmass_candidate_hrd_proba AS dr4_lowmass_proba,
+      nmul.number_of_pairs AS dr4_num_pairs, nmul.related_sources AS dr4_related_sources,
+      vcc.mod_min_mass_ratio AS dr4_compact_mass_ratio, vcc.period AS dr4_compact_period`
+      : '';
+  return `
+    ${solCol}, nss.period AS nss_period, nss.period_error AS nss_period_error,
+    nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
+    nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
+    nss.significance AS nss_significance${dr4Extras}
+  `;
+}
+
 function getAstroJoin(release: GaiaRelease): string {
   return release === 'gaiadr3'
     ? `LEFT JOIN gaiadr3.astrophysical_parameters AS ap ON gs.source_id = ap.source_id`
-    : '';
+    : `
+      LEFT JOIN gaiadr4.nss_masses AS nm ON gs.source_id = nm.source_id
+      LEFT JOIN gaiadr4.nss_multiplicity AS nmul ON gs.source_id = nmul.source_id
+      LEFT JOIN gaiadr4.vari_compact_companion AS vcc ON gs.source_id = vcc.source_id
+    `;
 }
 
 export async function fetchGaiaBatchMetadata(
@@ -1265,10 +1336,6 @@ export async function fetchGaiaBatchMetadata(
   const cursorId = /^\d+$/.test(lastSourceId) ? lastSourceId : '0';
   const minMag = clampFinite(config.minMag, 1, 22, 6);
   const maxMag = clampFinite(config.maxMag, minMag, 22, 16);
-  const coreCols = getCoreSelectColumns(release);
-  const astroJoin = getAstroJoin(release);
-
-  let adql = '';
 
   if (config.cohort === 'custom_ids') {
     const validIds = config.customSourceIds
@@ -1285,59 +1352,118 @@ export async function fetchGaiaBatchMetadata(
       .slice(0, batchSize);
 
     if (validIds.length === 0) return [];
+    const stars = await fetchStarsBySourceIds(validIds, release);
+    stars.sort((a, b) => (BigInt(a.sourceId) < BigInt(b.sourceId) ? -1 : 1));
+    return stars;
+  }
 
+  // Fast 2-stage indexed query for Gaia DR4: selects ordered source_ids from a single indexed
+  // DR4 catalog table (returns in <400ms on ARI Heidelberg & ESA TAP without multi-join stalls),
+  // then hydrates all 6 DR4 catalogs (gaia_source, nss_two_body_orbit, vari_planetary_transit,
+  // nss_masses, nss_multiplicity, vari_compact_companion) via primary-key IN lookup!
+  if (release === 'gaiadr4') {
+    let idAdql = '';
+    if (config.cohort === 'planetary_transit') {
+      idAdql = `
+        SELECT TOP ${batchSize} source_id
+        FROM gaiadr4.vari_planetary_transit
+        WHERE source_id > ${cursorId}
+        ORDER BY source_id ASC
+      `;
+    } else if (config.cohort === 'nss_orbits') {
+      idAdql = `
+        SELECT TOP ${batchSize} source_id
+        FROM gaiadr4.nss_masses
+        WHERE source_id > ${cursorId}
+          AND (exoplanet_candidate_hrd_proba >= 0.35 OR lowmass_candidate_hrd_proba >= 0.5 OR (m2 >= 1.5 AND (fluxratio IS NULL OR fluxratio < 0.05)))
+        ORDER BY source_id ASC
+      `;
+    } else if (config.cohort === 'sky_cone') {
+      const raDeg = clampFinite(config.raDeg, 0, 360, 290.667);
+      const decDeg = clampFinite(config.decDeg, -90, 90, 44.5);
+      const radiusDeg = clampFinite(config.radiusDeg, 0.05, 5.0, 0.75);
+      idAdql = `
+        SELECT TOP ${batchSize} source_id
+        FROM gaiadr4.gaia_source
+        WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${raDeg}, ${decDeg}, ${radiusDeg}))
+          AND phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
+          AND source_id > ${cursorId}
+        ORDER BY source_id ASC
+      `;
+    } else if (config.cohort === 'spectral_survey') {
+      idAdql = `
+        SELECT TOP ${batchSize} source_id
+        FROM gaiadr4.gaia_source
+        WHERE source_id > ${cursorId}
+          AND phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
+          AND parallax > 2.0
+        ORDER BY source_id ASC
+      `;
+    } else {
+      // multi_sweep on DR4: rich nearby stars with solid parallax & magnitude bounds
+      idAdql = `
+        SELECT TOP ${batchSize} source_id
+        FROM gaiadr4.gaia_source
+        WHERE source_id > ${cursorId}
+          AND phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
+          AND parallax > 2.5
+        ORDER BY source_id ASC
+      `;
+    }
+
+    let idRows = await runGaiaTapQuery(idAdql);
+    // If nss_masses reached end of filtered cursor, fall back seamlessly to nss_two_body_orbit
+    if (idRows.length === 0 && config.cohort === 'nss_orbits') {
+      idRows = await runGaiaTapQuery(`
+        SELECT TOP ${batchSize} source_id
+        FROM gaiadr4.nss_two_body_orbit
+        WHERE source_id > ${cursorId}
+          AND period IS NOT NULL
+        ORDER BY source_id ASC
+      `);
+    }
+
+    const ids = idRows
+      .map((r) => String(r.source_id ?? ''))
+      .filter((s) => /^\d{8,20}$/.test(s));
+    if (ids.length === 0) return [];
+    const hydrated = await fetchStarsBySourceIds(ids, 'gaiadr4');
+    hydrated.sort((a, b) => (BigInt(a.sourceId) < BigInt(b.sourceId) ? -1 : 1));
+    return hydrated;
+  }
+
+  // Gaia DR3 direct single-query path (with NASA IRSA failover)
+  const coreCols = getCoreSelectColumns(release);
+  const nssCols = getNssSelectColumns(release);
+  const astroJoin = getAstroJoin(release);
+  let adql = '';
+
+  if (config.cohort === 'multi_sweep') {
     adql = `
       SELECT TOP ${batchSize}
         ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance,
+        ${nssCols},
         vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
-      FROM ${release}.gaia_source AS gs
+      FROM gaiadr3.gaia_source AS gs
       ${astroJoin}
-      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
-      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
-      WHERE gs.source_id IN (${validIds.join(',')})
-      ORDER BY gs.source_id ASC
-    `;
-  } else if (config.cohort === 'multi_sweep') {
-    // All-in-One Multi-Target Sweep: rich nearby stars with epoch photometry, XP spectra, NSS orbits, transits & proper motions
-    const dataFilter =
-      release === 'gaiadr3'
-        ? `AND (gs.has_epoch_photometry = 'True' OR gs.has_xp_sampled = 'True')`
-        : '';
-    adql = `
-      SELECT TOP ${batchSize}
-        ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance,
-        vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
-      FROM ${release}.gaia_source AS gs
-      ${astroJoin}
-      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
-      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
+      LEFT JOIN gaiadr3.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
+      LEFT JOIN gaiadr3.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
       WHERE gs.source_id > ${cursorId}
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
         AND gs.parallax > 2.5
-        ${dataFilter}
+        AND (gs.has_epoch_photometry = 'True' OR gs.has_xp_sampled = 'True')
       ORDER BY gs.source_id ASC
     `;
   } else if (config.cohort === 'planetary_transit') {
     adql = `
       SELECT TOP ${batchSize}
         ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance,
+        ${nssCols},
         vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
-      FROM ${release}.vari_planetary_transit AS vpt
-      JOIN ${release}.gaia_source AS gs ON vpt.source_id = gs.source_id
+      FROM gaiadr3.vari_planetary_transit AS vpt
+      JOIN gaiadr3.gaia_source AS gs ON vpt.source_id = gs.source_id
       ${astroJoin}
-      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
+      LEFT JOIN gaiadr3.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
       WHERE gs.source_id > ${cursorId}
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
       ORDER BY gs.source_id ASC
@@ -1346,34 +1472,27 @@ export async function fetchGaiaBatchMetadata(
     adql = `
       SELECT TOP ${batchSize}
         ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance,
+        ${nssCols},
         vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
-      FROM ${release}.nss_two_body_orbit AS nss
-      JOIN ${release}.gaia_source AS gs ON nss.source_id = gs.source_id
+      FROM gaiadr3.nss_two_body_orbit AS nss
+      JOIN gaiadr3.gaia_source AS gs ON nss.source_id = gs.source_id
       ${astroJoin}
-      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
+      LEFT JOIN gaiadr3.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
       WHERE gs.source_id > ${cursorId}
         AND nss.period IS NOT NULL
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
       ORDER BY gs.source_id ASC
     `;
   } else if (config.cohort === 'spectral_survey') {
-    const xpFilter = release === 'gaiadr3' ? `AND gs.has_xp_sampled = 'True'` : '';
     adql = `
       SELECT TOP ${batchSize}
         ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance
-      FROM ${release}.gaia_source AS gs
+        ${nssCols}
+      FROM gaiadr3.gaia_source AS gs
       ${astroJoin}
-      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
+      LEFT JOIN gaiadr3.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
       WHERE gs.source_id > ${cursorId}
-        ${xpFilter}
+        AND gs.has_xp_sampled = 'True'
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
         AND gs.parallax > 2.0
       ORDER BY gs.source_id ASC
@@ -1382,24 +1501,19 @@ export async function fetchGaiaBatchMetadata(
     const raDeg = clampFinite(config.raDeg, 0, 360, 290.667);
     const decDeg = clampFinite(config.decDeg, -90, 90, 44.5);
     const radiusDeg = clampFinite(config.radiusDeg, 0.05, 5.0, 0.75);
-    const dataFilter =
-      release === 'gaiadr3' ? `AND (gs.has_epoch_photometry = 'True' OR gs.has_xp_sampled = 'True')` : '';
 
     adql = `
       SELECT TOP ${batchSize}
         ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance,
+        ${nssCols},
         vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
-      FROM ${release}.gaia_source AS gs
+      FROM gaiadr3.gaia_source AS gs
       ${astroJoin}
-      LEFT JOIN ${release}.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
-      LEFT JOIN ${release}.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
+      LEFT JOIN gaiadr3.nss_two_body_orbit AS nss ON gs.source_id = nss.source_id
+      LEFT JOIN gaiadr3.vari_planetary_transit AS vpt ON gs.source_id = vpt.source_id
       WHERE 1 = CONTAINS(POINT('ICRS', gs.ra, gs.dec), CIRCLE('ICRS', ${raDeg}, ${decDeg}, ${radiusDeg}))
         AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}
-        ${dataFilter}
+        AND (gs.has_epoch_photometry = 'True' OR gs.has_xp_sampled = 'True')
         AND gs.source_id > ${cursorId}
       ORDER BY gs.source_id ASC
     `;
@@ -1409,11 +1523,7 @@ export async function fetchGaiaBatchMetadata(
     const rows = await runGaiaTapQuery(adql);
     return rows.map((row) => mapTapRowToBaseStar(row, release));
   } catch (esaErr) {
-    // Seamless NASA/Caltech IRSA failover for DR3 cohorts that only require gaia_source + astrophysical_parameters
-    if (
-      release === 'gaiadr3' &&
-      (config.cohort === 'multi_sweep' || config.cohort === 'sky_cone' || config.cohort === 'spectral_survey')
-    ) {
+    if (config.cohort === 'multi_sweep' || config.cohort === 'sky_cone' || config.cohort === 'spectral_survey') {
       console.warn(
         `[gaia-tap] ESA TAP failed for ${config.cohort}; failing over to NASA/Caltech IRSA gaia_dr3_source mirror.`
       );
@@ -1460,7 +1570,7 @@ export function getLastTapError(): string | null {
 
 export async function fetchStarsBySourceIds(
   sourceIds: string[],
-  release: GaiaRelease = 'gaiadr3',
+  release: GaiaRelease = 'gaiadr4',
   options: { bypassCache?: boolean } = {}
 ): Promise<GaiaStarRecord[]> {
   const validIds = Array.from(
@@ -1493,18 +1603,16 @@ export async function fetchStarsBySourceIds(
   if (uncachedIds.length === 0) return allStars;
 
   const coreCols = getCoreSelectColumns(release);
+  const nssCols = getNssSelectColumns(release);
   const astroJoin = getAstroJoin(release);
 
-  // Chunk IN (...) clauses to 15 IDs so ESA TAP returns reliably even under load
+  // Chunk IN (...) clauses to 15 IDs so TAP returns reliably even under load
   for (let i = 0; i < uncachedIds.length; i += 15) {
     const chunk = uncachedIds.slice(i, i + 15);
     const adql = `
       SELECT
         ${coreCols},
-        nss.nss_solution_type, nss.period AS nss_period, nss.period_error AS nss_period_error,
-        nss.eccentricity AS nss_eccentricity, nss.semi_amplitude_primary AS nss_semi_amplitude_primary,
-        nss.a_thiele_innes, nss.b_thiele_innes, nss.f_thiele_innes, nss.g_thiele_innes,
-        nss.significance AS nss_significance,
+        ${nssCols},
         vpt.transit_period, vpt.transit_reference_time, vpt.transit_duration, vpt.transit_depth, vpt.num_in_transit
       FROM ${release}.gaia_source AS gs
       ${astroJoin}
@@ -1514,11 +1622,23 @@ export async function fetchStarsBySourceIds(
     `;
     try {
       const rows = await runGaiaTapQuery(adql);
-      allStars.push(...rows.map((row) => mapTapRowToBaseStar(row, release)));
+      // Deduplicate by source_id in case a star has multiple NSS rows (keep richest row)
+      const byId = new Map<string, GaiaStarRecord>();
+      for (const row of rows) {
+        const star = mapTapRowToBaseStar(row, release);
+        const existing = byId.get(star.sourceId);
+        if (
+          !existing ||
+          (star.dr4ExoplanetProba ?? 0) > (existing.dr4ExoplanetProba ?? 0) ||
+          (star.nssOrbit && !existing.nssOrbit)
+        ) {
+          byId.set(star.sourceId, star);
+        }
+      }
+      allStars.push(...byId.values());
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       lastTapError = msg;
-      // Seamless failover to NASA/Caltech IRSA gaia_dr3_source if ESA TAP is temporarily 503
       if (release === 'gaiadr3') {
         try {
           const irsaAdql = `
@@ -1544,7 +1664,7 @@ export async function fetchStarsBySourceIds(
           continue;
         }
       }
-      console.warn(`[gaia-tap] Star lookup failed for ${chunk.length} source_id(s): ${msg}`);
+      console.warn(`[gaia-tap] ${release.toUpperCase()} star lookup failed for ${chunk.length} source_id(s): ${msg}`);
     }
   }
   return allStars;

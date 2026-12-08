@@ -67,7 +67,7 @@ function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
 
   return {
     name: String(body.name ?? `Gaia ${cohort.replace(/_/g, ' ')} scan`).slice(0, 80),
-    release: validateRelease(String(body.release ?? 'gaiadr3')),
+    release: validateRelease(String(body.release ?? 'gaiadr4')),
     cohort,
     batchSize: Math.min(Math.max(Number(body.batchSize ?? 6), 1), 25),
     maxStars: Math.min(Math.max(Number(body.maxStars ?? 24), 1), 50000),
@@ -249,17 +249,20 @@ async function startServer() {
   // --- Curated Discoveries & Candidate Inspector ---
   app.get('/api/candidates', (req, res) => {
     const minScoreParam = req.query.minScore ? Number(req.query.minScore) : undefined;
+    const minConfParam = req.query.minConfidence ? Number(req.query.minConfidence) : undefined;
     const minMultParam = req.query.minMultiplicity ? Number(req.query.minMultiplicity) : undefined;
     const multiHitOnly = req.query.multiHitOnly === 'true' || req.query.multiHitOnly === '1';
     const candidates = listCandidates({
       primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
+      release: req.query.release ? String(req.query.release) : undefined,
       noveltyStatus: req.query.noveltyStatus ? String(req.query.noveltyStatus) : undefined,
       triageStatus: req.query.triageStatus ? String(req.query.triageStatus) : undefined,
       minScore: minScoreParam,
+      minConfidence: minConfParam,
       minMultiplicity: minMultParam,
       multiHitOnly,
       search: req.query.search ? String(req.query.search) : undefined,
-      sortBy: req.query.sortBy ? String(req.query.sortBy) : 'score',
+      sortBy: req.query.sortBy ? String(req.query.sortBy) : 'confidence',
       limit: req.query.limit ? Number(req.query.limit) : 250,
     });
     res.json({ candidates });
@@ -269,8 +272,10 @@ async function startServer() {
     const format = String(req.query.format ?? 'csv').toLowerCase();
     const candidates = listCandidates({
       primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
+      release: req.query.release ? String(req.query.release) : undefined,
       noveltyStatus: req.query.noveltyStatus ? String(req.query.noveltyStatus) : undefined,
       triageStatus: req.query.triageStatus ? String(req.query.triageStatus) : undefined,
+      minConfidence: req.query.minConfidence ? Number(req.query.minConfidence) : undefined,
       minMultiplicity: req.query.minMultiplicity ? Number(req.query.minMultiplicity) : undefined,
       multiHitOnly: req.query.multiHitOnly === 'true' || req.query.multiHitOnly === '1',
       limit: 1000,
@@ -293,6 +298,9 @@ async function startServer() {
       'multiplicityLabel',
       'noveltyStatus',
       'triageStatus',
+      'confidencePercent',
+      'confidenceTier',
+      'confidenceBasis',
       'combinedScore',
       'dspScore',
       'mlScore',
@@ -301,8 +309,10 @@ async function startServer() {
       'transitDepthPpm',
       'planetRadiusEarth',
       'companionMinMassSolar',
+      'spectralType',
       'photGMeanMag',
       'teffK',
+      'distanceLy',
       'distancePc',
       'ra',
       'dec',
@@ -474,11 +484,13 @@ async function startServer() {
           ? Math.min(Math.max(Math.round(parsedTarget), 24), 25000)
           : undefined;
       const replaceSeeded = Boolean(body.replaceSeeded);
+      const release = validateRelease(String(body.release ?? 'gaiadr4'));
 
       const progress = scanOrchestrator.startSeedLiveMlTrainingDataset({
         mode,
         targetCount,
         replaceSeeded,
+        release,
       });
       res.status(202).json({ started: true, progress });
     } catch (err) {

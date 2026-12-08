@@ -25,6 +25,8 @@ export type NoveltyStatus = 'novel' | 'known_planet' | 'known_binary';
 
 export type TriageStatus = 'unreviewed' | 'watchlist' | 'dismissed';
 
+export type ConfidenceTier = 'Confirmed' | 'Very High' | 'High' | 'Moderate' | 'Tentative' | 'Low';
+
 export interface PhotometryPoint {
   time: number; // BJD - 2455197.5 (Gaia TBJD)
   band: 'G' | 'BP' | 'RP';
@@ -116,6 +118,18 @@ export interface GaiaStarRecord {
   nssOrbit: NssOrbitData | null;
   gaiaTransitHint: GaiaTransitHint | null;
   coMovingCompanions?: StellarCompanionComponent[];
+  // Gaia DR4 dedicated catalog enrichments (nss_masses, nss_multiplicity, vari_compact_companion)
+  dr4ExoplanetProba?: number | null;
+  dr4LowMassProba?: number | null;
+  dr4Mass1Solar?: number | null;
+  dr4Mass2Solar?: number | null;
+  dr4FluxRatio?: number | null;
+  dr4MultiplicityPairs?: number | null;
+  dr4RelatedSourceIds?: string[];
+  dr4CompactMassRatio?: number | null;
+  dr4CompactPeriodDays?: number | null;
+  dr4VariableBestClass?: string | null;
+  photometrySourceRelease?: GaiaRelease | null;
   epochPhotometry: PhotometryPoint[];
   xpSpectrum: SpectrumPoint[];
   rvsSpectrum: SpectrumPoint[];
@@ -162,6 +176,9 @@ export interface PhysicalEstimates {
   massMaxJupiter: number | null;
   semiMajorAxisAu: number | null;
   equilibriumTempK: number | null;
+  equilibriumTempC?: number | null;
+  insolationEarth?: number | null;
+  habitableZoneStatus?: 'Hot Interior' | 'Habitable Zone' | 'Cold Exterior' | null;
   massFunctionSolar: number | null;
   companionMinMassSolar: number | null;
   method: 'transit_bls' | 'rv_nss_orbit' | 'astrometric_nss' | 'aperiodic_dip' | 'spectral' | 'none';
@@ -243,6 +260,9 @@ export interface CandidateSummary {
   dspScore: number;
   mlScore: number | null;
   combinedScore: number;
+  confidencePercent: number;
+  confidenceTier: ConfidenceTier;
+  confidenceBasis: string;
   blsSnr: number;
   orbitalPeriodDays: number | null;
   transitDepthPpm: number | null;
@@ -250,7 +270,9 @@ export interface CandidateSummary {
   companionMinMassSolar: number | null;
   photGMeanMag: number | null;
   teffK: number | null;
+  spectralType?: string | null;
   distancePc: number | null;
+  distanceLy: number | null;
   ra: number;
   dec: number;
   summaryHypothesis: string;

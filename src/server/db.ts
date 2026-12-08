@@ -20,6 +20,7 @@ import type {
   ScanJobRecord,
   TriageStatus,
 } from '../shared/types.ts';
+import { computeDiscoveryConfidence, deriveSpectralType, PC_TO_LY } from '../shared/astro.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.resolve(DATA_DIR, 'gaia-sentinel.db');
@@ -437,13 +438,50 @@ function parseDetectedCategories(raw: unknown, fallbackPrimary: AnomalyClass): A
   return fallbackPrimary === 'quiet_star' ? [] : [fallbackPrimary];
 }
 
-function mapCandidateSummary(row: Record<string, unknown>): CandidateSummary {
+function mapCandidateSummary(
+  row: Record<string, unknown>,
+  optionalStar?: GaiaStarRecord | null
+): CandidateSummary {
   const primaryClass = String(row.primary_class) as AnomalyClass;
+  const noveltyStatus = String(row.novelty_status) as CandidateSummary['noveltyStatus'];
   const multiplicityOrder = Math.max(1, Number(row.multiplicity_order ?? 1));
   const multiplicityLabel =
     row.multiplicity_label && String(row.multiplicity_label).length > 0
       ? String(row.multiplicity_label)
       : multiplicityLabelFromOrder(multiplicityOrder);
+
+  const dspScore = Number(row.dsp_score);
+  const mlScore = row.ml_score !== null && row.ml_score !== undefined ? Number(row.ml_score) : null;
+  const blsSnr = Number(row.bls_snr ?? 0);
+  const teffK = row.teff_k !== null && row.teff_k !== undefined ? Number(row.teff_k) : null;
+  const distancePc =
+    row.distance_pc !== null && row.distance_pc !== undefined ? Number(row.distance_pc) : null;
+  const distanceLy =
+    distancePc !== null && Number.isFinite(distancePc) && distancePc > 0
+      ? Number((distancePc * PC_TO_LY).toFixed(1))
+      : null;
+
+  let binaryVetting: DspAnalysisResult['binaryVetting'] | null = null;
+  try {
+    if (row.dsp_json) {
+      const parsedDsp = JSON.parse(String(row.dsp_json)) as Partial<DspAnalysisResult>;
+      binaryVetting = parsedDsp.binaryVetting ?? null;
+    }
+  } catch {
+    binaryVetting = null;
+  }
+
+  const conf = computeDiscoveryConfidence({
+    primaryClass,
+    noveltyStatus,
+    dspScore,
+    mlScore,
+    blsSnr,
+    multiplicityOrder,
+    nasaMatched: noveltyStatus === 'known_planet' || Boolean(row.nasa_planet_name),
+    binaryVetting,
+    star: optionalStar ?? null,
+  });
 
   return {
     id: Number(row.id),
@@ -454,12 +492,16 @@ function mapCandidateSummary(row: Record<string, unknown>): CandidateSummary {
     detectedCategories: parseDetectedCategories(row.detected_categories_json, primaryClass),
     multiplicityOrder,
     multiplicityLabel,
-    noveltyStatus: String(row.novelty_status) as CandidateSummary['noveltyStatus'],
+    noveltyStatus,
     triageStatus: String(row.triage_status) as TriageStatus,
-    dspScore: Number(row.dsp_score),
-    mlScore: row.ml_score !== null && row.ml_score !== undefined ? Number(row.ml_score) : null,
+    dspScore,
+    mlScore,
     combinedScore: Number(row.combined_score),
-    blsSnr: Number(row.bls_snr ?? 0),
+    confidencePercent: conf.confidencePercent,
+    confidenceTier: conf.confidenceTier,
+    confidenceBasis: conf.confidenceBasis,
+    spectralType: deriveSpectralType(teffK, optionalStar?.logg ?? null),
+    blsSnr,
     orbitalPeriodDays: row.orbital_period_days !== null && row.orbital_period_days !== undefined ? Number(row.orbital_period_days) : null,
     transitDepthPpm: row.transit_depth_ppm !== null && row.transit_depth_ppm !== undefined ? Number(row.transit_depth_ppm) : null,
     planetRadiusEarth: row.planet_radius_earth !== null && row.planet_radius_earth !== undefined ? Number(row.planet_radius_earth) : null,
@@ -468,8 +510,9 @@ function mapCandidateSummary(row: Record<string, unknown>): CandidateSummary {
         ? Number(row.companion_min_mass_solar)
         : null,
     photGMeanMag: row.phot_g_mean_mag !== null && row.phot_g_mean_mag !== undefined ? Number(row.phot_g_mean_mag) : null,
-    teffK: row.teff_k !== null && row.teff_k !== undefined ? Number(row.teff_k) : null,
-    distancePc: row.distance_pc !== null && row.distance_pc !== undefined ? Number(row.distance_pc) : null,
+    teffK,
+    distancePc,
+    distanceLy,
     ra: Number(row.ra),
     dec: Number(row.dec),
     summaryHypothesis: String(row.summary_hypothesis),
@@ -542,9 +585,11 @@ export function upsertCandidate(params: {
 
 export function listCandidates(filters: {
   primaryClass?: string;
+  release?: string;
   noveltyStatus?: string;
   triageStatus?: string;
   minScore?: number;
+  minConfidence?: number;
   minMultiplicity?: number;
   multiHitOnly?: boolean;
   search?: string;
@@ -567,6 +612,10 @@ export function listCandidates(filters: {
       where.push(`(primary_class = ? OR detected_categories_json LIKE ?)`);
       params.push(filters.primaryClass, `%"${filters.primaryClass}"%`);
     }
+  }
+  if (filters.release && filters.release !== 'all') {
+    where.push('release = ?');
+    params.push(filters.release);
   }
   if (filters.noveltyStatus && filters.noveltyStatus !== 'all') {
     where.push('novelty_status = ?');
@@ -595,14 +644,20 @@ export function listCandidates(filters: {
 
   const orderMap: Record<string, string> = {
     score: 'combined_score DESC',
+    confidence: 'combined_score DESC',
     multiplicity: 'multiplicity_order DESC, combined_score DESC',
     planets_first: `CASE WHEN primary_class IN ('transit_planet', 'rv_astrometric_planet') THEN 0 WHEN detected_categories_json LIKE '%"transit_planet"%' OR detected_categories_json LIKE '%"rv_astrometric_planet"%' THEN 1 ELSE 2 END ASC, combined_score DESC`,
     snr: 'bls_snr DESC',
+    distance: 'CASE WHEN distance_pc IS NULL OR distance_pc <= 0 THEN 1 ELSE 0 END ASC, distance_pc ASC',
     period: 'CASE WHEN orbital_period_days IS NULL THEN 1 ELSE 0 END ASC, orbital_period_days ASC',
     newest: 'updated_at DESC',
   };
   const orderClause = orderMap[filters.sortBy ?? 'score'] ?? 'combined_score DESC';
   const limit = Math.min(Math.max(Number(filters.limit ?? 250), 1), 1000);
+  const needsPostFilterOrSort =
+    filters.sortBy === 'confidence' ||
+    (typeof filters.minConfidence === 'number' && !Number.isNaN(filters.minConfidence) && filters.minConfidence > 0);
+  const sqlLimit = needsPostFilterOrSort ? Math.min(1000, Math.max(limit * 3, 500)) : limit;
 
   const sql = `
     SELECT * FROM candidates
@@ -611,8 +666,16 @@ export function listCandidates(filters: {
     LIMIT ?
   `;
 
-  const rows = db.prepare(sql).all(...params, limit) as Record<string, unknown>[];
-  return rows.map(mapCandidateSummary);
+  const rows = db.prepare(sql).all(...params, sqlLimit) as Record<string, unknown>[];
+  let mapped = rows.map((r) => mapCandidateSummary(r));
+
+  if (typeof filters.minConfidence === 'number' && !Number.isNaN(filters.minConfidence) && filters.minConfidence > 0) {
+    mapped = mapped.filter((c) => c.confidencePercent >= filters.minConfidence!);
+  }
+  if (filters.sortBy === 'confidence') {
+    mapped.sort((a, b) => b.confidencePercent - a.confidencePercent || b.combinedScore - a.combinedScore);
+  }
+  return mapped.slice(0, limit);
 }
 
 export function getCandidateDetail(id: number): CandidateDetail | null {
@@ -620,7 +683,7 @@ export function getCandidateDetail(id: number): CandidateDetail | null {
   if (!row) return null;
   const star = getCachedStar(String(row.source_id));
   if (!star) return null;
-  const summary = mapCandidateSummary(row);
+  const summary = mapCandidateSummary(row, star);
   const parsedDsp = JSON.parse(String(row.dsp_json)) as DspAnalysisResult;
 
   // Backfill older cached candidate rows gracefully
@@ -1074,6 +1137,7 @@ export function getDashboardStats(): {
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
+  geminiConfigured: boolean;
   storage: DatabaseDiskStats;
 } {
   const stars = db.prepare(`SELECT COUNT(*) AS c FROM gaia_stars`).get() as { c: number };
@@ -1097,6 +1161,9 @@ export function getDashboardStats(): {
     .prepare(`SELECT COUNT(*) AS c FROM scan_jobs WHERE status = 'running'`)
     .get() as { c: number };
 
+  const geminiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+  const geminiConfigured = geminiKey.length > 0 && geminiKey !== 'MY_GEMINI_API_KEY';
+
   return {
     totalCachedStars: Number(stars.c),
     totalCandidates: Number(cands.c),
@@ -1108,6 +1175,7 @@ export function getDashboardStats(): {
     watchlistCount: Number(watch.c),
     activeJobs: Number(running.c),
     databasePath: DB_PATH,
+    geminiConfigured,
     storage: getDatabaseDiskStats(),
   };
 }

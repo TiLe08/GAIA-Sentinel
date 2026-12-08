@@ -16,7 +16,7 @@ const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'discoveries', label: 'Discoveries' },
   { id: 'inspector', label: 'Inspector' },
   { id: 'calibration', label: 'Calibration' },
-  { id: 'guide', label: 'Guide' },
+  { id: 'guide', label: 'Setup & Guide' },
 ];
 
 export default function App() {
@@ -104,10 +104,10 @@ export default function App() {
       return;
     }
 
-    // No job exists yet: spin up a default live Gaia DR3 All-in-One Multi-Target Sweep
+    // No job exists yet: spin up a default live Gaia DR4 All-in-One Multi-Target Sweep
     const { job } = await api.createScan({
-      name: 'Gaia DR3 All-in-One Multi-Target Sweep',
-      release: 'gaiadr3',
+      name: 'Gaia DR4 All-in-One Multi-Target Sweep',
+      release: 'gaiadr4',
       cohort: 'multi_sweep',
       batchSize: 6,
       maxStars: 24,
@@ -249,6 +249,7 @@ export default function App() {
             candidateId={selectedCandidateId}
             onSelectCandidateId={(id) => setSelectedCandidateId(id)}
             onNavigateDiscoveries={() => setActiveTab('discoveries')}
+            onNavigateGuide={() => setActiveTab('guide')}
             onStatsChanged={() => void refreshGlobalState()}
           />
         )}
@@ -335,6 +336,8 @@ export default function App() {
 
         {activeTab === 'guide' && (
           <GuideView
+            geminiConfigured={Boolean(stats?.geminiConfigured)}
+            databasePath={stats?.databasePath}
             onNavigateScanner={() => setActiveTab('scanner')}
             onNavigateDiscoveries={() => setActiveTab('discoveries')}
             onNavigateCalibration={() => {

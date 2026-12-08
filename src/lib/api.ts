@@ -4,6 +4,7 @@ import type {
   CandidateDetail,
   CandidateSummary,
   DatabaseDiskStats,
+  GaiaRelease,
   GeminiDossier,
   MlModelMetrics,
   MlModelRecord,
@@ -28,6 +29,7 @@ export interface DashboardStats {
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
+  geminiConfigured?: boolean;
   storage?: DatabaseDiskStats;
   archiveTransport?: {
     activePhotometrySource: 'esa_cdn77_bulk' | 'esa_datalink';
@@ -187,10 +189,11 @@ export const api = {
     mode?: 'standard' | 'expanded' | 'deep' | 'custom';
     targetCount?: number;
     replaceSeeded?: boolean;
+    release?: GaiaRelease;
   }) =>
     requestJson<{ started: boolean; progress: MlSeedProgress }>('/api/ml/seed-dataset', {
       method: 'POST',
-      body: JSON.stringify(options ?? { mode: 'expanded' }),
+      body: JSON.stringify(options ?? { mode: 'expanded', release: 'gaiadr4' }),
     }),
 
   stopMlSeedHarvest: () =>
