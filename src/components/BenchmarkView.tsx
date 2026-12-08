@@ -49,7 +49,7 @@ export const BenchmarkView: React.FC<BenchmarkViewProps> = ({
               Verify that Gaia Sentinel works end-to-end before launching long sky scans. This live suite pulls real
               ESA Gaia DR3 photometry, spectra, and non-single-star orbits for confirmed hot Jupiters (
               <span className="font-mono text-emerald-300">WASP-19 b</span>,{' '}
-              <span className="font-mono text-emerald-300">TrES-1 b</span>,{' '}
+              <span className="font-mono text-emerald-300">WASP-18 b</span>,{' '}
               <span className="font-mono text-emerald-300">HD 189733 b</span>), the astrometric/RV planet{' '}
               <span className="font-mono text-emerald-300">HD 81040 b</span>, the dormant stellar-mass black hole
               binary <span className="font-mono text-amber-300">Gaia BH1</span>, plus live Gaia eclipsing-binary

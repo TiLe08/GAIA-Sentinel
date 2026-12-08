@@ -170,6 +170,24 @@ try {
   // Ignore if index already exists
 }
 
+// One-time idempotent cleanup of legacy duplicate benchmark candidate rows (job_id LIKE 'bench-%')
+try {
+  db.exec(`
+    DELETE FROM candidates
+    WHERE (job_id LIKE 'bench-%' OR job_id = 'benchmark-calibration')
+      AND id NOT IN (
+        SELECT MAX(id) FROM candidates
+        WHERE job_id LIKE 'bench-%' OR job_id = 'benchmark-calibration'
+        GROUP BY source_id
+      );
+    UPDATE candidates
+    SET job_id = 'benchmark-calibration'
+    WHERE job_id LIKE 'bench-%';
+  `);
+} catch {
+  // Ignore cleanup errors on locked or fresh DB
+}
+
 export function getDatabaseFilePath(): string {
   return DB_PATH;
 }

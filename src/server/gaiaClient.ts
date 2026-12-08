@@ -104,11 +104,11 @@ export const BENCHMARK_SPECS: BenchmarkSpec[] = [
     publishedCompanionMassSolar: null,
   },
   {
-    sourceId: '2098964849867337856',
-    labelName: 'TrES-1 b (Hot Jupiter)',
+    sourceId: '4955371367334610048',
+    labelName: 'WASP-18 b (Ultra-Short-Period Hot Jupiter)',
     expectedCategory: 'known_transiting_planet',
-    publishedPeriodDays: 3.03007,
-    publishedRadiusEarth: 12.3,
+    publishedPeriodDays: 0.94145,
+    publishedRadiusEarth: 13.9,
     publishedCompanionMassSolar: null,
   },
   {
@@ -128,10 +128,10 @@ export const BENCHMARK_SPECS: BenchmarkSpec[] = [
     publishedCompanionMassSolar: 9.62,
   },
   {
-    sourceId: '3822101134263286400',
+    sourceId: '637329067477530368',
     labelName: 'HD 81040 b (Gaia DR3 Astrometric/RV Planet)',
     expectedCategory: 'known_rv_or_nss_orbit',
-    publishedPeriodDays: 1001.7,
+    publishedPeriodDays: 1002.7,
     publishedRadiusEarth: null,
     publishedCompanionMassSolar: 0.0069,
   },

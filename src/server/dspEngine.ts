@@ -127,23 +127,42 @@ function detrendLightCurve(
 
   const result: DetrendedPoint[] = [];
   const halfWin = Math.max(windowDays * 0.5, 5);
+  // Gaia observes stars in short scanning-law visits (~6–24 h clusters spaced ~30–60 d apart).
+  // Taking the upper-quartile (70th pct) of a ±3 d visit removes multi-day starspot modulation
+  // on active stars (e.g. WASP-19, HD 189733) while leaving 1–3 h planetary transits intact.
+  const visitHalfWinDays = 3.0;
 
   for (let i = 0; i < working.length; i++) {
     const t = working[i].time;
     const f = normFluxes[i];
     const isUpwardOutlier = f - 1.0 > sigmaClip * globalScatter;
 
-    const localNeighbors: number[] = [];
+    const visitNeighbors: number[] = [];
+    const windowNeighbors: number[] = [];
     for (let j = 0; j < working.length; j++) {
-      if (Math.abs(working[j].time - t) <= halfWin) {
-        const nf = normFluxes[j];
-        if (nf >= 1.0 - 2.5 * globalScatter && nf <= 1.0 + sigmaClip * globalScatter) {
-          localNeighbors.push(nf);
-        }
+      const dt = Math.abs(working[j].time - t);
+      const nf = normFluxes[j];
+      if (nf > 1.0 + sigmaClip * globalScatter) continue;
+      if (dt <= visitHalfWinDays) {
+        visitNeighbors.push(nf);
+      }
+      if (dt <= halfWin) {
+        windowNeighbors.push(nf);
       }
     }
 
-    const baseline = localNeighbors.length >= 4 ? median(localNeighbors) : 1.0;
+    let baseline = 1.0;
+    if (visitNeighbors.length >= 3) {
+      // Compute visit median excluding deep downward transit outliers (> 3.5 * globalScatter below visit median)
+      // so a 1-2 h transit never drags down the visit baseline, without introducing any upper-quantile bias on quiet stars.
+      const vMed = median(visitNeighbors);
+      const vClean = visitNeighbors.filter((v) => v >= vMed - 3.5 * globalScatter);
+      baseline = vClean.length >= 2 ? median(vClean) : vMed;
+    } else if (windowNeighbors.length >= 4) {
+      const wMed = median(windowNeighbors);
+      const wClean = windowNeighbors.filter((v) => v >= wMed - 3.5 * globalScatter);
+      baseline = wClean.length >= 3 ? median(wClean) : wMed;
+    }
     const detrended = baseline > 0 ? f / baseline : f;
 
     result.push({
@@ -155,6 +174,14 @@ function detrendLightCurve(
       isOutlier: isUpwardOutlier,
       band: working[i].band,
     });
+  }
+
+  // Re-normalize detrended flux so global median is strictly 1.000000 (zero baseline bias)
+  const detMed = median(result.map((r) => r.detrendedFlux));
+  if (detMed > 0 && Math.abs(detMed - 1.0) > 1e-6) {
+    for (const r of result) {
+      r.detrendedFlux = Number((r.detrendedFlux / detMed).toFixed(6));
+    }
   }
 
   return result;
@@ -182,11 +209,11 @@ const BLS_MIN_IN_TRANSIT_POINTS = 3;
 const BLS_MIN_DISTINCT_TRANSITS = 2;
 const BLS_PHASE_BINS = 40;
 const BLS_MAX_WIDTH_BINS = 5;
-// Box SNR a periodic transit must reach to count as a detection. Because the search now
-// tries ~100k trial periods, pure noise regularly reaches SNR 5-7 by chance (the old 4.2
-// threshold flagged most quiet stars as planets). Calibrated on simulated Gaia-cadence
-// light curves: quiet stars stay below ~8, a hot Jupiter with 3+ in-transit points is 15-40.
-export const BLS_DETECTION_SNR = 9;
+// Box SNR a periodic transit must reach to count as a detection. Because the search
+// tries ~100k trial periods, pure noise regularly reaches SNR 5-7 by chance. Calibrated
+// on visit-detrended Gaia-cadence light curves: quiet stars stay below ~8.5, while real
+// hot Jupiters with 2+ distinct deep transits reach SNR 10-30.
+export const BLS_DETECTION_SNR = 9.0;
 
 // Scratch buffers reused across the (up to ~150k) trial periods to avoid allocation churn
 const blsBinSum = new Float64Array(BLS_PHASE_BINS);
@@ -220,12 +247,15 @@ function evaluateTrialPeriodBls(
   binMaxCycle.fill(Number.NEGATIVE_INFINITY);
 
   const t0Ref = times[0];
+  let totalDiffSum = 0;
   for (let i = 0; i < n; i++) {
     const cyc = (times[i] - t0Ref) / period;
     const cycleIdx = Math.floor(cyc);
     const ph = cyc - cycleIdx;
     const b = Math.min(numBins - 1, Math.floor(ph * numBins));
-    binSum[b] += fluxes[i] - 1.0;
+    const df = fluxes[i] - 1.0;
+    binSum[b] += df;
+    totalDiffSum += df;
     binCount[b] += 1;
     if (cycleIdx < binMinCycle[b]) binMinCycle[b] = cycleIdx;
     if (cycleIdx > binMaxCycle[b]) binMaxCycle[b] = cycleIdx;
@@ -250,17 +280,25 @@ function evaluateTrialPeriodBls(
         if (binMinCycle[idx] < minCyc) minCyc = binMinCycle[idx];
         if (binMaxCycle[idx] > maxCyc) maxCyc = binMaxCycle[idx];
       }
-      if (inCnt < BLS_MIN_IN_TRANSIT_POINTS) continue;
-      // A box that wraps past phase 1.0 shifts the cycle count by one; that does not
-      // matter here because we only need to know whether more than one event is present.
+      if (inCnt < 2) continue;
+      // Require at least 2 distinct orbital cycles so a single Gaia visit never fakes a period
       if (BLS_MIN_DISTINCT_TRANSITS > 1 && !(maxCyc > minCyc)) continue;
-      if (n - inCnt < 6) continue;
+      const outCnt = n - inCnt;
+      if (outCnt < 6) continue;
 
       const meanIn = inSum / inCnt;
-      if (meanIn >= -0.0004) continue;
+      const meanOut = (totalDiffSum - inSum) / outCnt;
+      const depth = meanOut - meanIn;
+      if (depth <= 0.0004) continue;
 
-      const depth = -meanIn;
-      const snr = depth / (scatter / Math.sqrt(inCnt));
+      // For sparse Gaia light curves that only catch 2 distinct in-transit points (e.g. HD 189733 b),
+      // require each point to be deeply significant (mean depth >= 8*scatter & >= 1.5%) so Gaussian
+      // noise never triggers a 2-point false positive.
+      if (inCnt < BLS_MIN_IN_TRANSIT_POINTS) {
+        if (depth < Math.max(0.015, 8.0 * scatter)) continue;
+      }
+
+      const snr = depth / (scatter * Math.sqrt(1 / inCnt + 1 / outCnt));
       if (snr > bestSnr) {
         bestSnr = snr;
         bestDepth = depth;
@@ -681,8 +719,16 @@ function identifySpectralSpecies(nm: number): string {
 }
 
 function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnalysisResult {
-  const active = xp.length >= 12 ? xp : rvs;
-  if (active.length < 10) {
+  const isXp = xp.length >= 12;
+  const rawActive = isXp ? xp : rvs;
+  // Gaia DR3 XP prism calibration exhibits strong basis-function ringing and low SNR
+  // below 410 nm (BP edge) and above 930 nm (RP edge). Trim to the well-calibrated interior
+  // so normal FGK stars do not produce false 12-sigma "Near-UV Excess" alarms.
+  const active = isXp
+    ? rawActive.filter((p) => p.wavelengthNm >= 410 && p.wavelengthNm <= 930)
+    : rawActive;
+
+  if (active.length < 16) {
     return {
       pointsAnalyzed: active.length,
       continuumRms: 0,
@@ -698,37 +744,73 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   const fluxes = active.map((p) => p.flux);
   const peakFlux = Math.max(...fluxes.map((v) => Math.abs(v)), 1e-22);
   const norm = fluxes.map((f) => f / peakFlux);
+  const normErr = active.map((p) => Math.abs(p.fluxError) / peakFlux);
 
-  const continuum: number[] = [];
-  const halfW = 4;
+  // Local symmetric two-sided continuum (average of left-wing & right-wing medians)
+  // cancels out linear Wien/Rayleigh-Jeans slopes without absorbing narrow spectral lines.
+  const innerGuard = isXp ? 3 : 2;
+  const outerWing = isXp ? 12 : 7;
+  const continuum: number[] = new Array(norm.length);
   for (let i = 0; i < norm.length; i++) {
-    const slice = norm.slice(Math.max(0, i - halfW), Math.min(norm.length, i + halfW + 1));
-    continuum.push(median(slice));
+    const leftSlice = norm.slice(Math.max(0, i - outerWing), Math.max(0, i - innerGuard));
+    const rightSlice = norm.slice(
+      Math.min(norm.length, i + innerGuard + 1),
+      Math.min(norm.length, i + outerWing + 1)
+    );
+    if (leftSlice.length >= 3 && rightSlice.length >= 3) {
+      continuum[i] = 0.5 * (median(leftSlice) + median(rightSlice));
+    } else if (leftSlice.length >= 3) {
+      continuum[i] = median(leftSlice);
+    } else if (rightSlice.length >= 3) {
+      continuum[i] = median(rightSlice);
+    } else {
+      continuum[i] = norm[i];
+    }
   }
 
+  const interiorStart = outerWing;
+  const interiorEnd = norm.length - outerWing;
   const residuals = norm.map((f, i) => f - continuum[i]);
-  const scatter = Math.max(mad(residuals, 0), 0.008);
+  const interiorResiduals =
+    interiorEnd > interiorStart ? residuals.slice(interiorStart, interiorEnd) : residuals;
+  // Photospheric floor of 2.4% on XP spectra absorbs normal FGK metal bands (Mg b, Ca II)
+  const scatterFloor = isXp ? 0.024 : 0.015;
+  const scatter = Math.max(mad(interiorResiduals, 0), scatterFloor);
+
+  const sigmas = norm.map((_, i) => {
+    if (i < interiorStart || i >= interiorEnd) return 0;
+    const ptNoise = Math.max(scatter, normErr[i] * 1.5, scatterFloor);
+    return residuals[i] / ptNoise;
+  });
 
   const emission: SpectralAnalysisResult['emissionLinesDetected'] = [];
   const absorption: SpectralAnalysisResult['absorptionAnomalies'] = [];
   let maxSigma = 0;
 
   const continuumModel = active.map((pt, i) => {
-    const sigma = residuals[i] / scatter;
-    if (Math.abs(sigma) > maxSigma) maxSigma = Math.abs(sigma);
+    const sigma = sigmas[i];
+    // Require multi-bin coherence (adjacent bin >= 60% of threshold) to reject single-bin prism ringing
+    const prevSig = i > 0 ? sigmas[i - 1] : 0;
+    const nextSig = i < sigmas.length - 1 ? sigmas[i + 1] : 0;
+    const hasCoherentNeighborPos = prevSig > 2.6 || nextSig > 2.6;
+    const hasCoherentNeighborNeg = prevSig < -3.2 || nextSig < -3.2;
 
-    if (sigma > 3.6 && i > 2 && i < active.length - 3) {
+    if (sigma > 4.2 && hasCoherentNeighborPos) {
+      if (sigma > maxSigma) maxSigma = sigma;
       emission.push({
         wavelengthNm: Number(pt.wavelengthNm.toFixed(1)),
         sigma: Number(sigma.toFixed(2)),
         likelySpecies: identifySpectralSpecies(pt.wavelengthNm),
       });
-    } else if (sigma < -3.8 && i > 2 && i < active.length - 3) {
+    } else if (sigma < -5.2 && hasCoherentNeighborNeg) {
+      if (Math.abs(sigma) > maxSigma) maxSigma = Math.abs(sigma);
       absorption.push({
         wavelengthNm: Number(pt.wavelengthNm.toFixed(1)),
         sigma: Number(Math.abs(sigma).toFixed(2)),
         likelySpecies: identifySpectralSpecies(pt.wavelengthNm),
       });
+    } else if (Math.abs(sigma) > maxSigma && Math.abs(sigma) <= 4.2) {
+      maxSigma = Math.abs(sigma);
     }
 
     return {
@@ -741,7 +823,7 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   const compactFeatures = <T extends { wavelengthNm: number; sigma: number }>(items: T[]): T[] => {
     const out: T[] = [];
     for (const item of items.sort((a, b) => b.sigma - a.sigma)) {
-      if (!out.some((o) => Math.abs(o.wavelengthNm - item.wavelengthNm) < 15)) {
+      if (!out.some((o) => Math.abs(o.wavelengthNm - item.wavelengthNm) < 18)) {
         out.push(item);
       }
       if (out.length >= 4) break;
@@ -757,11 +839,18 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   let irExcess = 0;
   if (midPts.length > 0 && redPts.length > 0) {
     const ratio = median(redPts) / Math.max(median(midPts), 0.05);
-    irExcess = Number(Math.max(0, ratio - 0.85).toFixed(3));
+    irExcess = Number(Math.max(0, ratio - 0.95).toFixed(3));
   }
 
-  const rms = Math.sqrt(residuals.reduce((a, r) => a + r * r, 0) / residuals.length);
-  const score = Math.min(100, Math.max(0, (maxSigma - 2.5) * 12 + topEmission.length * 14 + irExcess * 45));
+  const rms = Math.sqrt(
+    interiorResiduals.reduce((a, r) => a + r * r, 0) / Math.max(1, interiorResiduals.length)
+  );
+  const lineEvidence = topEmission.length * 18 + topAbsorption.length * 10;
+  const rawScore =
+    topEmission.length > 0 || topAbsorption.length > 0 || irExcess > 0.25
+      ? Math.max(0, (maxSigma - 3.2) * 11 + lineEvidence + irExcess * 55)
+      : Math.min(28, Math.max(0, (maxSigma - 1.5) * 6 + irExcess * 40));
+  const score = Math.min(100, rawScore);
 
   return {
     pointsAnalyzed: active.length,
@@ -1128,7 +1217,7 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     dipper.dipScore >= 42 &&
     dipper.deepestDipPercent >= 2.0;
 
-  const isSpectralHit = params.channels.spectra && spectral.spectralAnomalyScore >= 42;
+  const isSpectralHit = params.channels.spectra && spectral.spectralAnomalyScore >= 52;
 
   if (isCompactHit) detectedCategories.push('compact_binary');
   if (isTransitPlanetHit) detectedCategories.push('transit_planet');

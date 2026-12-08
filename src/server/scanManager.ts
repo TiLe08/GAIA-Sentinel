@@ -500,7 +500,7 @@ class ScanOrchestrator extends EventEmitter {
 
       const candidateId = upsertCandidate({
         star: enriched,
-        jobId: runId,
+        jobId: 'benchmark-calibration',
         dsp,
         nasaMatch,
         mlScore,
@@ -520,15 +520,22 @@ class ScanOrchestrator extends EventEmitter {
       let passed = false;
       let note = '';
       if (spec.expectedCategory === 'known_transiting_planet') {
-        passed = (dsp.primaryClass === 'transit_planet' || nasaMatch.matched) && (periodErrPct === null || periodErrPct < 12 || nasaMatch.matched);
-        note = nasaMatch.matched
-          ? `Recovered ${dsp.primaryClass.replace(/_/g, ' ')} & cross-matched NASA ${nasaMatch.planetName}.`
-          : `Recovered ${dsp.primaryClass.replace(/_/g, ' ')} (SNR ${dsp.blsSnr.toFixed(1)}).`;
+        const transitRecovered =
+          dsp.primaryClass === 'transit_planet' || dsp.detectedCategories.includes('transit_planet');
+        const periodAccurate = periodErrPct !== null && periodErrPct < 12;
+        passed = transitRecovered && (periodAccurate || (nasaMatch.matched && dsp.blsSnr >= 8.2));
+        note = transitRecovered
+          ? nasaMatch.matched
+            ? `Recovered transit planet (P = ${recP?.toFixed(4) ?? 'N/A'} d, SNR ${dsp.blsSnr.toFixed(1)}) & cross-matched NASA ${nasaMatch.planetName}.`
+            : `Recovered transit planet (P = ${recP?.toFixed(4) ?? 'N/A'} d, SNR ${dsp.blsSnr.toFixed(1)}).`
+          : `Missed transit recovery (classified as ${dsp.primaryClass.replace(/_/g, ' ')}, BLS SNR ${dsp.blsSnr.toFixed(1)}).`;
       } else if (spec.expectedCategory === 'known_compact_binary') {
         passed = dsp.primaryClass === 'compact_binary' || dsp.binaryVetting.compactObjectCandidate;
         note = `Derived dark companion M2 >= ${dsp.physicalEstimates.companionMinMassSolar?.toFixed(2) ?? 'N/A'} M_sun via Gaia NSS astrometric orbit.`;
       } else if (spec.expectedCategory === 'known_rv_or_nss_orbit') {
-        passed = dsp.primaryClass === 'rv_astrometric_planet' || nasaMatch.matched;
+        passed =
+          dsp.primaryClass === 'rv_astrometric_planet' ||
+          dsp.detectedCategories.includes('rv_astrometric_planet');
         note = nasaMatch.matched
           ? `Matched NASA ${nasaMatch.planetName} and recovered NSS period ${recP?.toFixed(1) ?? 'N/A'} d.`
           : `Recovered NSS period ${recP?.toFixed(1) ?? 'N/A'} d.`;
@@ -578,7 +585,7 @@ class ScanOrchestrator extends EventEmitter {
 
       const candidateId = upsertCandidate({
         star: enriched,
-        jobId: runId,
+        jobId: 'benchmark-calibration',
         dsp,
         nasaMatch,
         mlScore,

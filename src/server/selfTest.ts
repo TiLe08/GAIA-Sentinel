@@ -16,7 +16,7 @@ import {
 } from './gaiaClient.ts';
 import type { GaiaStarRecord } from '../shared/types.ts';
 
-export const SELF_TEST_VERSION = '2026-12-08a';
+export const SELF_TEST_VERSION = '2026-12-08b';
 
 const WASP19 = '5411736896952029568';
 const GAIA_BH1 = '4373465352415301632';
