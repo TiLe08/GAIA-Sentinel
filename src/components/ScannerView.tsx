@@ -133,11 +133,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-[350px_1fr]">
       {/* Left Control & Parameter Rail */}
       <aside className="border border-[#1C2633] bg-[#0B1016] p-5">
-        <div className="mb-4 flex items-center justify-between border-b border-[#1C2633] pb-3">
-          <h2 className="font-display text-base font-semibold tracking-wide text-slate-100">
-            Batch Scan Configuration
-          </h2>
-          <span className="font-mono text-xs text-slate-400">TAP + DataLink</span>
+        <div className="mb-4 border-b border-[#1C2633] pb-3">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-base font-semibold tracking-wide text-slate-100">
+              Batch Scan Configuration
+            </h2>
+            <span className="font-mono text-xs text-emerald-400">
+              {stats?.archiveTransport?.dataLinkBypassed ? 'CDN77 Bulk Edge' : 'Multi-Mirror TAP'}
+            </span>
+          </div>
+          <p className="mt-1 font-mono text-[10px] text-slate-500">
+            {stats?.archiveTransport?.dataLinkBypassed
+              ? `ESA DataLink 503 bypassed · DR3 light curves & spectra streaming via cdn.gea.esac.esa.int (${stats.archiveTransport.mirrors.cdnBulkHits} hydrated)`
+              : 'Auto-failover: ESA TAP · ARI Heidelberg DR4 · NASA IRSA DR3 · ESA CDN77 Bulk Edge'}
+          </p>
         </div>
 
         <form onSubmit={handleLaunchNewJob} className="space-y-4">

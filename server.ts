@@ -21,7 +21,7 @@ import {
   upsertMlTrainingSample,
 } from './src/server/db.ts';
 import { ML_FEATURE_NAMES, runMultiModalDsp } from './src/server/dspEngine.ts';
-import { validateRelease } from './src/server/gaiaClient.ts';
+import { getArchiveTransportStatus, validateRelease } from './src/server/gaiaClient.ts';
 import { generateAstrophysicalReview } from './src/server/geminiTriage.ts';
 import {
   predictWithActiveModel,
@@ -121,7 +121,10 @@ async function startServer() {
   });
 
   app.get('/api/stats', (_req, res) => {
-    res.json(getDashboardStats());
+    res.json({
+      ...getDashboardStats(),
+      archiveTransport: getArchiveTransportStatus(),
+    });
   });
 
   // --- Scan Jobs & Resumable Checkpoints ---

@@ -1,0 +1,352 @@
+import readline from 'node:readline';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
+import zlib from 'node:zlib';
+
+const ALLOWED_CDN_HOSTS = new Set(['cdn.gea.esac.esa.int', 'gaia-dr4.eu-1.cdn77-storage.com']);
+const CDN_DATA_BASE = 'https://cdn.gea.esac.esa.int';
+const CDN_INDEX_BASE = 'https://gaia-dr4.eu-1.cdn77-storage.com';
+
+export type CdnProductType = 'EPOCH_PHOTOMETRY' | 'XP_SAMPLED' | 'RVS';
+
+interface ProductSpec {
+  prefix: string;
+  filePrefix: string;
+}
+
+const PRODUCT_SPECS: Record<CdnProductType, ProductSpec> = {
+  EPOCH_PHOTOMETRY: {
+    prefix: 'Gaia/gdr3/Photometry/epoch_photometry/',
+    filePrefix: 'EpochPhotometry_',
+  },
+  XP_SAMPLED: {
+    prefix: 'Gaia/gdr3/Spectroscopy/xp_sampled_mean_spectrum/',
+    filePrefix: 'XpSampledMeanSpectrum_',
+  },
+  RVS: {
+    prefix: 'Gaia/gdr3/Spectroscopy/rvs_mean_spectrum/',
+    filePrefix: 'RvsMeanSpectrum_',
+  },
+};
+
+interface ShardEntry {
+  minHp8: number;
+  maxHp8: number;
+  key: string;
+}
+
+const shardCache = new Map<CdnProductType, Map<string, ShardEntry>>();
+
+function assertAllowedCdnUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' || !ALLOWED_CDN_HOSTS.has(parsed.hostname)) {
+    throw new Error(`Blocked request to non-allowlisted CDN host: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+export function sourceIdToHealpix8(sourceId: string): number {
+  return Number(BigInt(sourceId) >> 43n);
+}
+
+function getCacheMap(product: CdnProductType): Map<string, ShardEntry> {
+  let map = shardCache.get(product);
+  if (!map) {
+    map = new Map<string, ShardEntry>();
+    shardCache.set(product, map);
+  }
+  return map;
+}
+
+function findInCache(product: CdnProductType, hp8: number): ShardEntry | null {
+  const map = getCacheMap(product);
+  for (const entry of map.values()) {
+    if (hp8 >= entry.minHp8 && hp8 <= entry.maxHp8) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function parseShardKey(key: string): ShardEntry | null {
+  const m = key.match(/_(\d{6})-(\d{6})\.csv\.gz$/);
+  if (!m) return null;
+  return {
+    minHp8: Number(m[1]),
+    maxHp8: Number(m[2]),
+    key,
+  };
+}
+
+async function fetchShardWindow(product: CdnProductType, startHp8: number): Promise<ShardEntry[]> {
+  const spec = PRODUCT_SPECS[product];
+  const padded = String(Math.max(0, startHp8)).padStart(6, '0');
+  const params = new URLSearchParams({
+    'list-type': '2',
+    prefix: spec.prefix,
+    'start-after': `${spec.prefix}${spec.filePrefix}${padded}`,
+    'max-keys': '180',
+  });
+  const url = `${CDN_INDEX_BASE}/?${params.toString()}`;
+  assertAllowedCdnUrl(url);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'GaiaSentinel/1.2 (Astronomical Research Client)' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      throw new Error(`ESA CDN index HTTP ${resp.status}`);
+    }
+    const xml = await resp.text();
+    const cache = getCacheMap(product);
+    const entries: ShardEntry[] = [];
+    for (const match of xml.matchAll(/<Key>([^<]+\.csv\.gz)<\/Key>/g)) {
+      const parsed = parseShardKey(match[1]);
+      if (parsed) {
+        cache.set(parsed.key, parsed);
+        entries.push(parsed);
+      }
+    }
+    return entries;
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+export async function resolveCdnShardKey(
+  product: CdnProductType,
+  sourceId: string
+): Promise<string | null> {
+  const hp8 = sourceIdToHealpix8(sourceId);
+  const cached = findInCache(product, hp8);
+  if (cached) return cached.key;
+
+  // Step backward from hp8 to catch the shard whose lower bound precedes hp8
+  for (const lookback of [4000, 15000, 45000]) {
+    const startHp = Math.max(0, hp8 - lookback);
+    await fetchShardWindow(product, startHp);
+    const hit = findInCache(product, hp8);
+    if (hit) return hit.key;
+    if (startHp === 0) break;
+  }
+  return null;
+}
+
+// Fast RFC-4180 CSV line splitter respecting quoted Gaia array cells like "[1.2, 3.4]"
+function splitCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function extractLeadingSourceId(line: string, sourceIdColIndex: number): string | null {
+  // Fast zero-allocation scan for the source_id column (column 0 for XP/RVS, column 1 for EpochPhotometry)
+  if (sourceIdColIndex === 0) {
+    const comma = line.indexOf(',');
+    return comma > 0 ? line.slice(0, comma).trim() : null;
+  }
+  if (sourceIdColIndex === 1) {
+    const c1 = line.indexOf(',');
+    if (c1 < 0) return null;
+    const c2 = line.indexOf(',', c1 + 1);
+    return c2 > c1 ? line.slice(c1 + 1, c2).trim() : null;
+  }
+  const parts = splitCsvLine(line);
+  return parts[sourceIdColIndex] ?? null;
+}
+
+export interface CdnShardScanResult {
+  rowsById: Map<string, Array<Record<string, string>>>;
+  shardUrls: string[];
+  errors: string[];
+}
+
+async function scanSingleCdnShard(
+  shardKey: string,
+  wantedIds: Set<string>,
+  timeoutMs = 75_000
+): Promise<Map<string, Record<string, string>>> {
+  const url = `${CDN_DATA_BASE}/${shardKey}`;
+  assertAllowedCdnUrl(url);
+
+  const matched = new Map<string, Record<string, string>>();
+  let maxWantedBigInt = 0n;
+  for (const id of wantedIds) {
+    const bi = BigInt(id);
+    if (bi > maxWantedBigInt) maxWantedBigInt = bi;
+  }
+
+  const ctrl = new AbortController();
+  let abortedEarly = false;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'GaiaSentinel/1.2 (Astronomical Research Client)' },
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`ESA CDN HTTP ${resp.status} for ${shardKey}`);
+    }
+
+    const webReadable = Readable.fromWeb(resp.body as unknown as NodeWebReadableStream);
+    const gunzip = zlib.createGunzip();
+
+    // Swallow expected AbortError / premature-close noise when we stop streaming early
+    const swallowIfAborted = () => {
+      if (abortedEarly) return;
+    };
+    webReadable.on('error', swallowIfAborted);
+    gunzip.on('error', swallowIfAborted);
+
+    const piped = webReadable.pipe(gunzip);
+    const rl = readline.createInterface({ input: piped, crlfDelay: Infinity });
+
+    let headers: string[] | null = null;
+    let sourceIdCol = 0;
+
+    try {
+      for await (const rawLine of rl) {
+        if (!rawLine || rawLine[0] === '#') continue;
+        if (!headers) {
+          headers = splitCsvLine(rawLine).map((h) => h.toLowerCase());
+          const idx = headers.indexOf('source_id');
+          sourceIdCol = idx >= 0 ? idx : 0;
+          continue;
+        }
+
+        const rowId = extractLeadingSourceId(rawLine, sourceIdCol);
+        if (!rowId) continue;
+
+        if (wantedIds.has(rowId)) {
+          const parts = splitCsvLine(rawLine);
+          if (parts.length >= headers.length) {
+            const obj: Record<string, string> = {};
+            for (let c = 0; c < headers.length; c++) {
+              obj[headers[c]] = parts[c] ?? '';
+            }
+            matched.set(rowId, obj);
+          }
+          if (matched.size >= wantedIds.size) {
+            abortedEarly = true;
+            rl.close();
+            ctrl.abort();
+            webReadable.destroy();
+            gunzip.destroy();
+            break;
+          }
+        } else if (/^\d{8,20}$/.test(rowId)) {
+          // Gaia bulk shards are ordered by source_id ascending — stop early once past all wanted IDs
+          if (BigInt(rowId) > maxWantedBigInt) {
+            abortedEarly = true;
+            rl.close();
+            ctrl.abort();
+            webReadable.destroy();
+            gunzip.destroy();
+            break;
+          }
+        }
+      }
+    } catch (streamErr) {
+      if (!abortedEarly) {
+        throw streamErr;
+      }
+    } finally {
+      rl.close();
+      clearTimeout(timer);
+    }
+
+    return matched;
+  } catch (err) {
+    clearTimeout(timer);
+    if (abortedEarly) return matched;
+    throw err;
+  }
+}
+
+/**
+ * Fetches Gaia DR3 EPOCH_PHOTOMETRY, XP_SAMPLED, or RVS rows directly from ESA's static
+ * CDN77 bulk archive (`cdn.gea.esac.esa.int`), grouping stars by HEALPix8 shard and
+ * aborting each gzip stream as soon as all requested stars are found.
+ */
+export async function fetchProductsFromEsaCdn(
+  product: CdnProductType,
+  sourceIds: string[]
+): Promise<CdnShardScanResult> {
+  const rowsById = new Map<string, Array<Record<string, string>>>();
+  const shardUrls: string[] = [];
+  const errors: string[] = [];
+
+  if (sourceIds.length === 0) {
+    return { rowsById, shardUrls, errors };
+  }
+
+  // Group all requested sourceIds by their exact HEALPix8 shard
+  const shardGroups = new Map<string, Set<string>>();
+  for (const id of sourceIds) {
+    try {
+      const shardKey = await resolveCdnShardKey(product, id);
+      if (!shardKey) continue;
+      let group = shardGroups.get(shardKey);
+      if (!group) {
+        group = new Set<string>();
+        shardGroups.set(shardKey, group);
+      }
+      group.add(id);
+    } catch (err) {
+      errors.push(`Shard lookup failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Scan up to 2 shards in parallel for brisk, polite CDN throughput
+  const entries = Array.from(shardGroups.entries());
+  const concurrency = 2;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < entries.length) {
+      const myIdx = cursor++;
+      const [shardKey, wantedIds] = entries[myIdx];
+      shardUrls.push(`${CDN_DATA_BASE}/${shardKey}`);
+      try {
+        const matched = await scanSingleCdnShard(shardKey, wantedIds);
+        for (const [id, row] of matched.entries()) {
+          rowsById.set(id, [row]);
+        }
+      } catch (err) {
+        errors.push(`CDN shard ${shardKey}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, entries.length)) }, () => worker())
+  );
+
+  return { rowsById, shardUrls, errors };
+}
