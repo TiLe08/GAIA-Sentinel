@@ -188,7 +188,7 @@ export interface CdnShardScanResult {
 async function scanSingleCdnShard(
   shardKey: string,
   wantedIds: Set<string>,
-  timeoutMs = 75_000
+  timeoutMs = 30_000
 ): Promise<Map<string, Record<string, string>>> {
   const url = `${CDN_DATA_BASE}/${shardKey}`;
   assertAllowedCdnUrl(url);
@@ -201,8 +201,50 @@ async function scanSingleCdnShard(
   }
 
   const ctrl = new AbortController();
-  let abortedEarly = false;
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let stoppedIntentionally = false;
+  let webReadable: Readable | null = null;
+  let gunzip: zlib.Gunzip | null = null;
+  let rl: readline.Interface | null = null;
+
+  const forceClose = (intentional: boolean) => {
+    if (intentional) stoppedIntentionally = true;
+    try {
+      rl?.close();
+    } catch {
+      // ignore close errors
+    }
+    try {
+      gunzip?.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    try {
+      webReadable?.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore abort errors
+    }
+  };
+
+  // Hard total-shard timeout AND 12-second stall watchdog so a hung TCP/gzip stream can NEVER deadlock
+  let timedOut = false;
+  const hardTimer = setTimeout(() => {
+    timedOut = true;
+    forceClose(false);
+  }, timeoutMs);
+
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      forceClose(false);
+    }, 12_000);
+  };
 
   try {
     const resp = await fetch(url, {
@@ -214,24 +256,38 @@ async function scanSingleCdnShard(
       throw new Error(`ESA CDN HTTP ${resp.status} for ${shardKey}`);
     }
 
-    const webReadable = Readable.fromWeb(resp.body as unknown as NodeWebReadableStream);
-    const gunzip = zlib.createGunzip();
+    webReadable = Readable.fromWeb(resp.body as unknown as NodeWebReadableStream);
+    gunzip = zlib.createGunzip();
 
-    // Swallow expected AbortError / premature-close noise when we stop streaming early
-    const swallowIfAborted = () => {
-      if (abortedEarly) return;
+    // CRITICAL: When either upstream or gunzip errors/aborts, force-close readline & peer streams
+    // immediately so `for await (const rawLine of rl)` NEVER deadlocks waiting for EOF.
+    const onStreamError = () => {
+      forceClose(stoppedIntentionally);
     };
-    webReadable.on('error', swallowIfAborted);
-    gunzip.on('error', swallowIfAborted);
+    webReadable.on('error', onStreamError);
+    gunzip.on('error', onStreamError);
+    webReadable.on('close', () => {
+      if (timedOut || stoppedIntentionally) {
+        try {
+          gunzip?.destroy();
+          rl?.close();
+        } catch {
+          // ignore
+        }
+      }
+    });
 
     const piped = webReadable.pipe(gunzip);
-    const rl = readline.createInterface({ input: piped, crlfDelay: Infinity });
+    rl = readline.createInterface({ input: piped, crlfDelay: Infinity });
+    rl.on('error', () => {});
 
+    resetIdleTimer();
     let headers: string[] | null = null;
     let sourceIdCol = 0;
 
     try {
       for await (const rawLine of rl) {
+        resetIdleTimer();
         if (!rawLine || rawLine[0] === '#') continue;
         if (!headers) {
           headers = splitCsvLine(rawLine).map((h) => h.toLowerCase());
@@ -253,40 +309,57 @@ async function scanSingleCdnShard(
             matched.set(rowId, obj);
           }
           if (matched.size >= wantedIds.size) {
-            abortedEarly = true;
-            rl.close();
-            ctrl.abort();
-            webReadable.destroy();
-            gunzip.destroy();
+            forceClose(true);
             break;
           }
         } else if (/^\d{8,20}$/.test(rowId)) {
           // Gaia bulk shards are ordered by source_id ascending — stop early once past all wanted IDs
           if (BigInt(rowId) > maxWantedBigInt) {
-            abortedEarly = true;
-            rl.close();
-            ctrl.abort();
-            webReadable.destroy();
-            gunzip.destroy();
+            forceClose(true);
             break;
           }
         }
       }
     } catch (streamErr) {
-      if (!abortedEarly) {
+      if (!stoppedIntentionally && !timedOut) {
         throw streamErr;
       }
-    } finally {
-      rl.close();
-      clearTimeout(timer);
     }
 
+    if (timedOut && matched.size === 0) {
+      throw new Error(`CDN shard ${shardKey} timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
     return matched;
   } catch (err) {
-    clearTimeout(timer);
-    if (abortedEarly) return matched;
+    if (stoppedIntentionally || (timedOut && matched.size > 0)) return matched;
     throw err;
+  } finally {
+    clearTimeout(hardTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    try {
+      rl?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      gunzip?.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      webReadable?.destroy();
+    } catch {
+      // ignore
+    }
   }
+}
+
+export interface CdnProgressInfo {
+  product: CdnProductType;
+  completedShards: number;
+  totalShards: number;
+  matchedStars: number;
+  totalStars: number;
 }
 
 /**
@@ -296,7 +369,8 @@ async function scanSingleCdnShard(
  */
 export async function fetchProductsFromEsaCdn(
   product: CdnProductType,
-  sourceIds: string[]
+  sourceIds: string[],
+  onProgress?: (info: CdnProgressInfo) => void
 ): Promise<CdnShardScanResult> {
   const rowsById = new Map<string, Array<Record<string, string>>>();
   const shardUrls: string[] = [];
@@ -306,9 +380,15 @@ export async function fetchProductsFromEsaCdn(
     return { rowsById, shardUrls, errors };
   }
 
+  // Sort by HEALPix8 ascending before resolving shard keys so each 180-key S3 XML window
+  // hits cache for all neighboring stars (avoids dozens of redundant S3 index calls).
+  const sortedIds = [...new Set(sourceIds)].sort(
+    (a, b) => sourceIdToHealpix8(a) - sourceIdToHealpix8(b)
+  );
+
   // Group all requested sourceIds by their exact HEALPix8 shard
   const shardGroups = new Map<string, Set<string>>();
-  for (const id of sourceIds) {
+  for (const id of sortedIds) {
     try {
       const shardKey = await resolveCdnShardKey(product, id);
       if (!shardKey) continue;
@@ -323,9 +403,19 @@ export async function fetchProductsFromEsaCdn(
     }
   }
 
-  // Scan up to 2 shards in parallel for brisk, polite CDN throughput
+  // Scan up to 6 static CDN77 shards in parallel for fast bulk harvesting
   const entries = Array.from(shardGroups.entries());
-  const concurrency = 2;
+  const totalShards = entries.length;
+  let completedShards = 0;
+  onProgress?.({
+    product,
+    completedShards: 0,
+    totalShards,
+    matchedStars: 0,
+    totalStars: sortedIds.length,
+  });
+
+  const concurrency = 6;
   let cursor = 0;
 
   const worker = async () => {
@@ -340,6 +430,15 @@ export async function fetchProductsFromEsaCdn(
         }
       } catch (err) {
         errors.push(`CDN shard ${shardKey}: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        completedShards++;
+        onProgress?.({
+          product,
+          completedShards,
+          totalShards,
+          matchedStars: rowsById.size,
+          totalStars: sortedIds.length,
+        });
       }
     }
   };

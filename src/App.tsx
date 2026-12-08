@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Check, Copy, Download } from 'lucide-react';
 import { BenchmarkView } from './components/BenchmarkView.tsx';
 import { DiscoveriesView } from './components/DiscoveriesView.tsx';
 import { GuideView } from './components/GuideView.tsx';
@@ -28,6 +29,9 @@ export default function App() {
   const [checkpoints, setCheckpoints] = useState<JobCheckpointRow[]>([]);
   const [liveEvents, setLiveEvents] = useState<ScanStreamEvent[]>([]);
   const [selectedCandidateId, setSelectedCandidateId] = useState<number | null>(null);
+  const [exportingReport, setExportingReport] = useState<'download' | 'copy' | null>(null);
+  const [reportNotice, setReportNotice] = useState<string | null>(null);
+  const [includeLiveProbe, setIncludeLiveProbe] = useState(true);
 
   const refreshGlobalState = useCallback(async () => {
     try {
@@ -127,6 +131,36 @@ export default function App() {
     setActiveTab('inspector');
   };
 
+  const handleExportCalibrationReport = async (mode: 'download' | 'copy') => {
+    setExportingReport(mode);
+    setReportNotice(null);
+    try {
+      const report = await api.getCalibrationReport(includeLiveProbe);
+      const json = JSON.stringify(report, null, 2);
+      if (mode === 'copy') {
+        await navigator.clipboard.writeText(json);
+        setReportNotice('Calibration JSON copied to clipboard');
+      } else {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `gaia-sentinel-calibration-report-${stamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setReportNotice(`Downloaded calibration report (${(json.length / 1024).toFixed(1)} KB)`);
+      }
+      setTimeout(() => setReportNotice(null), 5000);
+    } catch (err) {
+      setReportNotice(err instanceof Error ? `Export failed: ${err.message}` : 'Calibration export failed');
+    } finally {
+      setExportingReport(null);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#05070A] text-[#F1F5F9]">
       {/* Strict 3-Zone Top Bar Contract */}
@@ -221,7 +255,7 @@ export default function App() {
 
         {activeTab === 'calibration' && (
           <div className="space-y-5">
-            <div className="flex items-center justify-between border-b border-[#1C2633] pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1C2633] pb-3">
               <div className="inline-flex border border-[#1C2633] bg-[#0B1016] p-1">
                 <button
                   onClick={() => setCalibrationSubTab('benchmark')}
@@ -244,10 +278,49 @@ export default function App() {
                   Neural ML Trainer
                 </button>
               </div>
-              <span className="font-mono text-xs text-slate-400">
-                Live ESA Gaia DR3 Calibration & Model Training
-              </span>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={includeLiveProbe}
+                    onChange={(e) => setIncludeLiveProbe(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-emerald-500"
+                  />
+                  <span>Include live archive probe</span>
+                </label>
+
+                <button
+                  onClick={() => void handleExportCalibrationReport('copy')}
+                  disabled={exportingReport !== null}
+                  className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#0B1016] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-slate-500 hover:text-white disabled:opacity-50"
+                >
+                  {reportNotice?.includes('copied') ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 text-slate-400" />
+                  )}
+                  <span>{exportingReport === 'copy' ? 'Probing...' : 'Copy JSON'}</span>
+                </button>
+
+                <button
+                  onClick={() => void handleExportCalibrationReport('download')}
+                  disabled={exportingReport !== null}
+                  className="inline-flex items-center gap-1.5 border border-emerald-500/50 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>
+                    {exportingReport === 'download' ? 'Building Report...' : 'Export Calibration Report'}
+                  </span>
+                </button>
+              </div>
             </div>
+
+            {reportNotice && (
+              <div className="border border-emerald-500/30 bg-emerald-950/20 px-4 py-2 font-mono text-xs text-emerald-300">
+                {reportNotice}
+              </div>
+            )}
 
             {calibrationSubTab === 'benchmark' ? (
               <BenchmarkView

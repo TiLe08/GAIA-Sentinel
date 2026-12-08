@@ -3,8 +3,13 @@ import type {
   BenchmarkRunRecord,
   CandidateDetail,
   CandidateSummary,
+  DatabaseDiskStats,
   GeminiDossier,
+  MlModelMetrics,
   MlModelRecord,
+  MlPoolSummary,
+  MlSeedProgress,
+  MlTrainProgress,
   MlTrainingSampleRecord,
   NoveltyStatus,
   ScanConfig,
@@ -23,10 +28,11 @@ export interface DashboardStats {
   watchlistCount: number;
   activeJobs: number;
   databasePath: string;
-  storage?: {
-    dbFileBytes: number;
+  storage?: DatabaseDiskStats;
+  storageLimits?: {
     maxDbBytes: number;
     freeDiskBytes: number | null;
+    minFreeDiskBytes: number;
     blockedReason: string | null;
   };
   archiveTransport?: {
@@ -69,7 +75,6 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStats: () => requestJson<DashboardStats>('/api/stats'),
-  cleanupStorage: () => requestJson<{ result: unknown }>('/api/storage/cleanup', { method: 'POST' }),
 
   listScans: () => requestJson<{ jobs: ScanJobRecord[] }>('/api/scans'),
 
@@ -136,51 +141,108 @@ export const api = {
       method: 'POST',
     }),
 
+  pruneStorage: (removeQuietCandidates = true) =>
+    requestJson<{
+      bytesBefore: number;
+      bytesAfter: number;
+      bytesReclaimed: number;
+      quietCandidatesRemoved: number;
+      orphanedStarsRemoved: number;
+      orphanedNasaRemoved: number;
+      oldModelsRemoved: number;
+      oldCheckpointsRemoved: number;
+      storage: DatabaseDiskStats;
+    }>('/api/storage/prune', {
+      method: 'POST',
+      body: JSON.stringify({ removeQuietCandidates }),
+    }),
+
   getMlStatus: () =>
     requestJson<{
       featureNames: string[];
+      poolSummary: MlPoolSummary;
       samples: MlTrainingSampleRecord[];
       activeModel: MlModelRecord | null;
       models: MlModelRecord[];
+      seedProgress: MlSeedProgress;
+      trainProgress: MlTrainProgress;
     }>('/api/ml/status'),
 
-  seedMlDataset: (mode: 'standard' | 'expanded' = 'expanded') =>
+  getMlDataset: () =>
     requestJson<{
-      summary: {
-        addedCount: number;
-        positiveCount: number;
-        negativeCount: number;
-        withLightCurveCount?: number;
-        skippedNoLightCurveCount?: number;
-        breakdown: {
-          confirmedPlanets: number;
-          compactBinaries: number;
-          eclipsingBinaries: number;
-          variableDecoys: number;
-          quietControls: number;
-        };
-      };
+      featureNames: string[];
       samples: MlTrainingSampleRecord[];
-    }>('/api/ml/seed-dataset', {
+      activeModelName: string | null;
+      activeWeights: {
+        version: number;
+        inputDim: number;
+        h1Dim: number;
+        h2Dim: number;
+        generation?: number;
+        members: unknown[];
+      } | null;
+    }>('/api/ml/dataset'),
+
+  getMlSeedStatus: () =>
+    requestJson<{
+      progress: MlSeedProgress;
+      poolSummary: MlPoolSummary;
+    }>('/api/ml/seed-status'),
+
+  seedMlDataset: (options?: {
+    mode?: 'standard' | 'expanded' | 'deep' | 'custom';
+    targetCount?: number;
+    replaceSeeded?: boolean;
+  }) =>
+    requestJson<{ started: boolean; progress: MlSeedProgress }>('/api/ml/seed-dataset', {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(options ?? { mode: 'expanded' }),
+    }),
+
+  stopMlSeedHarvest: () =>
+    requestJson<{ progress: MlSeedProgress }>('/api/ml/seed-stop', {
+      method: 'POST',
     }),
 
   addMlSample: (candidateId: number, label: 'planet_or_exotic' | 'false_positive_or_quiet') =>
-    requestJson<{ samples: MlTrainingSampleRecord[] }>('/api/ml/samples', {
+    requestJson<{ poolSummary: MlPoolSummary; samples: MlTrainingSampleRecord[] }>('/api/ml/samples', {
       method: 'POST',
       body: JSON.stringify({ candidateId, label }),
     }),
 
+  getMlTrainStatus: () => requestJson<{ progress: MlTrainProgress }>('/api/ml/train-status'),
+
   trainMlModel: (body: {
     name?: string;
     epochs: number;
+    trainingRounds?: number;
     learningRate: number;
     ensembleSize?: number;
     dropoutRate?: number;
+    maxTrainingSamples?: number | null;
+    continueFromActiveModel?: boolean;
+  }) =>
+    requestJson<{ started: boolean; progress: MlTrainProgress }>('/api/ml/train', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  stopMlTraining: () =>
+    requestJson<{ progress: MlTrainProgress }>('/api/ml/train-stop', {
+      method: 'POST',
+    }),
+
+  importGpuTrainedModel: (body: {
+    name: string;
+    architecture: string;
+    sampleCount: number;
+    epochs: number;
+    learningRate: number;
+    weights: Record<string, unknown>;
+    metrics: MlModelMetrics;
   }) =>
     requestJson<{ model: MlModelRecord; rescoredCount: number; models: MlModelRecord[] }>(
-      '/api/ml/train',
+      '/api/ml/import-trained-model',
       {
         method: 'POST',
         body: JSON.stringify(body),
@@ -193,6 +255,11 @@ export const api = {
   listBenchmarks: () => requestJson<{ runs: BenchmarkRunRecord[] }>('/api/benchmark/runs'),
 
   runBenchmark: () => requestJson<{ run: BenchmarkRunRecord }>('/api/benchmark/run', { method: 'POST' }),
+
+  getCalibrationReport: (includeSelfTest = true) =>
+    requestJson<Record<string, unknown>>(
+      `/api/calibration/report?includeSelfTest=${includeSelfTest ? 'true' : 'false'}`
+    ),
 };
 
 export function formatClassLabel(c: AnomalyClass): string {

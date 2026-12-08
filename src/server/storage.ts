@@ -1,25 +1,20 @@
-// Disk-space housekeeping ("storage janitor").
+// Automatic disk-space guard ("storage janitor").
 //
-// Everything Gaia Sentinel stores lives in ONE SQLite file: data/gaia-sentinel.db
-// (plus its temporary -wal / -shm side files). Nothing else is written to disk.
-// The big items in that file are:
-//   - gaia_stars:         the downloaded light curve + XP/RVS spectra for every star (~100s of KB each)
-//   - candidates:         one row per analysed star, including the full DSP result (detrended points, periodogram)
-//   - nasa_crossmatches:  small NASA lookup cache
-//   - scan_checkpoints:   one small row per finished batch
-//   - benchmark_runs / ml_models: grow only when you press the buttons, but never got cleaned
-//
-// Without cleanup, a scan left running overnight keeps the data of EVERY star, including the
-// thousands of "quiet" stars where nothing was found. This module:
-//   1. deletes quiet stars (and their downloaded data) once they are older than a short grace period,
-//   2. keeps every real detection plus the raw data needed to re-run its analysis,
-//   3. never deletes anything you touched (triage status, notes, Gemini review) or known-planet matches,
-//   4. enforces an overall size limit, and pauses scans if the limit or the free disk space runs out.
+// Everything Gaia Sentinel stores lives in ONE SQLite file: data/gaia-sentinel.db (plus -wal / -shm side files).
+// Scans already skip saving quiet stars ("Store only interesting results", on by default), and the
+// "Prune Quiet Stars & Compact DB" button cleans up by hand. This module adds the parts that make it safe
+// to leave a scan running unattended:
+//   1. every 10 minutes (and before each scan batch) it removes downloaded star data nothing uses any more,
+//      and trims old checkpoints / benchmark runs / ML models, without the slow full VACUUM;
+//   2. an overall size limit: above it, the weakest untouched results are dropped first;
+//   3. a free-disk guard: if the drive is nearly full, scans pause instead of filling it;
+//   4. the database file actually shrinks after deletes (incremental auto-vacuum).
+// Never deleted automatically: anything you triaged, annotated or sent to Gemini, known-planet matches,
+// and the benchmark calibration set.
 //
 // Settings (optional, in .env):
 //   GAIA_MAX_DB_MB          overall size limit for the database, default 5120 (5 GB)
 //   GAIA_MIN_FREE_DISK_MB   pause scans when the drive has less free space than this, default 2048 (2 GB)
-//   GAIA_KEEP_QUIET_MINUTES how long quiet stars stay viewable before being deleted, default 30
 
 import fs from 'fs';
 import path from 'path';
@@ -34,30 +29,32 @@ function envNumber(name: string, fallback: number, min: number): number {
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
-export function getStorageLimits(): { maxDbBytes: number; minFreeDiskBytes: number; keepQuietMs: number } {
+export function getStorageLimits(): { maxDbBytes: number; minFreeDiskBytes: number } {
   return {
     maxDbBytes: envNumber('GAIA_MAX_DB_MB', 5120, 50) * MB,
     minFreeDiskBytes: envNumber('GAIA_MIN_FREE_DISK_MB', 2048, 0) * MB,
-    keepQuietMs: envNumber('GAIA_KEEP_QUIET_MINUTES', 30, 0) * 60_000,
   };
 }
 
-// How many housekeeping rows to keep (the UI never shows more than these).
+// Data younger than this is never touched, so a star that is being analysed right now is safe.
+const GRACE_MS = 30 * 60_000;
+
+// How many housekeeping rows to keep (same numbers as the manual "Prune & Compact" button).
 const KEEP_CHECKPOINTS_PER_JOB = 200;
-const KEEP_BENCHMARK_RUNS = 20;
-const KEEP_ML_MODELS = 15;
+const KEEP_BENCHMARK_RUNS = 10;
+const KEEP_ML_MODELS = 8;
 
 // Deletes happen in chunks so a big cleanup never freezes the server for long.
 const DELETE_CHUNK = 500;
 
 // A candidate is "protected" (never deleted automatically) if it is a real detection that you
-// interacted with, or a match to a known planet. Quiet stars are never protected unless you touched them.
+// interacted with, a match to a known planet, or part of the benchmark calibration set.
 const USER_TOUCHED_SQL = `(
   triage_status != 'unreviewed'
   OR TRIM(COALESCE(user_notes, '')) != ''
   OR gemini_json IS NOT NULL
 )`;
-const PROTECTED_SQL = `(${USER_TOUCHED_SQL} OR novelty_status = 'known_planet')`;
+const PROTECTED_SQL = `(${USER_TOUCHED_SQL} OR novelty_status = 'known_planet' OR job_id = 'benchmark-calibration')`;
 
 export interface StorageReport {
   databasePath: string;
@@ -66,22 +63,12 @@ export interface StorageReport {
   maxDbBytes: number;
   freeDiskBytes: number | null;
   minFreeDiskBytes: number;
-  keepQuietMinutes: number;
-  rows: {
-    candidates: number;
-    interestingCandidates: number;
-    quietCandidates: number;
-    cachedStars: number;
-    nasaCrossmatches: number;
-    checkpoints: number;
-  };
   lastCleanupAt: string | null;
   lastCleanup: CleanupResult | null;
   blockedReason: string | null;
 }
 
 export interface CleanupResult {
-  quietCandidatesDeleted: number;
   overLimitCandidatesDeleted: number;
   starsDeleted: number;
   nasaRowsDeleted: number;
@@ -125,10 +112,6 @@ export function getFreeDiskBytes(): number | null {
   } catch {
     return null;
   }
-}
-
-function count(sql: string, ...params: Array<string | number>): number {
-  return Number((db.prepare(sql).get(...params) as { c: number }).c);
 }
 
 const yieldToEventLoop = () => new Promise<void>((r) => setImmediate(r));
@@ -233,17 +216,11 @@ function releaseFreeSpace(): void {
 
 async function runCleanupNow(): Promise<CleanupResult> {
   const started = Date.now();
-  const { maxDbBytes, keepQuietMs } = getStorageLimits();
+  const { maxDbBytes } = getStorageLimits();
   const bytesBefore = getDbFileBytes();
-  const cutoffIso = new Date(Date.now() - keepQuietMs).toISOString();
+  const cutoffIso = new Date(Date.now() - GRACE_MS).toISOString();
 
-  // 1. Quiet stars ("nothing found") that nobody looked at, older than the grace period.
-  const quietCandidatesDeleted = await deleteCandidatesInChunks(
-    `SELECT id FROM candidates WHERE primary_class = 'quiet_star' AND NOT ${PROTECTED_SQL} AND updated_at < ?`,
-    [cutoffIso]
-  );
-
-  // 2. Over the size limit? Drop the weakest untouched detections until we're at 90% of the limit.
+  // 1. Over the size limit? Drop the weakest untouched detections until we're at 90% of the limit.
   //    Ordinary eclipsing binaries go first, then everything else from the lowest score up.
   //    Candidates you triaged, annotated or sent to Gemini, and known-planet matches, are never dropped.
   //    Small steps (50 at a time) so we stop close to the target instead of overshooting.
@@ -264,7 +241,7 @@ async function runCleanupNow(): Promise<CleanupResult> {
     }
   }
 
-  // 3. Downloaded star data that no remaining candidate needs, plus small housekeeping tables.
+  // 2. Downloaded star data that no remaining candidate needs, plus small housekeeping tables.
   starsDeleted += await deleteOrphanStars(cutoffIso);
   const hk = pruneHousekeeping();
   const nasaRowsDeleted = hk.nasa(cutoffIso);
@@ -272,7 +249,6 @@ async function runCleanupNow(): Promise<CleanupResult> {
   releaseFreeSpace();
 
   const result: CleanupResult = {
-    quietCandidatesDeleted,
     overLimitCandidatesDeleted,
     starsDeleted,
     nasaRowsDeleted,
@@ -286,10 +262,9 @@ async function runCleanupNow(): Promise<CleanupResult> {
   lastCleanup = result;
   lastCleanupAt = new Date().toISOString();
 
-  const removedTotal = quietCandidatesDeleted + overLimitCandidatesDeleted + starsDeleted;
-  if (removedTotal > 0) {
+  if (overLimitCandidatesDeleted + starsDeleted > 0) {
     console.log(
-      `[storage] cleanup: removed ${quietCandidatesDeleted} quiet stars, ${overLimitCandidatesDeleted} low-score detections (size limit), ` +
+      `[storage] cleanup: removed ${overLimitCandidatesDeleted} low-score results (size limit), ` +
         `${starsDeleted} cached light curves; database ${(bytesBefore / MB).toFixed(1)} MB -> ${(result.bytesAfter / MB).toFixed(1)} MB`
     );
   }
@@ -337,7 +312,7 @@ export async function ensureStorageHeadroom(): Promise<string | null> {
 }
 
 export function getStorageReport(): StorageReport {
-  const { maxDbBytes, minFreeDiskBytes, keepQuietMs } = getStorageLimits();
+  const { maxDbBytes, minFreeDiskBytes } = getStorageLimits();
   return {
     databasePath: getDatabaseFilePath(),
     dbFileBytes: getDbFileBytes(),
@@ -345,15 +320,6 @@ export function getStorageReport(): StorageReport {
     maxDbBytes,
     freeDiskBytes: getFreeDiskBytes(),
     minFreeDiskBytes,
-    keepQuietMinutes: Math.round(keepQuietMs / 60_000),
-    rows: {
-      candidates: count(`SELECT COUNT(*) AS c FROM candidates`),
-      interestingCandidates: count(`SELECT COUNT(*) AS c FROM candidates WHERE primary_class != 'quiet_star' OR ${PROTECTED_SQL}`),
-      quietCandidates: count(`SELECT COUNT(*) AS c FROM candidates WHERE primary_class = 'quiet_star' AND NOT ${PROTECTED_SQL}`),
-      cachedStars: count(`SELECT COUNT(*) AS c FROM gaia_stars`),
-      nasaCrossmatches: count(`SELECT COUNT(*) AS c FROM nasa_crossmatches`),
-      checkpoints: count(`SELECT COUNT(*) AS c FROM scan_checkpoints`),
-    },
     lastCleanupAt,
     lastCleanup,
     blockedReason: getStorageBlockReason(),
@@ -397,10 +363,9 @@ export async function startStorageJanitor(intervalMinutes = 10): Promise<void> {
   db.exec('PRAGMA journal_size_limit = 67108864;');
   await runStorageCleanup().catch((err) => console.warn('[storage] cleanup failed:', err));
   enableIncrementalVacuum();
-  const { maxDbBytes, minFreeDiskBytes, keepQuietMs } = getStorageLimits();
+  const { maxDbBytes, minFreeDiskBytes } = getStorageLimits();
   console.log(
-    `[storage] Database ${(getDbFileBytes() / MB).toFixed(1)} MB, limit ${(maxDbBytes / MB).toFixed(0)} MB; ` +
-      `quiet stars kept ${Math.round(keepQuietMs / 60_000)} min; scans pause below ${(minFreeDiskBytes / MB).toFixed(0)} MB free disk.`
+    `[storage] Database ${(getDbFileBytes() / MB).toFixed(1)} MB, limit ${(maxDbBytes / MB).toFixed(0)} MB; scans pause below ${(minFreeDiskBytes / MB).toFixed(0)} MB free disk.`
   );
   if (timer) clearInterval(timer);
   timer = setInterval(() => {

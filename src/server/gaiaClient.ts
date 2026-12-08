@@ -1,7 +1,7 @@
 import { getCachedStar, saveCachedStar } from './db.ts';
 import zlib from 'node:zlib';
 import { decodeDataLinkBody, isGzip, isZip, unzipEntries } from './archiveDecode.ts';
-import { fetchProductsFromEsaCdn } from './gaiaCdnClient.ts';
+import { fetchProductsFromEsaCdn, type CdnProgressInfo } from './gaiaCdnClient.ts';
 import type {
   GaiaRelease,
   GaiaStarRecord,
@@ -104,11 +104,11 @@ export const BENCHMARK_SPECS: BenchmarkSpec[] = [
     publishedCompanionMassSolar: null,
   },
   {
-    sourceId: '2098964849867337856',
-    labelName: 'TrES-1 b (Hot Jupiter)',
+    sourceId: '4955371367334610048',
+    labelName: 'WASP-18 b (Ultra-Short-Period Hot Jupiter)',
     expectedCategory: 'known_transiting_planet',
-    publishedPeriodDays: 3.03007,
-    publishedRadiusEarth: 12.3,
+    publishedPeriodDays: 0.94145,
+    publishedRadiusEarth: 13.9,
     publishedCompanionMassSolar: null,
   },
   {
@@ -128,10 +128,10 @@ export const BENCHMARK_SPECS: BenchmarkSpec[] = [
     publishedCompanionMassSolar: 9.62,
   },
   {
-    sourceId: '3822101134263286400',
+    sourceId: '637329067477530368',
     labelName: 'HD 81040 b (Gaia DR3 Astrometric/RV Planet)',
     expectedCategory: 'known_rv_or_nss_orbit',
-    publishedPeriodDays: 1001.7,
+    publishedPeriodDays: 1002.7,
     publishedRadiusEarth: null,
     publishedCompanionMassSolar: 0.0069,
   },
@@ -988,8 +988,14 @@ function hasProduct(star: GaiaStarRecord, type: DataLinkProduct): boolean {
  */
 export async function prefetchDataLinkBatch(
   stars: GaiaStarRecord[],
-  options: { fetchPhotometry: boolean; fetchSpectra: boolean }
+  options: {
+    fetchPhotometry: boolean;
+    fetchSpectra: boolean;
+    persistToStarCache?: boolean;
+    onProgress?: (info: CdnProgressInfo) => void;
+  }
 ): Promise<{ requests: number; starsFilled: number }> {
+  const persist = options.persistToStarCache !== false;
   const types: DataLinkProduct[] = [];
   if (options.fetchPhotometry) types.push('EPOCH_PHOTOMETRY');
   if (options.fetchSpectra) types.push('XP_SAMPLED', 'RVS');
@@ -1004,12 +1010,26 @@ export async function prefetchDataLinkBatch(
     for (const type of types) {
       const need = ofRelease.filter((s) => {
         if (!wantsProduct(s, type) || recentlyAttempted(type, release, s.sourceId)) return false;
+        if (hasProduct(s, type)) return false;
         const cached = getCachedStar(s.sourceId);
-        return !(cached && hasProduct(cached, type));
+        if (cached && hasProduct(cached, type)) {
+          if (type === 'EPOCH_PHOTOMETRY') s.epochPhotometry = cached.epochPhotometry;
+          else if (type === 'XP_SAMPLED') s.xpSpectrum = cached.xpSpectrum;
+          else s.rvsSpectrum = cached.rvsSpectrum;
+          return false;
+        }
+        return true;
       });
 
-      for (let i = 0; i < need.length; i += DATALINK_BATCH_SIZE) {
-        const chunk = need.slice(i, i + DATALINK_BATCH_SIZE);
+      // When DataLink is bypassed on DR3, group ALL remaining stars in a single CDN77 call so
+      // shared HEALPix8 bulk shards are streamed once instead of once per small DataLink chunk.
+      for (let i = 0; i < need.length; ) {
+        const chunkSize =
+          release === 'gaiadr3' && isDataLinkCircuitOpen()
+            ? Math.max(1, need.length - i)
+            : DATALINK_BATCH_SIZE;
+        const chunk = need.slice(i, i + chunkSize);
+        i += chunk.length;
         const ids = chunk.map((s) => validateSourceId(s.sourceId));
         let rowsById = new Map<string, Array<Record<string, string>>>();
         let fetchedViaCdn = false;
@@ -1029,7 +1049,7 @@ export async function prefetchDataLinkBatch(
           requests++;
 
           try {
-            const batchTimeout = release === 'gaiadr3' ? 25_000 : DATALINK_TIMEOUT_MS * 1.5;
+            const batchTimeout = release === 'gaiadr3' ? 10_000 : DATALINK_TIMEOUT_MS * 1.5;
             const resp = await withDataLinkSlot(() =>
               fetchWithRetry(url, { method: 'GET' }, batchTimeout, 0)
             );
@@ -1071,7 +1091,7 @@ export async function prefetchDataLinkBatch(
         // 2. If DataLink was bypassed or failed on DR3, stream directly from ESA CDN77 static bulk shards
         if (release === 'gaiadr3' && rowsById.size === 0 && isDataLinkCircuitOpen()) {
           requests++;
-          const cdnRes = await fetchProductsFromEsaCdn(type, ids);
+          const cdnRes = await fetchProductsFromEsaCdn(type, ids, options.onProgress);
           rowsById = cdnRes.rowsById;
           fetchedViaCdn = true;
           if (rowsById.size > 0) {
@@ -1088,19 +1108,32 @@ export async function prefetchDataLinkBatch(
         for (const star of chunk) {
           const rows = rowsById.get(star.sourceId);
           if (!rows || rows.length === 0) continue;
-          const cached = getCachedStar(star.sourceId);
-          const target: GaiaStarRecord = cached
-            ? {
-                ...cached,
-                nssOrbit: cached.nssOrbit ?? star.nssOrbit,
-                gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
-              }
-            : { ...star };
-          if (type === 'EPOCH_PHOTOMETRY') target.epochPhotometry = parseEpochPhotometryRows(rows);
-          else if (type === 'XP_SAMPLED') target.xpSpectrum = parseSpectrumRows(rows, 'XP_SAMPLED');
-          else target.rvsSpectrum = parseSpectrumRows(rows, 'RVS');
-          target.fetchedAt = new Date().toISOString();
-          saveCachedStar(target);
+          const nowIso = new Date().toISOString();
+          if (type === 'EPOCH_PHOTOMETRY') {
+            star.epochPhotometry = parseEpochPhotometryRows(rows);
+          } else if (type === 'XP_SAMPLED') {
+            star.xpSpectrum = parseSpectrumRows(rows, 'XP_SAMPLED');
+          } else {
+            star.rvsSpectrum = parseSpectrumRows(rows, 'RVS');
+          }
+          star.fetchedAt = nowIso;
+
+          if (persist) {
+            const cached = getCachedStar(star.sourceId);
+            const target: GaiaStarRecord = cached
+              ? {
+                  ...cached,
+                  nssOrbit: cached.nssOrbit ?? star.nssOrbit,
+                  gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
+                  epochPhotometry:
+                    type === 'EPOCH_PHOTOMETRY' ? star.epochPhotometry : cached.epochPhotometry,
+                  xpSpectrum: type === 'XP_SAMPLED' ? star.xpSpectrum : cached.xpSpectrum,
+                  rvsSpectrum: type === 'RVS' ? star.rvsSpectrum : cached.rvsSpectrum,
+                  fetchedAt: nowIso,
+                }
+              : { ...star };
+            saveCachedStar(target);
+          }
           filled.add(star.sourceId);
           void fetchedViaCdn;
         }
@@ -1112,8 +1145,14 @@ export async function prefetchDataLinkBatch(
 
 export async function enrichStarWithDataLink(
   star: GaiaStarRecord,
-  options: { fetchPhotometry: boolean; fetchSpectra: boolean; fetchCompanions?: boolean }
+  options: {
+    fetchPhotometry: boolean;
+    fetchSpectra: boolean;
+    fetchCompanions?: boolean;
+    persistToStarCache?: boolean;
+  }
 ): Promise<GaiaStarRecord> {
+  const persist = options.persistToStarCache !== false;
   const cached = getCachedStar(star.sourceId);
   const needsCompanions = Boolean(options.fetchCompanions);
   const cachedHasCompanions = cached !== null && Array.isArray(cached.coMovingCompanions);
@@ -1123,20 +1162,7 @@ export async function enrichStarWithDataLink(
   const triedXp = recentlyAttempted('XP_SAMPLED', rel, star.sourceId);
   const triedRvs = recentlyAttempted('RVS', rel, star.sourceId);
 
-  if (
-    cached &&
-    (!options.fetchPhotometry || !star.hasEpochPhotometry || cached.epochPhotometry.length > 0 || triedLc) &&
-    (!options.fetchSpectra || !star.hasXpSampled || cached.xpSpectrum.length > 0 || triedXp) &&
-    (!needsCompanions || cachedHasCompanions)
-  ) {
-    return {
-      ...cached,
-      nssOrbit: cached.nssOrbit ?? star.nssOrbit,
-      gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
-    };
-  }
-
-  const enriched: GaiaStarRecord = cached
+  const mergedBase: GaiaStarRecord = cached
     ? {
         ...cached,
         pmRaMasYr: cached.pmRaMasYr ?? star.pmRaMasYr,
@@ -1144,9 +1170,23 @@ export async function enrichStarWithDataLink(
         parallaxErrorMas: cached.parallaxErrorMas ?? star.parallaxErrorMas,
         nssOrbit: cached.nssOrbit ?? star.nssOrbit,
         gaiaTransitHint: cached.gaiaTransitHint ?? star.gaiaTransitHint,
+        epochPhotometry:
+          cached.epochPhotometry.length > 0 ? cached.epochPhotometry : star.epochPhotometry,
+        xpSpectrum: cached.xpSpectrum.length > 0 ? cached.xpSpectrum : star.xpSpectrum,
+        rvsSpectrum: cached.rvsSpectrum.length > 0 ? cached.rvsSpectrum : star.rvsSpectrum,
       }
     : { ...star };
 
+  if (
+    (!options.fetchPhotometry || !star.hasEpochPhotometry || mergedBase.epochPhotometry.length > 0 || triedLc) &&
+    (!options.fetchSpectra || !star.hasXpSampled || mergedBase.xpSpectrum.length > 0 || triedXp) &&
+    (!options.fetchSpectra || !star.hasRvs || mergedBase.rvsSpectrum.length > 0 || triedRvs) &&
+    (!needsCompanions || cachedHasCompanions || Array.isArray(mergedBase.coMovingCompanions))
+  ) {
+    return mergedBase;
+  }
+
+  const enriched: GaiaStarRecord = mergedBase;
   const tasks: Array<Promise<void>> = [];
 
   if (options.fetchPhotometry && (star.hasEpochPhotometry || star.release === 'gaiadr4') && enriched.epochPhotometry.length === 0 && !triedLc) {
@@ -1183,7 +1223,9 @@ export async function enrichStarWithDataLink(
 
   await Promise.all(tasks);
   enriched.fetchedAt = new Date().toISOString();
-  saveCachedStar(enriched);
+  if (persist) {
+    saveCachedStar(enriched);
+  }
   return enriched;
 }
 

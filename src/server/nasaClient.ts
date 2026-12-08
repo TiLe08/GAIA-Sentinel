@@ -63,8 +63,10 @@ async function queryNasaTap(adql: string): Promise<NasaPsCompRow[]> {
 export async function crossMatchNasaExoplanetArchive(
   sourceId: string,
   raDeg: number,
-  decDeg: number
+  decDeg: number,
+  options?: { persistCache?: boolean }
 ): Promise<NasaExoplanetMatch> {
+  const persistCache = options?.persistCache !== false;
   const safeId = validateSourceId(sourceId);
   const cached = getCachedNasaMatch(safeId);
   if (cached) {
@@ -93,7 +95,7 @@ export async function crossMatchNasaExoplanetArchive(
       separationArcsec: 0,
       checkedAt,
     };
-    saveCachedNasaMatch(safeId, match);
+    if (persistCache) saveCachedNasaMatch(safeId, match);
     return match;
   }
 
@@ -133,7 +135,7 @@ export async function crossMatchNasaExoplanetArchive(
         separationArcsec: Number(best.sep.toFixed(2)),
         checkedAt,
       };
-      saveCachedNasaMatch(safeId, match);
+      if (persistCache) saveCachedNasaMatch(safeId, match);
       return match;
     }
   }
@@ -152,16 +154,18 @@ export async function crossMatchNasaExoplanetArchive(
     separationArcsec: null,
     checkedAt,
   };
-  saveCachedNasaMatch(safeId, noneMatch);
+  if (persistCache) saveCachedNasaMatch(safeId, noneMatch);
   return noneMatch;
 }
 
 export async function fetchConfirmedPlanetGaiaIds(
   limit = 22
 ): Promise<Array<{ sourceId: string; planetName: string; discoveryMethod: string }>> {
-  const safeLimit = Math.min(Math.max(Math.round(limit), 4), 45);
-  // Fetch confirmed transiting & RV planets with bright Gaia G mags so Gaia DR3 epoch photometry / NSS captures real signal
-  const adql = `select top ${safeLimit * 2} gaia_dr3_id,pl_name,discoverymethod from pscomppars where gaia_dr3_id is not null and sy_gaiamag between 7.0 and 14.2 and pl_orbper between 0.5 and 35 and discoverymethod in ('Transit','Radial Velocity') order by pl_rade desc`;
+  const safeLimit = Math.min(Math.max(Math.round(limit), 4), 4000);
+  // Fetch confirmed transiting, RV & astrometric planets with Gaia DR3 IDs; broader mag range when scaling to thousands
+  const magClause = safeLimit > 200 ? 'sy_gaiamag between 5.0 and 16.5' : 'sy_gaiamag between 7.0 and 14.5';
+  const periodClause = safeLimit > 200 ? 'pl_orbper between 0.3 and 400' : 'pl_orbper between 0.5 and 35';
+  const adql = `select top ${Math.min(6000, Math.round(safeLimit * 1.4))} gaia_dr3_id,pl_name,discoverymethod from pscomppars where gaia_dr3_id is not null and ${magClause} and ${periodClause} and discoverymethod in ('Transit','Radial Velocity','Astrometry') order by pl_rade desc`;
   const rows = await queryNasaTap(adql);
 
   const seen = new Set<string>();

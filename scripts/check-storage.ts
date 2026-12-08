@@ -7,7 +7,6 @@ import path from 'path';
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'gaia-storage-check-'));
 process.chdir(work);
 process.env.GAIA_MAX_DB_MB = '100000';
-process.env.GAIA_KEEP_QUIET_MINUTES = '30';
 process.env.GAIA_MIN_FREE_DISK_MB = '0';
 
 const { db } = await import('../src/server/db.ts');
@@ -56,14 +55,11 @@ const before = storage.getDbFileBytes();
 await storage.startStorageJanitor(9999);
 const after = storage.getDbFileBytes();
 
-check('old quiet stars are deleted', oldQuiet.every((s) => !hasCand(s) && !hasStar(s)));
-check('recent quiet stars stay viewable for the grace period', hasCand(freshQuiet));
-check('quiet star with your notes is kept', hasCand(notedQuiet));
-check('known-planet match is kept', hasCand(knownPlanet) && hasStar(knownPlanet));
+check('nothing is dropped while under the size limit', oldQuiet.every((s) => hasCand(s) && hasStar(s)));
 check('detections are kept with their raw data', detections.every((s) => hasCand(s) && hasStar(s)));
 check('orphaned downloads are deleted', !hasStar('orphan'));
 check('checkpoints capped per job', Number((db.prepare('SELECT COUNT(*) AS c FROM scan_checkpoints').get() as { c: number }).c) === 200);
-check(`file shrinks on disk (${(before / 1e6).toFixed(0)} MB -> ${(after / 1e6).toFixed(0)} MB)`, after < before / 2);
+check(`file shrinks on disk (${(before / 1e6).toFixed(0)} MB -> ${(after / 1e6).toFixed(0)} MB)`, after < before);
 
 // Size limit: lower it below the current size and check the weakest untouched detections go first.
 process.env.GAIA_MAX_DB_MB = '50';
@@ -74,6 +70,10 @@ await storage.runStorageCleanup();
 const limit = 50 * 1024 * 1024;
 check('database back under the size limit', storage.getDbUsedBytes() <= limit);
 check('watch-listed detection survives the size limit', hasCand(watched));
+check('quiet star with your notes survives the size limit', hasCand(notedQuiet));
+check('known-planet match survives the size limit', hasCand(knownPlanet) && hasStar(knownPlanet));
+check('old quiet stars are dropped first', oldQuiet.every((s) => !hasCand(s) && !hasStar(s)));
+check('a star analysed in the last 30 minutes is left alone', hasCand(freshQuiet));
 check('eclipsing binaries are dropped before other detections', detections.filter((_, i) => i % 2).every((s) => !hasCand(s)));
 check('highest-scoring detections survive', hasCand(extra[extra.length - 1]));
 

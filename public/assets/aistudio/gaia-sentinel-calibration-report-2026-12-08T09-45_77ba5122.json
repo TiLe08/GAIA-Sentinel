@@ -1,0 +1,1224 @@
+{
+  "meta": {
+    "reportSchema": "gaia-sentinel-calibration-report/v1",
+    "generatedAt": "2026-12-08T09:45:33.832Z",
+    "appVersion": "2026-12-08b",
+    "nodeVersion": "v26.14.0",
+    "platform": "win32/x64",
+    "includesLiveSelfTest": true
+  },
+  "archiveHealth": {
+    "transport": {
+      "activePhotometrySource": "esa_cdn77_bulk",
+      "dataLinkBypassed": true,
+      "dataLinkBypassRemainingSec": 493,
+      "lastDataLinkError": "HTTP 503",
+      "mirrors": {
+        "esaTapHits": 14,
+        "ariDr4TapHits": 2,
+        "irsaDr3TapHits": 0,
+        "dataLinkHits": 0,
+        "cdnBulkHits": 53
+      }
+    },
+    "lastTapError": null,
+    "liveSelfTest": {
+      "version": "2026-12-08b",
+      "node": "v26.14.0",
+      "time": "2026-12-08T09:45:22.438Z",
+      "tapPing": {
+        "ok": true,
+        "ms": 953,
+        "value": [
+          {
+            "source_id": "137357211655742208"
+          }
+        ]
+      },
+      "dr4TapPing": {
+        "ok": true,
+        "ms": 50,
+        "value": [
+          {
+            "source_id": "4295806720"
+          }
+        ]
+      },
+      "starLookup": {
+        "ok": true,
+        "ms": 3171,
+        "stars": [
+          {
+            "sourceId": "5411736896952029568",
+            "gMag": 12.101234,
+            "parallaxMas": 3.7516131840923994,
+            "ruwe": 0.8484438,
+            "massSolar": 0.8743127,
+            "hasEpochPhotometry": true,
+            "hasXpSampled": true,
+            "nssOrbit": null,
+            "gaiaTransitHint": null
+          },
+          {
+            "sourceId": "4373465352415301632",
+            "gMag": 13.771998,
+            "parallaxMas": 2.069988584035135,
+            "ruwe": 7.6376343,
+            "massSolar": 0.9091378,
+            "hasEpochPhotometry": false,
+            "hasXpSampled": true,
+            "nssOrbit": {
+              "nssSolutionType": "Orbital",
+              "periodDays": 185.7656578920495,
+              "periodError": 0.30688563,
+              "eccentricity": 0.48893589298452034,
+              "semiAmplitudeKmS": null,
+              "aThieleInnes": -0.262289119199277,
+              "bThieleInnes": 2.9291159041806485,
+              "fThieleInnes": 1.5248071482113947,
+              "gThieleInnes": 0.5343685858549198,
+              "significance": 13.56551
+            },
+            "gaiaTransitHint": null
+          }
+        ]
+      },
+      "lightCurveDownload": {
+        "ok": true,
+        "ms": 1958,
+        "csvRows": 1,
+        "parsedPoints": 183,
+        "gBandPoints": 61,
+        "attempts": [
+          {
+            "url": "https://cdn.gea.esac.esa.int/Gaia/gdr3/Photometry/epoch_photometry/EpochPhotometry_615175-615286.csv.gz",
+            "status": 200,
+            "contentType": "application/gzip (ESA CDN77 bulk shard)",
+            "bytes": 0,
+            "preview": "Extracted 1 bulk array row from ESA CDN77 shard",
+            "rows": 1,
+            "error": null
+          }
+        ]
+      },
+      "xpSpectrumDownload": {
+        "ok": true,
+        "ms": 2808,
+        "csvRows": 1,
+        "attempts": [
+          {
+            "url": "https://cdn.gea.esac.esa.int/Gaia/gdr3/Spectroscopy/xp_sampled_mean_spectrum/XpSampledMeanSpectrum_615175-615286.csv.gz",
+            "status": 200,
+            "contentType": "application/gzip (ESA CDN77 bulk shard)",
+            "bytes": 0,
+            "preview": "Extracted 1 bulk array row from ESA CDN77 shard",
+            "rows": 1,
+            "error": null
+          }
+        ]
+      },
+      "detector": {
+        "WASP-19 b (expect transit_planet, P=0.789 d)": {
+          "primaryClass": "transit_planet",
+          "detectedCategories": [
+            "transit_planet",
+            "rv_astrometric_planet"
+          ],
+          "dspScore": 98,
+          "blsSnr": 11.01,
+          "blsPeriodDays": 1.783491,
+          "blsDepthPpm": 16233,
+          "oddEvenDepthSigma": 0.01,
+          "vShapeRatio": 0,
+          "planetRadiusEarth": 14.21,
+          "companionMinMassSolar": null,
+          "vetting": "planet_consistent",
+          "notes": [
+            "No secondary eclipse, odd/even mismatch, or oversized stellar radius detected."
+          ],
+          "summaryHypothesis": "Periodic transit dip consistent with a Gas Giant / Hot Jupiter (P = 1.7835 d, Rp ~ 14.2 R_earth, SNR 11.0)."
+        },
+        "Gaia BH1 (expect compact_binary)": {
+          "primaryClass": "compact_binary",
+          "detectedCategories": [
+            "compact_binary"
+          ],
+          "dspScore": 99,
+          "blsSnr": 0,
+          "blsPeriodDays": null,
+          "blsDepthPpm": null,
+          "oddEvenDepthSigma": 0,
+          "vShapeRatio": 0,
+          "planetRadiusEarth": null,
+          "companionMinMassSolar": 13.1513,
+          "vetting": "compact_binary_elevated",
+          "notes": [
+            "Dark companion mass M2 >= 13.15 M_sun exceeds Tolman-Oppenheimer-Volkoff limit without luminous optical excess: stellar-mass black hole binary candidate."
+          ],
+          "summaryHypothesis": "Dormant stellar-mass black hole binary candidate (P = 185.77 d, M2 >= 13.15 M_sun, dark companion)."
+        }
+      },
+      "archiveTransport": {
+        "activePhotometrySource": "esa_cdn77_bulk",
+        "dataLinkBypassed": true,
+        "dataLinkBypassRemainingSec": 493,
+        "lastDataLinkError": "HTTP 503",
+        "mirrors": {
+          "esaTapHits": 14,
+          "ariDr4TapHits": 2,
+          "irsaDr3TapHits": 0,
+          "dataLinkHits": 0,
+          "cdnBulkHits": 53
+        }
+      }
+    }
+  },
+  "databaseSummary": {
+    "totalCachedStars": 56,
+    "totalCandidates": 12,
+    "novelAnomalies": 1,
+    "knownPlanetsMatched": 5,
+    "compactBinaryCandidates": 1,
+    "multipleSystemsFound": 0,
+    "maxMultiplicityOrder": 1,
+    "watchlistCount": 0,
+    "activeJobs": 0,
+    "cachedStarCoverage": {
+      "totalStars": 56,
+      "byRelease": {
+        "gaiadr3": 56
+      },
+      "withEpochPhotometry": 52,
+      "withXpSpectrum": 8,
+      "withRvsSpectrum": 1,
+      "withNssOrbit": 5,
+      "withGaiaTransitHint": 22,
+      "withCoMovingCompanions": 0,
+      "avgLightCurvePoints": 141.5,
+      "avgXpPoints": 343
+    }
+  },
+  "benchmarkCalibration": {
+    "totalRuns": 9,
+    "latestRun": {
+      "id": "bench-1796722720948",
+      "createdAt": "2026-12-08T09:39:42.223Z",
+      "totalTargets": 7,
+      "passedCount": 7,
+      "recoveryRatePercent": 100,
+      "results": [
+        {
+          "sourceId": "5411736896952029568",
+          "labelName": "WASP-19 b (Hot Jupiter)",
+          "expectedCategory": "known_transiting_planet",
+          "publishedPeriodDays": 0.78884,
+          "publishedRadiusEarth": 15.6,
+          "publishedCompanionMassSolar": null,
+          "recoveredClass": "transit_planet",
+          "recoveredPeriodDays": 1.783491,
+          "recoveredRadiusEarth": 14.21,
+          "recoveredCompanionMassSolar": null,
+          "periodErrorPercent": 13.05,
+          "nasaMatched": true,
+          "nasaPlanetName": "WASP-19 b",
+          "dspScore": 98,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Recovered transit planet (P = 1.7835 d, SNR 11.0) & cross-matched NASA WASP-19 b.",
+          "candidateId": 19
+        },
+        {
+          "sourceId": "4955371367334610048",
+          "labelName": "WASP-18 b (Ultra-Short-Period Hot Jupiter)",
+          "expectedCategory": "known_transiting_planet",
+          "publishedPeriodDays": 0.94145,
+          "publishedRadiusEarth": 13.9,
+          "publishedCompanionMassSolar": null,
+          "recoveredClass": "transit_planet",
+          "recoveredPeriodDays": 0.941464,
+          "recoveredRadiusEarth": 12.51,
+          "recoveredCompanionMassSolar": 0.01,
+          "periodErrorPercent": 0,
+          "nasaMatched": true,
+          "nasaPlanetName": "WASP-18 b",
+          "dspScore": 99,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Recovered transit planet (P = 0.9415 d, SNR 8.8) & cross-matched NASA WASP-18 b.",
+          "candidateId": 26
+        },
+        {
+          "sourceId": "1827242816201846144",
+          "labelName": "HD 189733 b (Hot Jupiter)",
+          "expectedCategory": "known_transiting_planet",
+          "publishedPeriodDays": 2.21858,
+          "publishedRadiusEarth": 12.7,
+          "publishedCompanionMassSolar": null,
+          "recoveredClass": "transit_planet",
+          "recoveredPeriodDays": 2.215365,
+          "recoveredRadiusEarth": 11.44,
+          "recoveredCompanionMassSolar": null,
+          "periodErrorPercent": 0.14,
+          "nasaMatched": true,
+          "nasaPlanetName": "HD 189733 b",
+          "dspScore": 99,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Recovered transit planet (P = 2.2154 d, SNR 20.8) & cross-matched NASA HD 189733 b.",
+          "candidateId": 21
+        },
+        {
+          "sourceId": "4373465352415301632",
+          "labelName": "Gaia BH1 (Dormant Black Hole Binary)",
+          "expectedCategory": "known_compact_binary",
+          "publishedPeriodDays": 185.59,
+          "publishedRadiusEarth": null,
+          "publishedCompanionMassSolar": 9.62,
+          "recoveredClass": "compact_binary",
+          "recoveredPeriodDays": 185.7656578920495,
+          "recoveredRadiusEarth": null,
+          "recoveredCompanionMassSolar": 13.1513,
+          "periodErrorPercent": 0.09,
+          "nasaMatched": false,
+          "nasaPlanetName": null,
+          "dspScore": 99,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Derived dark companion M2 >= 13.15 M_sun via Gaia NSS astrometric orbit.",
+          "candidateId": 22
+        },
+        {
+          "sourceId": "637329067477530368",
+          "labelName": "HD 81040 b (Gaia DR3 Astrometric/RV Planet)",
+          "expectedCategory": "known_rv_or_nss_orbit",
+          "publishedPeriodDays": 1002.7,
+          "publishedRadiusEarth": null,
+          "publishedCompanionMassSolar": 0.0069,
+          "recoveredClass": "rv_astrometric_planet",
+          "recoveredPeriodDays": 850.837877194949,
+          "recoveredRadiusEarth": null,
+          "recoveredCompanionMassSolar": 0.0074,
+          "periodErrorPercent": 15.15,
+          "nasaMatched": true,
+          "nasaPlanetName": "HD 81040 b",
+          "dspScore": 81.33,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Matched NASA HD 81040 b and recovered NSS period 850.8 d.",
+          "candidateId": 29
+        },
+        {
+          "sourceId": "4470973582624624512",
+          "labelName": "Gaia EB Decoy (624512)",
+          "expectedCategory": "ordinary_eclipsing_binary",
+          "publishedPeriodDays": null,
+          "publishedRadiusEarth": null,
+          "publishedCompanionMassSolar": null,
+          "recoveredClass": "quiet_star",
+          "recoveredPeriodDays": null,
+          "recoveredRadiusEarth": null,
+          "recoveredCompanionMassSolar": null,
+          "periodErrorPercent": null,
+          "nasaMatched": false,
+          "nasaPlanetName": null,
+          "dspScore": 16.3,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Correctly rejected as quiet star (not misclassified as planet).",
+          "candidateId": 17
+        },
+        {
+          "sourceId": "4152179669449725312",
+          "labelName": "Gaia EB Decoy (725312)",
+          "expectedCategory": "ordinary_eclipsing_binary",
+          "publishedPeriodDays": null,
+          "publishedRadiusEarth": null,
+          "publishedCompanionMassSolar": null,
+          "recoveredClass": "quiet_star",
+          "recoveredPeriodDays": null,
+          "recoveredRadiusEarth": null,
+          "recoveredCompanionMassSolar": null,
+          "periodErrorPercent": null,
+          "nasaMatched": false,
+          "nasaPlanetName": null,
+          "dspScore": 20.9,
+          "mlScore": null,
+          "passed": true,
+          "diagnosticNote": "Correctly rejected as quiet star (not misclassified as planet).",
+          "candidateId": 18
+        }
+      ]
+    },
+    "history": [
+      {
+        "id": "bench-1796722720948",
+        "createdAt": "2026-12-08T09:39:42.223Z",
+        "passedCount": 7,
+        "totalTargets": 7,
+        "recoveryRatePercent": 100
+      },
+      {
+        "id": "bench-1796721862181",
+        "createdAt": "2026-12-08T09:24:34.808Z",
+        "passedCount": 6,
+        "totalTargets": 7,
+        "recoveryRatePercent": 85.7
+      },
+      {
+        "id": "bench-1796721848902",
+        "createdAt": "2026-12-08T09:24:14.240Z",
+        "passedCount": 6,
+        "totalTargets": 7,
+        "recoveryRatePercent": 85.7
+      },
+      {
+        "id": "bench-1796721822938",
+        "createdAt": "2026-12-08T09:23:56.903Z",
+        "passedCount": 6,
+        "totalTargets": 7,
+        "recoveryRatePercent": 85.7
+      },
+      {
+        "id": "bench-1796721135166",
+        "createdAt": "2026-12-08T09:12:45.700Z",
+        "passedCount": 6,
+        "totalTargets": 7,
+        "recoveryRatePercent": 85.7
+      }
+    ]
+  },
+  "mlCalibration": {
+    "featureCount": 24,
+    "featureNames": [
+      "BLS Transit SNR",
+      "Transit Depth (log ppm)",
+      "Orbital Period (log d)",
+      "V-Shape Ratio",
+      "Odd-Even Depth Sigma",
+      "Secondary Eclipse SNR",
+      "Lomb-Scargle Power",
+      "Aperiodic Dip Score",
+      "Dip Asymmetry Index",
+      "RUWE Astrometric Excess",
+      "RV Scatter Ratio",
+      "Dark Companion Mass (log Msun)",
+      "Binary Mass Function",
+      "Spectral Max Residual Sigma",
+      "Infrared Excess Index",
+      "Stellar Radius (Rsun)",
+      "Fold Bin 1 (Pre-Ingress)",
+      "Fold Bin 2 (Ingress)",
+      "Fold Bin 3 (Center Left)",
+      "Fold Bin 4 (Transit Core)",
+      "Fold Bin 5 (Transit Core)",
+      "Fold Bin 6 (Center Right)",
+      "Fold Bin 7 (Egress)",
+      "Fold Bin 8 (Post-Egress)"
+    ],
+    "datasetSummary": {
+      "totalSamples": 49,
+      "byLabel": {
+        "false_positive_or_quiet": 22,
+        "planet_or_exotic": 27
+      },
+      "bySubCategory": {
+        "variable_decoy_rr_lyrae": 10,
+        "eclipsing_binary": 12,
+        "gaia_vari_planetary_transit": 14,
+        "confirmed_transiting_planet": 11,
+        "compact_binary_bh": 2
+      },
+      "byProvenance": {
+        "Gaia DR3 Variable Decoy (RR Lyrae)": 10,
+        "Gaia DR3 vari_eclipsing_binary": 12,
+        "Gaia DR3 vari_planetary_transit": 14,
+        "NASA Confirmed (WASP-23 b)": 1,
+        "NASA Confirmed (WASP-7 b)": 1,
+        "NASA Confirmed (TrES-3 b)": 1,
+        "Gaia DR3 BH2 (Black Hole)": 1,
+        "NASA Confirmed (Kepler-17 b)": 1,
+        "NASA Confirmed (WASP-37 b)": 1,
+        "NASA Confirmed (KELT-1 b)": 1,
+        "Gaia DR3 BH1 (Black Hole)": 1,
+        "NASA Confirmed (HD 189733 b)": 1,
+        "NASA Confirmed (TrES-1 b)": 1,
+        "NASA Confirmed (WASP-18 b)": 1,
+        "NASA Confirmed (WASP-19 b)": 1,
+        "NASA Confirmed (HAT-P-7 b)": 1
+      }
+    },
+    "activeModel": {
+      "id": 1,
+      "name": "Gaia-Ensemble-MLP-v2",
+      "architecture": "5x Bagged MLP (24→12→6→1 · AdamW · Dropout 25%)",
+      "sampleCount": 49,
+      "epochs": 110,
+      "learningRate": 0.012,
+      "metrics": {
+        "accuracy": 0.9388,
+        "precision": 0.9615,
+        "recall": 0.9259,
+        "f1": 0.9434,
+        "rocAuc": 0.9697,
+        "cvFolds": 5,
+        "ensembleSize": 5,
+        "dropoutRate": 0.25,
+        "evaluationMethod": "5-Fold Stratified Out-of-Fold CV",
+        "truePositives": 25,
+        "falsePositives": 1,
+        "trueNegatives": 21,
+        "falseNegatives": 2,
+        "featureImportance": [
+          {
+            "name": "Transit Depth (log ppm)",
+            "weight": 1
+          },
+          {
+            "name": "RV Scatter Ratio",
+            "weight": 0.857
+          },
+          {
+            "name": "Fold Bin 5 (Transit Core)",
+            "weight": 0.66
+          },
+          {
+            "name": "Orbital Period (log d)",
+            "weight": 0.612
+          },
+          {
+            "name": "Lomb-Scargle Power",
+            "weight": 0.594
+          },
+          {
+            "name": "Fold Bin 6 (Center Right)",
+            "weight": 0.567
+          },
+          {
+            "name": "Dip Asymmetry Index",
+            "weight": 0.547
+          },
+          {
+            "name": "Fold Bin 7 (Egress)",
+            "weight": 0.525
+          },
+          {
+            "name": "RUWE Astrometric Excess",
+            "weight": 0.504
+          },
+          {
+            "name": "Fold Bin 1 (Pre-Ingress)",
+            "weight": 0.502
+          }
+        ],
+        "finalLoss": {
+          "epoch": 110,
+          "trainLoss": 0.0473,
+          "valLoss": 0.2131
+        }
+      },
+      "active": true,
+      "createdAt": "2026-12-08T09:45:13.694Z"
+    },
+    "recentModels": [
+      {
+        "id": 1,
+        "name": "Gaia-Ensemble-MLP-v2",
+        "architecture": "5x Bagged MLP (24→12→6→1 · AdamW · Dropout 25%)",
+        "sampleCount": 49,
+        "epochs": 110,
+        "learningRate": 0.012,
+        "active": true,
+        "accuracy": 0.9388,
+        "precision": 0.9615,
+        "recall": 0.9259,
+        "f1": 0.9434,
+        "rocAuc": 0.9697,
+        "createdAt": "2026-12-08T09:45:13.694Z"
+      }
+    ]
+  },
+  "scanJobsSummary": [
+    {
+      "id": "bench-1796722720948",
+      "name": "Ground-Truth Benchmark 2026-12-08T09:38",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 7,
+      "maxStars": 10,
+      "anomaliesFound": 5,
+      "knownMatches": 4,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-08T09:38:40.948Z",
+      "updatedAt": "2026-12-08T09:39:42.220Z"
+    },
+    {
+      "id": "bench-1796721862181",
+      "name": "Ground-Truth Benchmark 2026-12-08T09:24",
+      "status": "idle",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-08T09:24:22.181Z",
+      "updatedAt": "2026-12-08T09:38:37.913Z"
+    },
+    {
+      "id": "bench-1796721848902",
+      "name": "Ground-Truth Benchmark 2026-12-08T09:24",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 6,
+      "maxStars": 10,
+      "anomaliesFound": 4,
+      "knownMatches": 3,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-08T09:24:08.902Z",
+      "updatedAt": "2026-12-08T09:24:14.239Z"
+    },
+    {
+      "id": "bench-1796721822938",
+      "name": "Ground-Truth Benchmark 2026-12-08T09:23",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 6,
+      "maxStars": 10,
+      "anomaliesFound": 4,
+      "knownMatches": 3,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-08T09:23:42.938Z",
+      "updatedAt": "2026-12-08T09:23:56.901Z"
+    },
+    {
+      "id": "bench-1796721135166",
+      "name": "Ground-Truth Benchmark 2026-12-08T09:12",
+      "status": "idle",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-08T09:12:15.166Z",
+      "updatedAt": "2026-12-08T09:23:35.084Z"
+    },
+    {
+      "id": "bench-1796720031395",
+      "name": "Ground-Truth Benchmark 2026-12-08T08:53",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-08T08:53:51.395Z",
+      "updatedAt": "2026-12-08T08:54:51.164Z"
+    },
+    {
+      "id": "bench-1796646304947",
+      "name": "Ground-Truth Benchmark 2026-12-07T12:25",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-07T12:25:04.947Z",
+      "updatedAt": "2026-12-07T12:27:10.857Z"
+    },
+    {
+      "id": "bench-1796645885681",
+      "name": "Ground-Truth Benchmark 2026-12-07T12:18",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-07T12:18:05.681Z",
+      "updatedAt": "2026-12-07T12:18:46.924Z"
+    },
+    {
+      "id": "bench-1796645415480",
+      "name": "Ground-Truth Benchmark 2026-12-07T12:10",
+      "status": "paused",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-07T12:10:15.480Z",
+      "updatedAt": "2026-12-07T12:17:50.459Z"
+    },
+    {
+      "id": "bench-1796644394040",
+      "name": "Ground-Truth Benchmark 2026-12-07T11:53",
+      "status": "completed",
+      "release": "gaiadr3",
+      "cohort": "benchmark",
+      "channels": {
+        "photometry": true,
+        "rvAndOrbits": true,
+        "spectra": true,
+        "compactBinaries": true,
+        "multipleSystems": true
+      },
+      "blsRangeDays": [
+        0.4,
+        15
+      ],
+      "detrend": {
+        "sigma": 3.5,
+        "window": 35
+      },
+      "processedCount": 0,
+      "maxStars": 10,
+      "anomaliesFound": 0,
+      "knownMatches": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "checkpointCount": 0,
+      "recentCheckpointErrors": [],
+      "createdAt": "2026-12-07T11:53:14.040Z",
+      "updatedAt": "2026-12-07T11:54:08.962Z"
+    }
+  ],
+  "candidateDistribution": {
+    "totalExported": 12,
+    "byPrimaryClass": {
+      "transit_planet": {
+        "count": 3,
+        "avgDspScore": 98.67,
+        "avgMlScore": 0.9513
+      },
+      "compact_binary": {
+        "count": 1,
+        "avgDspScore": 99,
+        "avgMlScore": 0.9717
+      },
+      "spectral_anomaly": {
+        "count": 1,
+        "avgDspScore": 97,
+        "avgMlScore": 0.9989
+      },
+      "rv_astrometric_planet": {
+        "count": 1,
+        "avgDspScore": 81.33,
+        "avgMlScore": 0.997
+      },
+      "eclipsing_binary": {
+        "count": 4,
+        "avgDspScore": 24,
+        "avgMlScore": 0.2567
+      },
+      "quiet_star": {
+        "count": 2,
+        "avgDspScore": 18.6,
+        "avgMlScore": 0.0844
+      }
+    },
+    "byNoveltyStatus": {
+      "known_planet": 5,
+      "novel": 1,
+      "known_binary": 6
+    },
+    "byTriageStatus": {
+      "unreviewed": 12
+    },
+    "byMultiplicityOrder": {
+      "1": 5,
+      "2": 7
+    },
+    "topCandidates": [
+      {
+        "id": 21,
+        "sourceId": "1827242816201846144",
+        "release": "gaiadr3",
+        "primaryClass": "transit_planet",
+        "detectedCategories": [
+          "transit_planet",
+          "rv_astrometric_planet"
+        ],
+        "multiplicityOrder": 1,
+        "multiplicityLabel": "Single",
+        "noveltyStatus": "known_planet",
+        "triageStatus": "unreviewed",
+        "combinedScore": 98.51,
+        "dspScore": 99,
+        "mlScore": 0.9778,
+        "blsSnr": 20.83,
+        "orbitalPeriodDays": 2.215365,
+        "transitDepthPpm": 16624,
+        "planetRadiusEarth": 11.44,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 7.428371,
+        "teffK": 4897.251,
+        "distancePc": 19.78,
+        "nasaPlanetName": "HD 189733 b",
+        "summaryHypothesis": "Periodic transit dip consistent with a Gas Giant / Hot Jupiter (P = 2.2154 d, Rp ~ 11.4 R_earth, SNR 20.8)."
+      },
+      {
+        "id": 22,
+        "sourceId": "4373465352415301632",
+        "release": "gaiadr3",
+        "primaryClass": "compact_binary",
+        "detectedCategories": [
+          "compact_binary"
+        ],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "novel",
+        "triageStatus": "unreviewed",
+        "combinedScore": 98.27,
+        "dspScore": 99,
+        "mlScore": 0.9717,
+        "blsSnr": 0,
+        "orbitalPeriodDays": 185.7656578920495,
+        "transitDepthPpm": null,
+        "planetRadiusEarth": null,
+        "companionMinMassSolar": 13.1513,
+        "photGMeanMag": 13.771998,
+        "teffK": 5396.3813,
+        "distancePc": 483.09,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Dormant stellar-mass black hole binary candidate (P = 185.77 d, M2 >= 13.15 M_sun, dark companion)."
+      },
+      {
+        "id": 20,
+        "sourceId": "2098964849867337856",
+        "release": "gaiadr3",
+        "primaryClass": "spectral_anomaly",
+        "detectedCategories": [
+          "rv_astrometric_planet",
+          "spectral_anomaly"
+        ],
+        "multiplicityOrder": 1,
+        "multiplicityLabel": "Single",
+        "noveltyStatus": "known_planet",
+        "triageStatus": "unreviewed",
+        "combinedScore": 98.16,
+        "dspScore": 97,
+        "mlScore": 0.9989,
+        "blsSnr": 0,
+        "orbitalPeriodDays": null,
+        "transitDepthPpm": null,
+        "planetRadiusEarth": null,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 11.552229,
+        "teffK": 5241.8354,
+        "distancePc": 159.62,
+        "nasaPlanetName": "TrES-1 b",
+        "summaryHypothesis": "Anomalous XP/RVS spectral feature (12.1 sigma near Near-UV Excess; IR excess 0.00)."
+      },
+      {
+        "id": 19,
+        "sourceId": "5411736896952029568",
+        "release": "gaiadr3",
+        "primaryClass": "transit_planet",
+        "detectedCategories": [
+          "transit_planet",
+          "rv_astrometric_planet"
+        ],
+        "multiplicityOrder": 1,
+        "multiplicityLabel": "Single",
+        "noveltyStatus": "known_planet",
+        "triageStatus": "unreviewed",
+        "combinedScore": 96.68,
+        "dspScore": 98,
+        "mlScore": 0.947,
+        "blsSnr": 11.01,
+        "orbitalPeriodDays": 1.783491,
+        "transitDepthPpm": 16233,
+        "planetRadiusEarth": 14.21,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 12.101234,
+        "teffK": 5454.128,
+        "distancePc": 266.55,
+        "nasaPlanetName": "WASP-19 b",
+        "summaryHypothesis": "Periodic transit dip consistent with a Gas Giant / Hot Jupiter (P = 1.7835 d, Rp ~ 14.2 R_earth, SNR 11.0)."
+      },
+      {
+        "id": 26,
+        "sourceId": "4955371367334610048",
+        "release": "gaiadr3",
+        "primaryClass": "transit_planet",
+        "detectedCategories": [
+          "transit_planet",
+          "rv_astrometric_planet"
+        ],
+        "multiplicityOrder": 1,
+        "multiplicityLabel": "Single",
+        "noveltyStatus": "known_planet",
+        "triageStatus": "unreviewed",
+        "combinedScore": 96.57,
+        "dspScore": 99,
+        "mlScore": 0.9292,
+        "blsSnr": 8.78,
+        "orbitalPeriodDays": 0.941464,
+        "transitDepthPpm": 8049,
+        "planetRadiusEarth": 12.51,
+        "companionMinMassSolar": 0.01,
+        "photGMeanMag": 9.173881,
+        "teffK": 6311.6724,
+        "distancePc": 122.79,
+        "nasaPlanetName": "WASP-18 b",
+        "summaryHypothesis": "Periodic transit dip consistent with a Gas Giant / Hot Jupiter (P = 0.9415 d, Rp ~ 12.5 R_earth, SNR 8.8)."
+      },
+      {
+        "id": 29,
+        "sourceId": "637329067477530368",
+        "release": "gaiadr3",
+        "primaryClass": "rv_astrometric_planet",
+        "detectedCategories": [
+          "rv_astrometric_planet"
+        ],
+        "multiplicityOrder": 1,
+        "multiplicityLabel": "Single",
+        "noveltyStatus": "known_planet",
+        "triageStatus": "unreviewed",
+        "combinedScore": 88.68,
+        "dspScore": 81.33,
+        "mlScore": 0.997,
+        "blsSnr": 0,
+        "orbitalPeriodDays": 850.837877194949,
+        "transitDepthPpm": null,
+        "planetRadiusEarth": null,
+        "companionMinMassSolar": 0.0074,
+        "photGMeanMag": 7.5681353,
+        "teffK": 5641.056,
+        "distancePc": 34.41,
+        "nasaPlanetName": "HD 81040 b",
+        "summaryHypothesis": "Non-transiting astrometric substellar companion (P = 850.8 d, M2 >= 7.8 M_Jup)."
+      },
+      {
+        "id": 5,
+        "sourceId": "5277135950483558912",
+        "release": "gaiadr3",
+        "primaryClass": "eclipsing_binary",
+        "detectedCategories": [
+          "eclipsing_binary"
+        ],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "known_binary",
+        "triageStatus": "unreviewed",
+        "combinedScore": 30.52,
+        "dspScore": 24,
+        "mlScore": 0.4031,
+        "blsSnr": 78.46,
+        "orbitalPeriodDays": 8.814335,
+        "transitDepthPpm": 236962,
+        "planetRadiusEarth": 27.06,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 17.35302,
+        "teffK": 4994.092,
+        "distancePc": 2962.63,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Filtered ordinary eclipsing binary (P = 8.814 d, depth 23.70%)."
+      },
+      {
+        "id": 6,
+        "sourceId": "5277776076708262272",
+        "release": "gaiadr3",
+        "primaryClass": "eclipsing_binary",
+        "detectedCategories": [
+          "eclipsing_binary"
+        ],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "known_binary",
+        "triageStatus": "unreviewed",
+        "combinedScore": 25.44,
+        "dspScore": 24,
+        "mlScore": 0.276,
+        "blsSnr": 12.28,
+        "orbitalPeriodDays": 1.150402,
+        "transitDepthPpm": 123156,
+        "planetRadiusEarth": 21.97,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 17.382452,
+        "teffK": 4662.9336,
+        "distancePc": 13069.32,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Filtered ordinary eclipsing binary (P = 1.150 d, depth 12.32%)."
+      },
+      {
+        "id": 24,
+        "sourceId": "5277340219128492160",
+        "release": "gaiadr3",
+        "primaryClass": "eclipsing_binary",
+        "detectedCategories": [
+          "eclipsing_binary"
+        ],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "known_binary",
+        "triageStatus": "unreviewed",
+        "combinedScore": 24.43,
+        "dspScore": 24,
+        "mlScore": 0.2508,
+        "blsSnr": 16.97,
+        "orbitalPeriodDays": 14.916517,
+        "transitDepthPpm": 371655,
+        "planetRadiusEarth": 34.58,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 19.70158,
+        "teffK": 3291,
+        "distancePc": 1395.62,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Filtered ordinary eclipsing binary (P = 14.917 d, depth 37.17%)."
+      },
+      {
+        "id": 23,
+        "sourceId": "5277210824652602624",
+        "release": "gaiadr3",
+        "primaryClass": "eclipsing_binary",
+        "detectedCategories": [
+          "eclipsing_binary"
+        ],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "known_binary",
+        "triageStatus": "unreviewed",
+        "combinedScore": 18.28,
+        "dspScore": 24,
+        "mlScore": 0.097,
+        "blsSnr": 10.92,
+        "orbitalPeriodDays": 0.568075,
+        "transitDepthPpm": 215614,
+        "planetRadiusEarth": 53.69,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 17.960962,
+        "teffK": 8553.093,
+        "distancePc": null,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Filtered ordinary eclipsing binary (P = 0.568 d, depth 21.56%)."
+      },
+      {
+        "id": 18,
+        "sourceId": "4152179669449725312",
+        "release": "gaiadr3",
+        "primaryClass": "quiet_star",
+        "detectedCategories": [],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "known_binary",
+        "triageStatus": "unreviewed",
+        "combinedScore": 16.17,
+        "dspScore": 20.9,
+        "mlScore": 0.0906,
+        "blsSnr": 4.18,
+        "orbitalPeriodDays": null,
+        "transitDepthPpm": 238702,
+        "planetRadiusEarth": null,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 19.434784,
+        "teffK": 4184,
+        "distancePc": null,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Photometrically and spectroscopically quiet star within noise floor."
+      },
+      {
+        "id": 17,
+        "sourceId": "4470973582624624512",
+        "release": "gaiadr3",
+        "primaryClass": "quiet_star",
+        "detectedCategories": [],
+        "multiplicityOrder": 2,
+        "multiplicityLabel": "Binary",
+        "noveltyStatus": "known_binary",
+        "triageStatus": "unreviewed",
+        "combinedScore": 12.91,
+        "dspScore": 16.3,
+        "mlScore": 0.0783,
+        "blsSnr": 3.26,
+        "orbitalPeriodDays": null,
+        "transitDepthPpm": 104678,
+        "planetRadiusEarth": null,
+        "companionMinMassSolar": null,
+        "photGMeanMag": 14.153055,
+        "teffK": 7198.652,
+        "distancePc": 2660.97,
+        "nasaPlanetName": null,
+        "summaryHypothesis": "Photometrically and spectroscopically quiet star within noise floor."
+      }
+    ],
+    "reviewedCandidates": []
+  }
+}

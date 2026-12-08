@@ -8,14 +8,18 @@ import {
   getActiveMlModel,
   getCandidateDetail,
   getDashboardStats,
+  getMlPoolSummary,
   getScanJob,
   listBenchmarkRuns,
   listCandidates,
   listJobCheckpoints,
   listMlModels,
   listMlTrainingSamples,
+  listMlTrainingSamplesPreview,
   listScanJobs,
+  pruneAndCompactDatabase,
   saveCandidateGeminiDossier,
+  saveTrainedMlModel,
   updateCandidateTriage,
   upsertCandidate,
   upsertMlTrainingSample,
@@ -24,14 +28,17 @@ import { ML_FEATURE_NAMES, runMultiModalDsp } from './src/server/dspEngine.ts';
 import { getArchiveTransportStatus, validateRelease } from './src/server/gaiaClient.ts';
 import { generateAstrophysicalReview } from './src/server/geminiTriage.ts';
 import {
+  getMlTrainProgress,
   predictWithActiveModel,
   rescoreAllCandidatesWithActiveModel,
-  trainNeuralClassifier,
+  startNeuralTrainingJob,
+  stopMlTrainingJob,
 } from './src/server/mlEngine.ts';
 import { scanOrchestrator } from './src/server/scanManager.ts';
+import { buildCalibrationReport } from './src/server/calibrationReport.ts';
 import { runGaiaSelfTest } from './src/server/selfTest.ts';
-import { getStorageReport, runStorageCleanup, startStorageJanitor } from './src/server/storage.ts';
-import type { ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
+import { getStorageReport, startStorageJanitor } from './src/server/storage.ts';
+import type { MlModelMetrics, ScanConfig, ScanStreamEvent, TriageStatus } from './src/shared/types.ts';
 
 function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
   const cohortRaw = String(body.cohort ?? 'multi_sweep');
@@ -64,7 +71,7 @@ function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
     release: validateRelease(String(body.release ?? 'gaiadr3')),
     cohort,
     batchSize: Math.min(Math.max(Number(body.batchSize ?? 6), 1), 25),
-    maxStars: Math.min(Math.max(Number(body.maxStars ?? 24), 1), 500),
+    maxStars: Math.min(Math.max(Number(body.maxStars ?? 24), 1), 50000),
     raDeg: Number.isFinite(Number(body.raDeg)) ? Math.min(Math.max(Number(body.raDeg), 0), 360) : 290.667,
     decDeg: Number.isFinite(Number(body.decDeg)) ? Math.min(Math.max(Number(body.decDeg), -90), 90) : 44.5,
     radiusDeg: Number.isFinite(Number(body.radiusDeg))
@@ -93,6 +100,7 @@ function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
       multipleSystems: channelsObj.multipleSystems !== false,
     },
     autoGeminiTopScore: Boolean(body.autoGeminiTopScore),
+    storeOnlyInteresting: body.storeOnlyInteresting !== false,
   };
 }
 
@@ -108,7 +116,7 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT ?? 3000);
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   // --- Overview Telemetry ---
   // Step-by-step check of the Gaia connection, downloads and detector (open in a browser)
@@ -121,31 +129,48 @@ async function startServer() {
     }
   });
 
+  app.get('/api/calibration/report', async (req, res) => {
+    try {
+      const includeSelfTest = req.query.includeSelfTest !== 'false' && req.query.includeSelfTest !== '0';
+      const download = req.query.download === 'true' || req.query.download === '1';
+      const report = await buildCalibrationReport({ includeSelfTest });
+      const json = JSON.stringify(report, null, 2);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (download) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="gaia-sentinel-calibration-report-${stamp}.json"`
+        );
+      }
+      res.send(json);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/stats', (_req, res) => {
-    const storage = getStorageReport();
+    const limits = getStorageReport();
     res.json({
       ...getDashboardStats(),
       archiveTransport: getArchiveTransportStatus(),
-      storage: {
-        dbFileBytes: storage.dbFileBytes,
-        maxDbBytes: storage.maxDbBytes,
-        freeDiskBytes: storage.freeDiskBytes,
-        blockedReason: storage.blockedReason,
+      storageLimits: {
+        maxDbBytes: limits.maxDbBytes,
+        freeDiskBytes: limits.freeDiskBytes,
+        minFreeDiskBytes: limits.minFreeDiskBytes,
+        blockedReason: limits.blockedReason,
       },
     });
   });
 
-  // --- Disk usage: what the database holds, and a manual "clean up now" button ---
-  app.get('/api/storage', (_req, res) => {
-    res.json(getStorageReport());
-  });
-
-  app.post('/api/storage/cleanup', async (_req, res) => {
+  app.post('/api/storage/prune', (req, res) => {
     try {
-      const result = await runStorageCleanup();
-      res.json({ result, report: getStorageReport() });
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const removeQuietCandidates = body.removeQuietCandidates !== false;
+      const result = pruneAndCompactDatabase({ removeQuietCandidates });
+      res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Database compaction failed' });
     }
   });
 
@@ -401,32 +426,79 @@ async function startServer() {
     }
   });
 
-  // --- Trainable Neural Classifier (MLP) ---
+  // --- Trainable Neural Classifier (MLP + WebGPU RTX Acceleration) ---
   app.get('/api/ml/status', (_req, res) => {
-    const samples = listMlTrainingSamples();
+    const poolSummary = getMlPoolSummary();
+    const samples = listMlTrainingSamplesPreview(150);
     const active = getActiveMlModel();
     res.json({
       featureNames: ML_FEATURE_NAMES,
+      poolSummary,
       samples,
       activeModel: active?.record ?? null,
       models: listMlModels(),
+      seedProgress: scanOrchestrator.getSeedProgress(),
+      trainProgress: getMlTrainProgress(),
     });
   });
 
-  app.post('/api/ml/seed-dataset', async (req, res) => {
+  app.get('/api/ml/dataset', (_req, res) => {
+    const samples = listMlTrainingSamples();
+    const active = getActiveMlModel();
+    let activeWeights: Record<string, unknown> | null = null;
+    if (active) {
+      try {
+        activeWeights = JSON.parse(active.weightsJson) as Record<string, unknown>;
+      } catch {
+        activeWeights = null;
+      }
+    }
+    res.json({
+      featureNames: ML_FEATURE_NAMES,
+      samples,
+      activeModelName: active?.record.name ?? null,
+      activeWeights,
+    });
+  });
+
+  app.get('/api/ml/seed-status', (_req, res) => {
+    res.json({
+      progress: scanOrchestrator.getSeedProgress(),
+      poolSummary: getMlPoolSummary(),
+    });
+  });
+
+  app.post('/api/ml/seed-dataset', (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const mode = body.mode === 'standard' ? 'standard' : 'expanded';
-      const summary = await scanOrchestrator.seedLiveMlTrainingDataset(mode);
-      res.json({
-        summary,
-        samples: listMlTrainingSamples(),
+      const rawMode = String(body.mode ?? 'expanded');
+      const mode =
+        rawMode === 'standard' || rawMode === 'expanded' || rawMode === 'deep' || rawMode === 'custom'
+          ? rawMode
+          : 'expanded';
+      const parsedTarget = Number(body.targetCount);
+      const targetCount =
+        Number.isFinite(parsedTarget) && parsedTarget > 0
+          ? Math.min(Math.max(Math.round(parsedTarget), 24), 25000)
+          : undefined;
+      const replaceSeeded = Boolean(body.replaceSeeded);
+
+      const progress = scanOrchestrator.startSeedLiveMlTrainingDataset({
+        mode,
+        targetCount,
+        replaceSeeded,
       });
+      res.status(202).json({ started: true, progress });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to fetch ESA Gaia training stars',
+      res.status(409).json({
+        error: err instanceof Error ? err.message : 'Unable to start Gaia training harvest',
       });
     }
+  });
+
+  app.post('/api/ml/seed-stop', (_req, res) => {
+    const progress = scanOrchestrator.stopSeedHarvest();
+    res.json({ progress });
   });
 
   app.post('/api/ml/samples', (req, res) => {
@@ -452,23 +524,81 @@ async function startServer() {
       provenance: 'Analyst Manual Label',
       features: detail.dsp.featureVector,
     });
-    res.json({ samples: listMlTrainingSamples() });
+    res.json({
+      poolSummary: getMlPoolSummary(),
+      samples: listMlTrainingSamplesPreview(150),
+    });
+  });
+
+  app.get('/api/ml/train-status', (_req, res) => {
+    res.json({ progress: getMlTrainProgress() });
   });
 
   app.post('/api/ml/train', (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const model = trainNeuralClassifier({
-        name: typeof body.name === 'string' ? body.name : undefined,
-        epochs: Number(body.epochs ?? 110),
-        learningRate: Number(body.learningRate ?? 0.012),
-        ensembleSize: Number(body.ensembleSize ?? 5),
-        dropoutRate: Number(body.dropoutRate ?? 0.25),
+      const rawCap = body.maxTrainingSamples;
+      const parsedCap =
+        rawCap === null || rawCap === undefined || rawCap === '' ? null : Number(rawCap);
+      const maxTrainingSamples =
+        parsedCap !== null && Number.isFinite(parsedCap) && parsedCap >= 6
+          ? Math.min(50000, Math.round(parsedCap))
+          : null;
+      const continueFromActiveModel = Boolean(body.continueFromActiveModel);
+
+      const progress = startNeuralTrainingJob({
+        name: typeof body.name === 'string' ? body.name.slice(0, 80) : undefined,
+        epochs: Number.isFinite(Number(body.epochs)) ? Number(body.epochs) : undefined,
+        trainingRounds: Number.isFinite(Number(body.trainingRounds))
+          ? Number(body.trainingRounds)
+          : undefined,
+        learningRate: Number.isFinite(Number(body.learningRate)) ? Number(body.learningRate) : undefined,
+        ensembleSize: Number.isFinite(Number(body.ensembleSize)) ? Number(body.ensembleSize) : undefined,
+        dropoutRate: Number.isFinite(Number(body.dropoutRate)) ? Number(body.dropoutRate) : undefined,
+        maxTrainingSamples,
+        continueFromActiveModel,
+      });
+      res.status(202).json({ started: true, progress });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Training failed' });
+    }
+  });
+
+  app.post('/api/ml/train-stop', (_req, res) => {
+    const progress = stopMlTrainingJob();
+    res.json({ progress });
+  });
+
+  app.post('/api/ml/import-trained-model', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const weights = body.weights as Record<string, unknown> | undefined;
+      const metrics = body.metrics as MlModelMetrics | undefined;
+      if (
+        !weights ||
+        weights.version !== 2 ||
+        !Array.isArray(weights.members) ||
+        weights.members.length === 0 ||
+        !metrics ||
+        typeof metrics.accuracy !== 'number'
+      ) {
+        res.status(400).json({ error: 'Invalid GPU model payload.' });
+        return;
+      }
+
+      const model = saveTrainedMlModel({
+        name: String(body.name ?? 'Gaia-WebGPU-MLP').slice(0, 80),
+        architecture: String(body.architecture ?? 'WebGPU MLP Ensemble').slice(0, 140),
+        sampleCount: Math.max(6, Math.round(Number(body.sampleCount ?? 0))),
+        epochs: Math.max(1, Math.round(Number(body.epochs ?? 100))),
+        learningRate: Number.isFinite(Number(body.learningRate)) ? Number(body.learningRate) : 0.01,
+        weightsJson: JSON.stringify(weights),
+        metrics,
       });
       const rescoredCount = rescoreAllCandidatesWithActiveModel();
       res.json({ model, rescoredCount, models: listMlModels() });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Training failed' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save GPU model' });
     }
   });
 

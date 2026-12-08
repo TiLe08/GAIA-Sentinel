@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Play, Pause, RotateCcw, Database, ArrowRight } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Play, Pause, RotateCcw, Database, ArrowRight, HardDrive, Trash2 } from 'lucide-react';
 import type { DashboardStats, JobCheckpointRow } from '../lib/api.ts';
 import { api } from '../lib/api.ts';
 import type { GaiaRelease, ScanCohort, ScanConfig, ScanJobRecord, ScanStreamEvent } from '../shared/types.ts';
@@ -16,6 +16,8 @@ interface ScannerViewProps {
   onNavigateDiscoveries: () => void;
   onNavigateBenchmark: () => void;
 }
+
+const SCAN_CONFIG_STORAGE_KEY = 'gaia_sentinel_scan_config_v1';
 
 const DEFAULT_CONFIG: ScanConfig = {
   name: 'Gaia DR3 All-in-One Multi-Target Sweep',
@@ -41,12 +43,33 @@ const DEFAULT_CONFIG: ScanConfig = {
     multipleSystems: true,
   },
   autoGeminiTopScore: false,
+  storeOnlyInteresting: true,
 };
 
+function loadSavedScanConfig(): ScanConfig {
+  try {
+    const raw = window.localStorage.getItem(SCAN_CONFIG_STORAGE_KEY);
+    if (!raw) return DEFAULT_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<ScanConfig>;
+    return {
+      ...DEFAULT_CONFIG,
+      ...parsed,
+      channels: {
+        ...DEFAULT_CONFIG.channels,
+        ...(parsed.channels ?? {}),
+      },
+      storeOnlyInteresting: parsed.storeOnlyInteresting !== false,
+    };
+  } catch {
+    return DEFAULT_CONFIG;
+  }
+}
+
 function formatBytes(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
-  return `${Math.max(0, Math.round(bytes / 1024))} KB`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export const ScannerView: React.FC<ScannerViewProps> = ({
@@ -61,13 +84,39 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   onNavigateDiscoveries,
   onNavigateBenchmark,
 }) => {
-  const [config, setConfig] = useState<ScanConfig>(DEFAULT_CONFIG);
-  const [cleaning, setCleaning] = useState(false);
+  const [config, setConfig] = useState<ScanConfig>(() => loadSavedScanConfig());
   const [customIdsText, setCustomIdsText] = useState(
     '5411736896952029568\n4373465352415301632\n2098964849867337856'
   );
   const [submitting, setSubmitting] = useState(false);
+  const [pruning, setPruning] = useState(false);
+  const [pruneNotice, setPruneNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SCAN_CONFIG_STORAGE_KEY, JSON.stringify(config));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [config]);
+
+  const handlePruneStorage = async () => {
+    setPruning(true);
+    setPruneNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await api.pruneStorage(true);
+      setPruneNotice(
+        `Compacted SQLite DB (${formatBytes(res.bytesBefore)} → ${formatBytes(res.bytesAfter)}, reclaimed ${formatBytes(res.bytesReclaimed)}). Removed ${res.quietCandidatesRemoved} quiet entries, ${res.orphanedStarsRemoved} unreferenced raw star caches, and ${res.oldCheckpointsRemoved} old checkpoints.`
+      );
+      onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Database compaction failed');
+    } finally {
+      setPruning(false);
+    }
+  };
 
   const handleCohortChange = (cohort: ScanCohort) => {
     const names: Record<ScanCohort, string> = {
@@ -266,7 +315,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               <input
                 type="number"
                 min={1}
-                max={500}
+                max={50000}
                 value={config.maxStars}
                 onChange={(e) => setConfig({ ...config, maxStars: Number(e.target.value) })}
                 className="w-full border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
@@ -429,6 +478,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 className="accent-amber-500"
               />
               <span>Auto-run Gemini review on high-score anomalies (≥78)</span>
+            </label>
+            <label className="flex cursor-pointer items-start gap-2 pt-1 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={config.storeOnlyInteresting !== false}
+                onChange={(e) => setConfig({ ...config, storeOnlyInteresting: e.target.checked })}
+                className="mt-0.5 accent-emerald-500"
+              />
+              <span>
+                Only store interesting discoveries{' '}
+                <span className="text-slate-500">(discard quiet stars in RAM to prevent drive bloat)</span>
+              </span>
             </label>
           </div>
 
@@ -750,34 +811,78 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             <p className="mt-3 truncate border-t border-[#1C2633] pt-2 font-mono text-[10px] text-slate-500">
               Portable DB: {stats?.databasePath ?? 'data/gaia-sentinel.db'} (Windows launcher: start-windows.bat)
             </p>
-            {stats?.storage && (
-              <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-slate-500">
-                <span title="Quiet stars are deleted automatically; detections and anything you reviewed are kept.">
-                  Disk: {formatBytes(stats.storage.dbFileBytes)} of {formatBytes(stats.storage.maxDbBytes)} limit
-                  {stats.storage.freeDiskBytes !== null ? ` · ${formatBytes(stats.storage.freeDiskBytes)} free on drive` : ''}
-                </span>
-                <button
-                  type="button"
-                  disabled={cleaning}
-                  onClick={async () => {
-                    setCleaning(true);
-                    try {
-                      await api.cleanupStorage();
-                      onRefresh();
-                    } finally {
-                      setCleaning(false);
-                    }
-                  }}
-                  className="rounded border border-[#1C2633] px-2 py-0.5 text-slate-400 hover:text-slate-200 disabled:opacity-50"
-                >
-                  {cleaning ? 'Cleaning…' : 'Clean up now'}
-                </button>
-              </div>
-            )}
-            {stats?.storage?.blockedReason && (
-              <p className="mt-1 font-mono text-[10px] text-amber-400">{stats.storage.blockedReason}</p>
-            )}
           </div>
+        </section>
+
+        {/* Zero-Clutter Local Storage Footprint & Hygiene */}
+        <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-[#1C2633] pb-2.5">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-4 w-4 text-emerald-400" />
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                Local Storage Hygiene &amp; Footprint
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={handlePruneStorage}
+              disabled={pruning}
+              className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>{pruning ? 'Compacting SQLite (VACUUM)...' : 'Prune Quiet Stars & Compact DB'}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 font-mono text-xs tabular-nums sm:grid-cols-4">
+            <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+              <div className="text-[10px] text-slate-500">Total DB + WAL Size</div>
+              <div className="mt-1 text-sm font-semibold text-emerald-400">
+                {stats?.storage ? formatBytes(stats.storage.totalSizeBytes) : '—'}
+              </div>
+              {stats?.storageLimits && (
+                <div className="mt-0.5 text-[10px] text-slate-500" title="Set GAIA_MAX_DB_MB / GAIA_MIN_FREE_DISK_MB in .env to change">
+                  limit {formatBytes(stats.storageLimits.maxDbBytes)}
+                  {stats.storageLimits.freeDiskBytes !== null ? ` · ${formatBytes(stats.storageLimits.freeDiskBytes)} free` : ''}
+                </div>
+              )}
+            </div>
+            <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+              <div className="text-[10px] text-slate-500">Stored Raw Stars</div>
+              <div className="mt-1 text-sm font-semibold text-slate-100">
+                {stats?.storage ? stats.storage.cachedStarsCount.toLocaleString() : stats?.totalCachedStars ?? 0}
+                {stats?.storage && stats.storage.unreferencedCachedStars > 0 ? (
+                  <span className="ml-1.5 text-[10px] text-amber-400">
+                    ({stats.storage.unreferencedCachedStars} prunable)
+                  </span>
+                ) : null}
+              </div>
+            </div>
+            <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+              <div className="text-[10px] text-slate-500">Quiet Candidates</div>
+              <div className="mt-1 text-sm font-semibold text-slate-200">
+                {stats?.storage ? stats.storage.quietCandidateCount.toLocaleString() : '0'}
+              </div>
+            </div>
+            <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+              <div className="text-[10px] text-slate-500">Compact ML Vectors</div>
+              <div className="mt-1 text-sm font-semibold text-slate-200">
+                {stats?.storage ? stats.storage.mlSampleCount.toLocaleString() : '0'}
+              </div>
+            </div>
+          </div>
+
+          {stats?.storageLimits?.blockedReason && (
+            <div className="mt-3 border border-amber-500/40 bg-amber-950/30 p-2.5 font-mono text-[11px] text-amber-300">
+              {stats.storageLimits.blockedReason}
+            </div>
+          )}
+
+          {pruneNotice && (
+            <div className="mt-3 border border-emerald-500/40 bg-emerald-950/30 p-2.5 font-mono text-[11px] text-emerald-300">
+              {pruneNotice}
+            </div>
+          )}
         </section>
       </div>
     </div>

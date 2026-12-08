@@ -69,21 +69,19 @@ Open **Calibration** to:
 
 ## 7. Leaving It Running Overnight (Disk Usage)
 
-Everything Gaia Sentinel saves goes into one file: `.\data\gaia-sentinel.db`. Each scanned star brings a light curve and spectra (a few hundred KB), so without cleanup a long scan would keep growing that file. Gaia Sentinel now cleans up after itself automatically, every 10 minutes and before every batch:
+Everything Gaia Sentinel saves goes into one file: `.\data\gaia-sentinel.db`. Scans already skip saving quiet stars ("Store only interesting results", on by default), and **Prune Quiet Stars & Compact DB** in the Scanner tab cleans up by hand. On top of that, the app guards your drive automatically while it runs (every 10 minutes and before every batch):
 
-- **Quiet stars** ("nothing found") are deleted 30 minutes after they were scanned, together with their downloaded data. The scan cursor and counters are kept, so nothing is re-scanned.
-- **Detections are kept**, including the raw Gaia light curve and spectra they came from, so you can re-run the analysis later (Inspector → Re-analyze).
-- Anything **you touched** (triage status, notes, Gemini review) and **known-planet matches** are never deleted automatically.
-- **Size limit**: if the database goes over **5 GB**, the weakest untouched detections are dropped first (ordinary eclipsing binaries, then lowest score) until it's back under the limit.
+- Downloaded star data that no saved result uses any more is removed, and old checkpoints, benchmark runs and ML models are trimmed.
+- **Size limit**: if the database goes over **5 GB**, the weakest results you haven't touched are dropped first (quiet stars and ordinary eclipsing binaries, then lowest score) until it's back under the limit.
+- **Never deleted automatically**: anything you triaged, wrote notes on or sent to Gemini, known-planet matches, and the benchmark calibration set.
 - **Drive guard**: if your drive gets below **2 GB** free (or only protected results are left above the limit), scanning **pauses** with a message instead of filling the disk. Free space or raise the limit, then press Resume.
-- The bottom of the **Scanner** tab shows the current database size and has a **Clean up now** button.
+- The database file actually shrinks after cleanup. The storage panel shows the limit and free space.
 
 To change the limits, add these lines to your `.env` file (next to `start-windows.bat`) and restart:
 
 ```
 GAIA_MAX_DB_MB=5120
 GAIA_MIN_FREE_DISK_MB=2048
-GAIA_KEEP_QUIET_MINUTES=30
 ```
 
 The first start after this update compacts the database file once (it can take a minute if the file is already big).
