@@ -412,6 +412,10 @@ async function startServer() {
     });
   });
 
+  app.get('/api/ml/seed-status', (_req, res) => {
+    res.json({ progress: scanOrchestrator.getSeedProgress() });
+  });
+
   app.post('/api/ml/seed-dataset', async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;

@@ -137,6 +137,22 @@ export const api = {
       models: MlModelRecord[];
     }>('/api/ml/status'),
 
+  getMlSeedStatus: () =>
+    requestJson<{
+      progress: {
+        active: boolean;
+        phase: string;
+        detail: string;
+        targetCount: number;
+        completedShards: number;
+        totalShards: number;
+        matchedStars: number;
+        processedStars: number;
+        totalTasks: number;
+        elapsedSec: number;
+      };
+    }>('/api/ml/seed-status'),
+
   seedMlDataset: (options?: {
     mode?: 'standard' | 'expanded' | 'deep' | 'custom';
     targetCount?: number;

@@ -22,6 +22,17 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
   // Step 1: Controllable Gaia DR3 dataset harvesting
   const [harvestTarget, setHarvestTarget] = useState(120);
   const [replaceSeeded, setReplaceSeeded] = useState(false);
+  const [seedProgress, setSeedProgress] = useState<{
+    active: boolean;
+    phase: string;
+    detail: string;
+    completedShards: number;
+    totalShards: number;
+    matchedStars: number;
+    processedStars: number;
+    totalTasks: number;
+    elapsedSec: number;
+  } | null>(null);
 
   // Step 2: Controllable training subset & warm-start continuation
   const [modelName, setModelName] = useState('Gaia-Ensemble-MLP-v3');
@@ -53,6 +64,30 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (!seeding) {
+      setSeedProgress(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.getMlSeedStatus();
+        if (!cancelled && res.progress.active) {
+          setSeedProgress(res.progress);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    };
+    void poll();
+    const id = setInterval(() => void poll(), 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [seeding]);
 
   const handleToggleContinue = (checked: boolean) => {
     setContinueTraining(checked);
@@ -340,6 +375,33 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
                   : `Harvest +${harvestTarget} Gaia DR3 Stars`}
             </span>
           </button>
+
+          {seeding && seedProgress && (
+            <div className="space-y-1.5 border border-[#1C2633] bg-[#070B10] p-2.5 font-mono text-[11px]">
+              <div className="flex items-center justify-between text-emerald-400">
+                <span>{seedProgress.phase.replace(/_/g, ' ')}</span>
+                <span className="tabular-nums text-slate-400">{seedProgress.elapsedSec.toFixed(0)}s</span>
+              </div>
+              <p className="text-[10px] leading-relaxed text-slate-300">{seedProgress.detail}</p>
+              {(seedProgress.totalShards > 0 || seedProgress.totalTasks > 0) && (
+                <div className="h-1 w-full bg-[#111822]">
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        seedProgress.phase === 'extracting_features' && seedProgress.totalTasks > 0
+                          ? Math.round((seedProgress.processedStars / seedProgress.totalTasks) * 100)
+                          : seedProgress.totalShards > 0
+                            ? Math.round((seedProgress.completedShards / seedProgress.totalShards) * 100)
+                            : 10
+                      )}%`,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Step 2: Train or Continue-Train Regularized Ensemble */}

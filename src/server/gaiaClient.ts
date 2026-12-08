@@ -1,7 +1,7 @@
 import { getCachedStar, saveCachedStar } from './db.ts';
 import zlib from 'node:zlib';
 import { decodeDataLinkBody, isGzip, isZip, unzipEntries } from './archiveDecode.ts';
-import { fetchProductsFromEsaCdn } from './gaiaCdnClient.ts';
+import { fetchProductsFromEsaCdn, type CdnProgressInfo } from './gaiaCdnClient.ts';
 import type {
   GaiaRelease,
   GaiaStarRecord,
@@ -988,7 +988,11 @@ function hasProduct(star: GaiaStarRecord, type: DataLinkProduct): boolean {
  */
 export async function prefetchDataLinkBatch(
   stars: GaiaStarRecord[],
-  options: { fetchPhotometry: boolean; fetchSpectra: boolean }
+  options: {
+    fetchPhotometry: boolean;
+    fetchSpectra: boolean;
+    onProgress?: (info: CdnProgressInfo) => void;
+  }
 ): Promise<{ requests: number; starsFilled: number }> {
   const types: DataLinkProduct[] = [];
   if (options.fetchPhotometry) types.push('EPOCH_PHOTOMETRY');
@@ -1036,7 +1040,7 @@ export async function prefetchDataLinkBatch(
           requests++;
 
           try {
-            const batchTimeout = release === 'gaiadr3' ? 25_000 : DATALINK_TIMEOUT_MS * 1.5;
+            const batchTimeout = release === 'gaiadr3' ? 10_000 : DATALINK_TIMEOUT_MS * 1.5;
             const resp = await withDataLinkSlot(() =>
               fetchWithRetry(url, { method: 'GET' }, batchTimeout, 0)
             );
@@ -1078,7 +1082,7 @@ export async function prefetchDataLinkBatch(
         // 2. If DataLink was bypassed or failed on DR3, stream directly from ESA CDN77 static bulk shards
         if (release === 'gaiadr3' && rowsById.size === 0 && isDataLinkCircuitOpen()) {
           requests++;
-          const cdnRes = await fetchProductsFromEsaCdn(type, ids);
+          const cdnRes = await fetchProductsFromEsaCdn(type, ids, options.onProgress);
           rowsById = cdnRes.rowsById;
           fetchedViaCdn = true;
           if (rowsById.size > 0) {
