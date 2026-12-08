@@ -21,7 +21,7 @@ import {
   upsertMlTrainingSample,
 } from './src/server/db.ts';
 import { ML_FEATURE_NAMES, runMultiModalDsp } from './src/server/dspEngine.ts';
-import { validateRelease } from './src/server/gaiaClient.ts';
+import { getArchiveTransportStatus, validateRelease } from './src/server/gaiaClient.ts';
 import { generateAstrophysicalReview } from './src/server/geminiTriage.ts';
 import {
   predictWithActiveModel,
@@ -125,6 +125,7 @@ async function startServer() {
     const storage = getStorageReport();
     res.json({
       ...getDashboardStats(),
+      archiveTransport: getArchiveTransportStatus(),
       storage: {
         dbFileBytes: storage.dbFileBytes,
         maxDbBytes: storage.maxDbBytes,

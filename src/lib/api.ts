@@ -29,6 +29,19 @@ export interface DashboardStats {
     freeDiskBytes: number | null;
     blockedReason: string | null;
   };
+  archiveTransport?: {
+    activePhotometrySource: 'esa_cdn77_bulk' | 'esa_datalink';
+    dataLinkBypassed: boolean;
+    dataLinkBypassRemainingSec: number;
+    lastDataLinkError: string | null;
+    mirrors: {
+      esaTapHits: number;
+      ariDr4TapHits: number;
+      irsaDr3TapHits: number;
+      dataLinkHits: number;
+      cdnBulkHits: number;
+    };
+  };
 }
 
 export interface JobCheckpointRow {

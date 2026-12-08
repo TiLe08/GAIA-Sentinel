@@ -1,6 +1,7 @@
 import { getCachedStar, saveCachedStar } from './db.ts';
 import zlib from 'node:zlib';
 import { decodeDataLinkBody, isGzip, isZip, unzipEntries } from './archiveDecode.ts';
+import { fetchProductsFromEsaCdn } from './gaiaCdnClient.ts';
 import type {
   GaiaRelease,
   GaiaStarRecord,
@@ -12,9 +13,72 @@ import type {
   StellarCompanionComponent,
 } from '../shared/types.ts';
 
-const ALLOWED_GAIA_HOST = 'gea.esac.esa.int';
+const ALLOWED_ARCHIVE_HOSTS = new Set([
+  'gea.esac.esa.int',
+  'gaia.ari.uni-heidelberg.de',
+  'irsa.ipac.caltech.edu',
+]);
 const GAIA_TAP_URL = 'https://gea.esac.esa.int/tap-server/tap/sync';
+const ARI_GAIA_TAP_URL = 'https://gaia.ari.uni-heidelberg.de/tap/sync';
+const IRSA_TAP_URL = 'https://irsa.ipac.caltech.edu/TAP/sync';
 const GAIA_DATALINK_URL = 'https://gea.esac.esa.int/data-server/data';
+
+// Circuit breaker & transport telemetry so 503s on ESA DataLink immediately route to ESA's static CDN77 edge
+let dataLinkCircuitOpenUntil = 0;
+let lastDataLinkError: string | null = null;
+const transportStats = {
+  esaTapHits: 0,
+  ariTapHits: 0,
+  irsaTapHits: 0,
+  dataLinkHits: 0,
+  cdnBulkHits: 0,
+};
+
+export interface ArchiveTransportStatus {
+  activePhotometrySource: 'esa_cdn77_bulk' | 'esa_datalink';
+  dataLinkBypassed: boolean;
+  dataLinkBypassRemainingSec: number;
+  lastDataLinkError: string | null;
+  mirrors: {
+    esaTapHits: number;
+    ariDr4TapHits: number;
+    irsaDr3TapHits: number;
+    dataLinkHits: number;
+    cdnBulkHits: number;
+  };
+}
+
+export function getArchiveTransportStatus(): ArchiveTransportStatus {
+  const remainingMs = Math.max(0, dataLinkCircuitOpenUntil - Date.now());
+  return {
+    activePhotometrySource: remainingMs > 0 ? 'esa_cdn77_bulk' : 'esa_datalink',
+    dataLinkBypassed: remainingMs > 0,
+    dataLinkBypassRemainingSec: Math.ceil(remainingMs / 1000),
+    lastDataLinkError,
+    mirrors: {
+      esaTapHits: transportStats.esaTapHits,
+      ariDr4TapHits: transportStats.ariTapHits,
+      irsaDr3TapHits: transportStats.irsaTapHits,
+      dataLinkHits: transportStats.dataLinkHits,
+      cdnBulkHits: transportStats.cdnBulkHits,
+    },
+  };
+}
+
+function tripDataLinkCircuit(reason: string): void {
+  const wasOpen = Date.now() < dataLinkCircuitOpenUntil;
+  dataLinkCircuitOpenUntil = Date.now() + 15 * 60 * 1000; // 15 minutes
+  lastDataLinkError = reason;
+  if (!wasOpen) {
+    console.warn(
+      `[gaia-datalink] ESA DataLink unavailable (${reason}). Routing DR3 light curves & spectra through ESA CDN77 bulk edge (cdn.gea.esac.esa.int) for 15 min.`
+    );
+  }
+}
+
+function isDataLinkCircuitOpen(): boolean {
+  return Date.now() < dataLinkCircuitOpenUntil;
+}
 
 export interface BenchmarkSpec {
   sourceId: string;
@@ -95,7 +159,7 @@ function clampFinite(value: number, min: number, max: number, fallback: number):
 
 function assertAllowedGaiaUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:' || parsed.hostname !== ALLOWED_GAIA_HOST) {
+  if (parsed.protocol !== 'https:' || !ALLOWED_ARCHIVE_HOSTS.has(parsed.hostname)) {
     throw new Error(`Blocked request to non-allowlisted host: ${parsed.hostname}`);
   }
   return parsed;
@@ -124,11 +188,14 @@ async function fetchWithRetry(
   timeoutMs = 25000,
   retries = 2
 ): Promise<Response> {
-  assertAllowedGaiaUrl(url);
+  const parsed = assertAllowedGaiaUrl(url);
+  const isEsaHost = parsed.hostname === 'gea.esac.esa.int';
   let lastErr: unknown = null;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
-    await waitForEsaCooldown();
+    if (isEsaHost) {
+      await waitForEsaCooldown();
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -136,18 +203,20 @@ async function fetchWithRetry(
         ...init,
         signal: controller.signal,
         headers: {
-          'User-Agent': 'GaiaSentinel/1.1 (Astronomical Research Client)',
+          'User-Agent': 'GaiaSentinel/1.2 (Astronomical Research Client)',
           ...(init.headers ?? {}),
         },
       });
       clearTimeout(timer);
 
       if (response.status === 429 || response.status === 503 || response.status === 502) {
-        // "Busy" answers from ESA: back off for longer each time (3 s, 9 s, 27 s ...),
-        // honouring Retry-After if ESA sends one, and make the whole app wait too.
         const retryAfterS = Number(response.headers.get('retry-after'));
-        const delay = Number.isFinite(retryAfterS) && retryAfterS > 0 ? retryAfterS * 1000 : 3000 * 3 ** attempt;
-        noteEsaBusy(delay);
+        const delay = Number.isFinite(retryAfterS) && retryAfterS > 0 ? retryAfterS * 1000 : 2500 * 2 ** attempt;
+        if (isEsaHost) {
+          noteEsaBusy(delay);
+        } else if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, delay));
+        }
         if (attempt < retries) {
           await response.body?.cancel().catch(() => undefined);
           continue;
@@ -157,29 +226,64 @@ async function fetchWithRetry(
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
-      // A timeout means the server is slow; sending the same request again only adds load.
       if (isAbortError(err)) break;
       if (attempt < retries) {
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
       }
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('ESA Gaia Archive request failed');
+  throw lastErr instanceof Error ? lastErr : new Error(`Archive request failed for ${parsed.hostname}`);
 }
 
 export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string, unknown>>> {
-  try {
-    return await runGaiaTapQueryInFormat(adql, 'json');
-  } catch (err) {
-    // HTTP errors (bad query, service down) won't be fixed by another format
-    if (err instanceof TapHttpError) throw err;
-    // The JSON answer could not be understood: ask again for plain CSV, which is the most
-    // stable TAP output format, and report both problems if that fails too.
+  const isDr4Query = /\bgaiadr4\./i.test(adql);
+  const endpoints = isDr4Query
+    ? [
+        { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const },
+        { url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const },
+      ]
+    : [{ url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const }];
+
+  let lastErr: unknown = null;
+  for (const ep of endpoints) {
     try {
-      return await runGaiaTapQueryInFormat(adql, 'csv');
-    } catch (csvErr) {
+      const rows = await runTapOnEndpoint(ep.url, ep.label, adql);
+      if (ep.key === 'ari') transportStats.ariTapHits++;
+      else transportStats.esaTapHits++;
+      return rows;
+    } catch (err) {
+      lastErr = err;
+      if (endpoints.length > 1) {
+        console.warn(`[gaia-tap] ${ep.label} failed (${err instanceof Error ? err.message : String(err)}); failing over...`);
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('All Gaia TAP mirrors failed');
+}
+
+async function runIrsaTapQuery(adql: string): Promise<Array<Record<string, unknown>>> {
+  const rows = await runTapOnEndpoint(IRSA_TAP_URL, 'NASA/Caltech IRSA TAP', adql);
+  transportStats.irsaTapHits++;
+  return rows;
+}
+
+async function runTapOnEndpoint(
+  endpointUrl: string,
+  label: string,
+  adql: string
+): Promise<Array<Record<string, unknown>>> {
+  // Always prefer CSV on all TAP mirrors: Gaia 64-bit source_ids (19 digits) lose
+  // precision in JS JSON.parse() IEEE-754 doubles (rounding the last 3-4 digits to 000),
+  // which breaks exact source_id matching for DataLink and CDN77 bulk shards.
+  try {
+    return await runGaiaTapQueryInFormat(endpointUrl, label, adql, 'csv');
+  } catch (err) {
+    if (err instanceof TapHttpError || endpointUrl !== GAIA_TAP_URL) throw err;
+    try {
+      return await runGaiaTapQueryInFormat(endpointUrl, label, adql, 'json');
+    } catch (jsonErr) {
       throw new Error(
-        `${err instanceof Error ? err.message : String(err)} | CSV retry: ${csvErr instanceof Error ? csvErr.message : String(csvErr)}`
+        `${err instanceof Error ? err.message : String(err)} | JSON retry: ${jsonErr instanceof Error ? jsonErr.message : String(jsonErr)}`
       );
     }
   }
@@ -188,6 +292,8 @@ export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string
 class TapHttpError extends Error {}
 
 async function runGaiaTapQueryInFormat(
+  endpointUrl: string,
+  label: string,
   adql: string,
   format: 'json' | 'csv'
 ): Promise<Array<Record<string, unknown>>> {
@@ -201,18 +307,17 @@ async function runGaiaTapQueryInFormat(
   let response: Response;
   try {
     response = await fetchWithRetry(
-    GAIA_TAP_URL,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    },
-    30000,
-    3
-  );
+      endpointUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      },
+      30000,
+      2
+    );
   } catch (err) {
-    // Network problem (offline, DNS, firewall, timeout): another output format won't help
-    throw new TapHttpError(`Could not reach ESA Gaia TAP: ${err instanceof Error ? err.message : String(err)}`);
+    throw new TapHttpError(`Could not reach ${label}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const text = await response.text().catch(() => '');
@@ -231,7 +336,7 @@ async function runGaiaTapQueryInFormat(
   const snippet = text.slice(0, 200).replace(/\s+/g, ' ');
   if (format === 'csv') {
     if (text.trim().startsWith('<')) {
-      throw new Error(`ESA Gaia TAP sent XML instead of CSV: ${snippet}`);
+      throw new Error(`${label} sent XML instead of CSV: ${snippet}`);
     }
     return parseCsvLines(text).map((row) => {
       const obj: Record<string, unknown> = {};
@@ -245,16 +350,18 @@ async function runGaiaTapQueryInFormat(
     data?: Array<Array<unknown>>;
   };
   try {
-    payload = JSON.parse(text);
+    // Quote unquoted 16+ digit integer tokens before JSON.parse so 64-bit Gaia source_ids stay exact
+    const safeJsonText = text.replace(/([[,:\s])(\d{16,})(?=[,\]\s}])/g, '$1"$2"');
+    payload = JSON.parse(safeJsonText);
   } catch {
     // e.g. an XML/VOTable error document, or an HTML maintenance page
-    throw new Error(`ESA Gaia TAP answer was not JSON: ${snippet}`);
+    throw new Error(`${label} answer was not JSON: ${snippet}`);
   }
 
   // Previously a JSON answer of an unexpected shape silently became "0 rows", which is
   // indistinguishable from "no stars matched". Fail loudly instead.
   if (!Array.isArray(payload.metadata) || !Array.isArray(payload.data)) {
-    throw new Error(`ESA Gaia TAP JSON had an unexpected shape: ${snippet}`);
+    throw new Error(`${label} JSON had an unexpected shape: ${snippet}`);
   }
 
   const columns = payload.metadata.map((m) => m.name.toLowerCase());
@@ -476,72 +583,104 @@ export async function fetchDataLinkCsvDetailed(
   const releasePrefix = release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
   const attempts: DataLinkAttemptReport[] = [];
 
-  // Try the documented "Gaia DR3 <id>" spelling first. The bare numeric id is only tried
-  // when the server rejects the request (HTTP 4xx); after a timeout it would just wait again.
-  const idForms = [`${releasePrefix} ${safeId}`, safeId];
-  for (const structure of DATALINK_STRUCTURES) {
-    for (const idForm of idForms) {
-      const previous = attempts[attempts.length - 1];
-      if (idForm === safeId && !(previous?.status && previous.status >= 400 && previous.status < 500)) {
-        continue;
-      }
-      const params = new URLSearchParams({
-        RETRIEVAL_TYPE: retrievalType,
-        ID: idForm,
-        RELEASE: releasePrefix,
-        FORMAT: 'csv',
-        DATA_STRUCTURE: structure,
-      });
-      // VALID_DATA only applies to epoch photometry (Gaia Archive docs)
-      if (retrievalType === 'EPOCH_PHOTOMETRY') params.set('VALID_DATA', 'true');
-      const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
-      const report: DataLinkAttemptReport = {
-        url,
-        status: null,
-        contentType: null,
-        bytes: 0,
-        preview: '',
-        rows: 0,
-        error: null,
-      };
-      attempts.push(report);
-      const started = Date.now();
-      try {
-        const resp = await withDataLinkSlot(() => fetchWithRetry(url, { method: 'GET' }, DATALINK_TIMEOUT_MS, 0));
-        report.status = resp.status;
-        report.contentType = resp.headers.get('content-type');
-        const buf = Buffer.from(await resp.arrayBuffer());
-        report.bytes = buf.length;
-        let text = '';
+  // 1. Try ESA DataLink unless its 503 circuit breaker is already open
+  if (!isDataLinkCircuitOpen()) {
+    const idForms = [`${releasePrefix} ${safeId}`, safeId];
+    for (const structure of DATALINK_STRUCTURES) {
+      for (const idForm of idForms) {
+        const previous = attempts[attempts.length - 1];
+        if (idForm === safeId && !(previous?.status && previous.status >= 400 && previous.status < 500)) {
+          continue;
+        }
+        const params = new URLSearchParams({
+          RETRIEVAL_TYPE: retrievalType,
+          ID: idForm,
+          RELEASE: releasePrefix,
+          FORMAT: 'csv',
+          DATA_STRUCTURE: structure,
+        });
+        if (retrievalType === 'EPOCH_PHOTOMETRY') params.set('VALID_DATA', 'true');
+        const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
+        const report: DataLinkAttemptReport = {
+          url,
+          status: null,
+          contentType: null,
+          bytes: 0,
+          preview: '',
+          rows: 0,
+          error: null,
+        };
+        attempts.push(report);
+        const started = Date.now();
         try {
-          text = decodeDataLinkBody(buf, retrievalType);
+          // Use a shorter timeout on the first probe so a dead DataLink fails over quickly to CDN77
+          const probeTimeout = release === 'gaiadr3' ? 20_000 : DATALINK_TIMEOUT_MS;
+          const resp = await withDataLinkSlot(() => fetchWithRetry(url, { method: 'GET' }, probeTimeout, 0));
+          report.status = resp.status;
+          report.contentType = resp.headers.get('content-type');
+          const buf = Buffer.from(await resp.arrayBuffer());
+          report.bytes = buf.length;
+          if (resp.status === 503 || resp.status === 502 || resp.status === 429) {
+            report.error = `HTTP ${resp.status}`;
+            tripDataLinkCircuit(`HTTP ${resp.status}`);
+            break;
+          }
+          let text = '';
+          try {
+            text = decodeDataLinkBody(buf, retrievalType);
+          } catch (err) {
+            report.error = `could not unpack response: ${err instanceof Error ? err.message : String(err)}`;
+            continue;
+          }
+          report.preview = text.slice(0, 300);
+          if (!resp.ok) {
+            report.error = `HTTP ${resp.status}`;
+            continue;
+          }
+          if (!text || text.trim().startsWith('<')) {
+            report.error = 'response was not CSV';
+            continue;
+          }
+          const parsed = parseCsvLines(text);
+          report.rows = parsed.length;
+          if (parsed.length > 0) {
+            transportStats.dataLinkHits++;
+            return { rows: parsed, attempts };
+          }
+          report.error = 'CSV had no data rows';
         } catch (err) {
-          report.error = `could not unpack response: ${err instanceof Error ? err.message : String(err)}`;
-          continue;
+          const msg = err instanceof Error ? err.message : String(err);
+          report.error = /abort/i.test(msg)
+            ? `no answer from ESA DataLink within ${Math.round((Date.now() - started) / 1000)} s (timed out)`
+            : msg;
+          if (release === 'gaiadr3') {
+            tripDataLinkCircuit(report.error);
+            break;
+          }
         }
-        report.preview = text.slice(0, 300);
-        if (!resp.ok) {
-          report.error = `HTTP ${resp.status}`;
-          continue;
-        }
-        if (!text || text.trim().startsWith('<')) {
-          report.error = 'response was not CSV';
-          continue;
-        }
-        const parsed = parseCsvLines(text);
-        report.rows = parsed.length;
-        if (parsed.length > 0) {
-          return { rows: parsed, attempts };
-        }
-        report.error = 'CSV had no data rows';
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        report.error = /abort/i.test(msg)
-          ? `no answer from ESA DataLink within ${Math.round((Date.now() - started) / 1000)} s (timed out)`
-          : msg;
       }
     }
   }
+
+  // 2. Automatic ESA CDN77 bulk-shard fallback for Gaia DR3 (fast static edge, immune to DataLink 503)
+  if (release === 'gaiadr3') {
+    const cdnRes = await fetchProductsFromEsaCdn(retrievalType, [safeId]);
+    const rows = cdnRes.rowsById.get(safeId) ?? [];
+    attempts.push({
+      url: cdnRes.shardUrls[0] ?? 'https://cdn.gea.esac.esa.int/Gaia/gdr3/',
+      status: rows.length > 0 ? 200 : cdnRes.errors.length > 0 ? 502 : 204,
+      contentType: 'application/gzip (ESA CDN77 bulk shard)',
+      bytes: 0,
+      preview: rows.length > 0 ? `Extracted ${rows.length} bulk array row from ESA CDN77 shard` : '',
+      rows: rows.length,
+      error: rows.length > 0 ? null : cdnRes.errors[0] ?? 'Star not present in Gaia DR3 bulk shard',
+    });
+    if (rows.length > 0) {
+      transportStats.cdnBulkHits++;
+      return { rows, attempts };
+    }
+  }
+
   return { rows: [], attempts };
 }
 
@@ -635,9 +774,35 @@ export function parseEpochPhotometryRows(rows: Array<Record<string, string>>): P
   return points;
 }
 
-function parseSpectrumRows(rows: Array<Record<string, string>>): SpectrumPoint[] {
+function parseSpectrumRows(
+  rows: Array<Record<string, string>>,
+  kind: 'XP_SAMPLED' | 'RVS' = 'XP_SAMPLED'
+): SpectrumPoint[] {
   const points: SpectrumPoint[] = [];
   for (const r of rows) {
+    // Array-per-row bulk format from ESA CDN77 (XpSampledMeanSpectrum / RvsMeanSpectrum)
+    if (r.flux !== undefined && (r.flux.includes('[') || r.flux.includes('('))) {
+      const fluxes = parseArrayCell(r.flux);
+      const errs = parseArrayCell(r.flux_error);
+      const isRvs = kind === 'RVS' || fluxes.length > 1000;
+      // Gaia DR3 XP sampled grid: 336..1020 nm (step 2.0 nm, 343 pts); RVS grid: 846..870 nm (step 0.01 nm, 2401 pts)
+      const startNm = isRvs ? 846.0 : 336.0;
+      const stepNm = isRvs ? 0.01 : 2.0;
+      const stride = isRvs && fluxes.length > 800 ? 4 : 1;
+      for (let i = 0; i < fluxes.length; i += stride) {
+        const flux = fluxes[i];
+        if (flux === null) continue;
+        const fluxError = errs[i] ?? Math.abs(flux) * 0.02;
+        points.push({
+          wavelengthNm: Number((startNm + i * stepNm).toFixed(2)),
+          flux,
+          fluxError: Math.max(Math.abs(fluxError), 1e-22),
+        });
+      }
+      continue;
+    }
+
+    // Flat one-point-per-row format from DataLink DATAMODEL_STANDARD
     const wavelengthNm = toNum(r.wavelength ?? r.lambda);
     const flux = toNum(r.flux);
     const fluxError = toNum(r.flux_error) ?? (flux ? Math.abs(flux) * 0.02 : 1e-18);
@@ -700,7 +865,28 @@ export async function fetchCoMovingCompanions(
   `;
 
   try {
-    const rows = await runGaiaTapQuery(adql);
+    let rows: Array<Record<string, unknown>> = [];
+    try {
+      rows = await runGaiaTapQuery(adql);
+    } catch (esaErr) {
+      // If ESA TAP is overloaded on DR3, seamlessly fail over to NASA/Caltech IRSA's official gaia_dr3_source mirror
+      if (release === 'gaiadr3') {
+        const irsaAdql = `
+          SELECT TOP 12
+            source_id, ra, dec, parallax, parallax_error,
+            pmra, pmdec, phot_g_mean_mag, bp_rp, teff_gspphot, ruwe
+          FROM gaia_dr3_source
+          WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${ra}, ${dec}, ${maxRadiusDeg.toFixed(5)}))
+            AND source_id != ${safeId}
+            AND parallax BETWEEN ${(plx - plxTol).toFixed(4)} AND ${(plx + plxTol).toFixed(4)}
+            AND pmra BETWEEN ${(star.pmRaMasYr - pmTol).toFixed(4)} AND ${(star.pmRaMasYr + pmTol).toFixed(4)}
+            AND pmdec BETWEEN ${(star.pmDecMasYr - pmTol).toFixed(4)} AND ${(star.pmDecMasYr + pmTol).toFixed(4)}
+        `;
+        rows = await runIrsaTapQuery(irsaAdql);
+      } else {
+        throw esaErr;
+      }
+    }
     const companions: StellarCompanionComponent[] = [];
     const distPc = 1000 / plx;
     const labels = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
@@ -825,51 +1011,78 @@ export async function prefetchDataLinkBatch(
       for (let i = 0; i < need.length; i += DATALINK_BATCH_SIZE) {
         const chunk = need.slice(i, i + DATALINK_BATCH_SIZE);
         const ids = chunk.map((s) => validateSourceId(s.sourceId));
-        const params = new URLSearchParams({
-          RETRIEVAL_TYPE: type,
-          ID: ids.join(','),
-          RELEASE: releasePrefix,
-          FORMAT: 'csv',
-          DATA_STRUCTURE: DATALINK_STRUCTURES[0],
-          USE_ZIP_ALWAYS: 'true',
-        });
-        if (type === 'EPOCH_PHOTOMETRY') params.set('VALID_DATA', 'true'); // only meaningful for epoch photometry
-        const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
-        requests++;
+        let rowsById = new Map<string, Array<Record<string, string>>>();
+        let fetchedViaCdn = false;
 
-        const rowsById = new Map<string, Array<Record<string, string>>>();
-        try {
-          const resp = await withDataLinkSlot(() =>
-            fetchWithRetry(url, { method: 'GET' }, DATALINK_TIMEOUT_MS * 1.5, 2)
-          );
-          const buf = Buffer.from(await resp.arrayBuffer());
-          if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status} ${buf.toString('utf8', 0, 120).replace(/\s+/g, ' ')}`);
-          }
-          let entries: Array<{ name: string; data: Buffer }>;
-          const plain = isGzip(buf) ? zlib.gunzipSync(buf) : buf;
-          entries = isZip(plain) ? unzipEntries(plain) : [{ name: '', data: plain }];
-          for (const entry of entries) {
-            const rows = parseCsvLines(decodeDataLinkBody(entry.data));
-            const fileId = extractSourceIdFromName(entry.name);
-            for (const row of rows) {
-              const id = row.source_id || fileId;
-              if (!id) continue;
-              const list = rowsById.get(id) ?? [];
-              list.push(row);
-              rowsById.set(id, list);
+        // 1. Try ESA DataLink ONLY if its circuit breaker is closed
+        if (!isDataLinkCircuitOpen()) {
+          const params = new URLSearchParams({
+            RETRIEVAL_TYPE: type,
+            ID: ids.join(','),
+            RELEASE: releasePrefix,
+            FORMAT: 'csv',
+            DATA_STRUCTURE: DATALINK_STRUCTURES[0],
+            USE_ZIP_ALWAYS: 'true',
+          });
+          if (type === 'EPOCH_PHOTOMETRY') params.set('VALID_DATA', 'true');
+          const url = `${GAIA_DATALINK_URL}?${params.toString()}`;
+          requests++;
+
+          try {
+            const batchTimeout = release === 'gaiadr3' ? 25_000 : DATALINK_TIMEOUT_MS * 1.5;
+            const resp = await withDataLinkSlot(() =>
+              fetchWithRetry(url, { method: 'GET' }, batchTimeout, 0)
+            );
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (resp.status === 503 || resp.status === 502 || resp.status === 429) {
+              tripDataLinkCircuit(`HTTP ${resp.status}`);
+              throw new Error(`HTTP ${resp.status}`);
+            }
+            if (!resp.ok) {
+              throw new Error(`HTTP ${resp.status} ${buf.toString('utf8', 0, 120).replace(/\s+/g, ' ')}`);
+            }
+            const plain = isGzip(buf) ? zlib.gunzipSync(buf) : buf;
+            const entries = isZip(plain) ? unzipEntries(plain) : [{ name: '', data: plain }];
+            for (const entry of entries) {
+              const rows = parseCsvLines(decodeDataLinkBody(entry.data));
+              const fileId = extractSourceIdFromName(entry.name);
+              for (const row of rows) {
+                const id = row.source_id || fileId;
+                if (!id) continue;
+                const list = rowsById.get(id) ?? [];
+                list.push(row);
+                rowsById.set(id, list);
+              }
+            }
+            transportStats.dataLinkHits += rowsById.size;
+            for (const id of ids) markAttempted(type, release, id);
+          } catch (err) {
+            const msg = isAbortError(err) ? 'timed out' : err instanceof Error ? err.message : String(err);
+            if (release === 'gaiadr3') {
+              tripDataLinkCircuit(msg);
+            } else {
+              console.warn(`[gaia-datalink] Batch ${type} download for ${ids.length} DR4 stars failed (${msg}).`);
+              for (const id of ids) markAttempted(type, release, id);
+              continue;
             }
           }
-          // ESA answered: stars missing from the answer simply have no such product
+        }
+
+        // 2. If DataLink was bypassed or failed on DR3, stream directly from ESA CDN77 static bulk shards
+        if (release === 'gaiadr3' && rowsById.size === 0 && isDataLinkCircuitOpen()) {
+          requests++;
+          const cdnRes = await fetchProductsFromEsaCdn(type, ids);
+          rowsById = cdnRes.rowsById;
+          fetchedViaCdn = true;
+          if (rowsById.size > 0) {
+            transportStats.cdnBulkHits += rowsById.size;
+            console.info(
+              `[gaia-cdn77] Hydrated ${rowsById.size}/${ids.length} ${type} stars via ESA CDN77 bulk edge (${cdnRes.shardUrls.length} shard${cdnRes.shardUrls.length === 1 ? '' : 's'}).`
+            );
+          } else if (cdnRes.errors.length > 0) {
+            console.warn(`[gaia-cdn77] Bulk ${type} fallback reported errors: ${cdnRes.errors[0]}`);
+          }
           for (const id of ids) markAttempted(type, release, id);
-        } catch (err) {
-          const msg = isAbortError(err) ? 'timed out' : err instanceof Error ? err.message : String(err);
-          console.warn(
-            `[gaia-datalink] Batch ${type} download for ${ids.length} stars failed (${msg}). ` +
-              'Not retrying star by star, to avoid flooding ESA; the stars stay without this product for now.'
-          );
-          for (const id of ids) markAttempted(type, release, id);
-          continue;
         }
 
         for (const star of chunk) {
@@ -884,11 +1097,12 @@ export async function prefetchDataLinkBatch(
               }
             : { ...star };
           if (type === 'EPOCH_PHOTOMETRY') target.epochPhotometry = parseEpochPhotometryRows(rows);
-          else if (type === 'XP_SAMPLED') target.xpSpectrum = parseSpectrumRows(rows);
-          else target.rvsSpectrum = parseSpectrumRows(rows);
+          else if (type === 'XP_SAMPLED') target.xpSpectrum = parseSpectrumRows(rows, 'XP_SAMPLED');
+          else target.rvsSpectrum = parseSpectrumRows(rows, 'RVS');
           target.fetchedAt = new Date().toISOString();
           saveCachedStar(target);
           filled.add(star.sourceId);
+          void fetchedViaCdn;
         }
       }
     }
@@ -946,7 +1160,7 @@ export async function enrichStarWithDataLink(
   if (options.fetchSpectra && (star.hasXpSampled || star.release === 'gaiadr4') && enriched.xpSpectrum.length === 0 && !triedXp) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'XP_SAMPLED').then((rows) => {
-        enriched.xpSpectrum = parseSpectrumRows(rows);
+        enriched.xpSpectrum = parseSpectrumRows(rows, 'XP_SAMPLED');
       })
     );
   }
@@ -954,7 +1168,7 @@ export async function enrichStarWithDataLink(
   if (options.fetchSpectra && star.hasRvs && enriched.rvsSpectrum.length === 0 && !triedRvs) {
     tasks.push(
       fetchDataLinkCsv(star.sourceId, star.release, 'RVS').then((rows) => {
-        enriched.rvsSpectrum = parseSpectrumRows(rows);
+        enriched.rvsSpectrum = parseSpectrumRows(rows, 'RVS');
       })
     );
   }
@@ -1149,8 +1363,50 @@ export async function fetchGaiaBatchMetadata(
     `;
   }
 
-  const rows = await runGaiaTapQuery(adql);
-  return rows.map((row) => mapTapRowToBaseStar(row, release));
+  try {
+    const rows = await runGaiaTapQuery(adql);
+    return rows.map((row) => mapTapRowToBaseStar(row, release));
+  } catch (esaErr) {
+    // Seamless NASA/Caltech IRSA failover for DR3 cohorts that only require gaia_source + astrophysical_parameters
+    if (
+      release === 'gaiadr3' &&
+      (config.cohort === 'multi_sweep' || config.cohort === 'sky_cone' || config.cohort === 'spectral_survey')
+    ) {
+      console.warn(
+        `[gaia-tap] ESA TAP failed for ${config.cohort}; failing over to NASA/Caltech IRSA gaia_dr3_source mirror.`
+      );
+      const irsaCols = `
+        gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+        gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
+        gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+        gs.teff_gspphot, gs.logg_gspphot, gs.mh_gspphot, gs.radial_velocity,
+        gs.radial_velocity_error, gs.rv_amplitude_robust,
+        gs.has_epoch_photometry, gs.has_xp_sampled, gs.has_rvs,
+        ap.radius_flame, ap.radius_gspphot, ap.mass_flame, ap.lum_flame, ap.teff_gspspec
+      `;
+      let irsaWhere = `gs.source_id > ${cursorId} AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}`;
+      if (config.cohort === 'multi_sweep') {
+        irsaWhere += ` AND gs.parallax > 2.5 AND (gs.has_epoch_photometry = 'true' OR gs.has_xp_sampled = 'true')`;
+      } else if (config.cohort === 'spectral_survey') {
+        irsaWhere += ` AND gs.parallax > 2.0 AND gs.has_xp_sampled = 'true'`;
+      } else {
+        const raDeg = clampFinite(config.raDeg, 0, 360, 290.667);
+        const decDeg = clampFinite(config.decDeg, -90, 90, 44.5);
+        const radiusDeg = clampFinite(config.radiusDeg, 0.05, 5.0, 0.75);
+        irsaWhere = `1 = CONTAINS(POINT('ICRS', gs.ra, gs.dec), CIRCLE('ICRS', ${raDeg}, ${decDeg}, ${radiusDeg})) AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag} AND (gs.has_epoch_photometry = 'true' OR gs.has_xp_sampled = 'true') AND gs.source_id > ${cursorId}`;
+      }
+      const irsaAdql = `
+        SELECT TOP ${batchSize} ${irsaCols}
+        FROM gaia_dr3_source AS gs
+        LEFT JOIN gaia_dr3_astrophys_param AS ap ON gs.source_id = ap.source_id
+        WHERE ${irsaWhere}
+        ORDER BY gs.source_id ASC
+      `;
+      const irsaRows = await runIrsaTapQuery(irsaAdql);
+      return irsaRows.map((row) => mapTapRowToBaseStar(row, release));
+    }
+    throw esaErr;
+  }
 }
 
 let lastTapError: string | null = null;
@@ -1218,9 +1474,34 @@ export async function fetchStarsBySourceIds(
       const rows = await runGaiaTapQuery(adql);
       allStars.push(...rows.map((row) => mapTapRowToBaseStar(row, release)));
     } catch (err) {
-      // Keep already-fetched chunks if a single ESA TAP slice fails, but never hide why
       const msg = err instanceof Error ? err.message : String(err);
       lastTapError = msg;
+      // Seamless failover to NASA/Caltech IRSA gaia_dr3_source if ESA TAP is temporarily 503
+      if (release === 'gaiadr3') {
+        try {
+          const irsaAdql = `
+            SELECT
+              gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+              gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
+              gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+              gs.teff_gspphot, gs.logg_gspphot, gs.mh_gspphot, gs.radial_velocity,
+              gs.radial_velocity_error, gs.rv_amplitude_robust,
+              gs.has_epoch_photometry, gs.has_xp_sampled, gs.has_rvs,
+              ap.radius_flame, ap.radius_gspphot, ap.mass_flame, ap.lum_flame, ap.teff_gspspec
+            FROM gaia_dr3_source AS gs
+            LEFT JOIN gaia_dr3_astrophys_param AS ap ON gs.source_id = ap.source_id
+            WHERE gs.source_id IN (${chunk.join(',')})
+          `;
+          const irsaRows = await runIrsaTapQuery(irsaAdql);
+          allStars.push(...irsaRows.map((row) => mapTapRowToBaseStar(row, release)));
+          continue;
+        } catch (irsaErr) {
+          console.warn(
+            `[gaia-tap] ESA TAP and NASA IRSA failover both failed for ${chunk.length} source_id(s): ${msg} | IRSA: ${irsaErr instanceof Error ? irsaErr.message : String(irsaErr)}`
+          );
+          continue;
+        }
+      }
       console.warn(`[gaia-tap] Star lookup failed for ${chunk.length} source_id(s): ${msg}`);
     }
   }
