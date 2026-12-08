@@ -52,6 +52,14 @@ export const ML_FEATURE_NAMES: string[] = [
   'Fold Bin 6 (Center Right)',
   'Fold Bin 7 (Egress)',
   'Fold Bin 8 (Post-Egress)',
+  'Light-Curve RMS (log ppm)',
+  'Light-Curve Flux Skewness',
+  'BLS / Lomb-Scargle Ratio',
+  'NSS Semi-Amplitude K (log km/s)',
+  'NSS Orbit Significance (log)',
+  'NSS Orbital Eccentricity',
+  'Host Color (BP-RP)',
+  'Host Abs Mag (M_G)',
 ];
 
 const SOLAR_RADIUS_IN_EARTH = 109.076;
@@ -1452,16 +1460,65 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     method,
   };
 
-  // Build 24-dimensional bounded ML feature vector
+  // Build 32-dimensional bounded astrophysical ML feature vector
   const rvRatio =
     star.rvAmplitudeRobustKmS !== null && star.radialVelocityErrorKmS && star.radialVelocityErrorKmS > 0
       ? Math.min(20, star.rvAmplitudeRobustKmS / star.radialVelocityErrorKmS)
       : 0;
 
+  const universalPeriodDays =
+    orbitalPeriodDays ?? star.nssOrbit?.periodDays ?? star.dr4CompactPeriodDays ?? bls.bestPeriod ?? ls.period ?? null;
+  const effectiveM2 = m2 ?? star.dr4Mass2Solar ?? null;
+
+  // Photometric distribution moments (RMS scatter & flux skewness separate transits, EBs, RR Lyrae & rotators)
+  let lcRmsNorm = 0;
+  let lcSkewNorm = 0;
+  if (detrended.length >= 10) {
+    let meanF = 0;
+    for (const p of detrended) meanF += p.detrendedFlux;
+    meanF /= detrended.length;
+    let varF = 0;
+    let m3F = 0;
+    for (const p of detrended) {
+      const d = p.detrendedFlux - meanF;
+      varF += d * d;
+      m3F += d * d * d;
+    }
+    const stdF = Math.sqrt(varF / detrended.length);
+    const rmsPpm = stdF * 1e6;
+    lcRmsNorm = Math.min(1, Math.log10(Math.max(10, rmsPpm)) / 6);
+    if (stdF > 1e-6) {
+      const skew = m3F / detrended.length / (stdF * stdF * stdF);
+      lcSkewNorm = Math.max(-1, Math.min(1, skew / 4));
+    }
+  }
+
+  const blsToLsRatio = Math.min(1, bls.bestSnr / (1 + 10 * ls.power) / 10);
+  const nssSemiAmpNorm =
+    star.nssOrbit?.semiAmplitudeKmS !== null && star.nssOrbit?.semiAmplitudeKmS !== undefined
+      ? Math.min(1, Math.log10(1 + Math.max(0, star.nssOrbit.semiAmplitudeKmS)) / 2.5)
+      : 0;
+  const nssSigNorm =
+    star.nssOrbit?.significance !== null && star.nssOrbit?.significance !== undefined
+      ? Math.min(1, Math.log10(1 + Math.max(0, star.nssOrbit.significance)) / 3.5)
+      : 0;
+  const nssEccNorm =
+    star.nssOrbit?.eccentricity !== null && star.nssOrbit?.eccentricity !== undefined
+      ? Math.max(0, Math.min(1, star.nssOrbit.eccentricity))
+      : 0;
+  const bpRpNorm =
+    star.bpRp !== null && Number.isFinite(star.bpRp) ? Math.max(-0.5, Math.min(1.5, star.bpRp / 3.0)) : 0.35;
+  const absMagG =
+    star.photGMeanMag !== null && star.distancePc !== null && star.distancePc > 0
+      ? star.photGMeanMag - 5 * Math.log10(star.distancePc / 10)
+      : null;
+  const absMagNorm =
+    absMagG !== null && Number.isFinite(absMagG) ? Math.max(-0.5, Math.min(1.5, absMagG / 12.0)) : 0.4;
+
   const featureVector: number[] = [
     Math.min(20, bls.bestSnr) / 20,
     Math.log10(Math.max(10, depthPpm)) / 6,
-    Math.log10(Math.max(0.2, orbitalPeriodDays ?? 1)) / 3.5,
+    universalPeriodDays && universalPeriodDays > 0 ? Math.log10(Math.max(0.2, universalPeriodDays)) / 3.5 : 0,
     bls.vShapeRatio,
     Math.min(10, bls.oddEvenSigma) / 10,
     Math.min(10, bls.secondarySnr) / 10,
@@ -1470,12 +1527,20 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     dipper.asymmetryIndex,
     Math.min(10, star.ruwe ?? 1) / 10,
     rvRatio / 20,
-    m2 !== null ? Math.log10(Math.max(0.0005, m2) * 1000) / 5 : 0,
+    effectiveM2 !== null ? Math.log10(Math.max(0.0005, effectiveM2) * 1000) / 5 : 0,
     nssMass.massFunctionSolar !== null ? Math.min(1, Math.log10(Math.max(1e-8, nssMass.massFunctionSolar) * 1e8) / 10) : 0,
     Math.min(15, spectral.maxDeviationSigma) / 15,
     Math.min(2, spectral.infraredExcessIndex) / 2,
     Math.min(10, rStar) / 10,
     ...bls.foldProfile8.map((v) => Math.max(-2, Math.min(2, v))),
+    lcRmsNorm,
+    lcSkewNorm,
+    blsToLsRatio,
+    nssSemiAmpNorm,
+    nssSigNorm,
+    nssEccNorm,
+    bpRpNorm,
+    absMagNorm,
   ];
 
   return {

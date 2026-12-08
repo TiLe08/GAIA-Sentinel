@@ -548,7 +548,7 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
             Neural Ensemble Lab
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-slate-400">
-            Adaptive MLP ensemble (scales automatically from 24→12→6 up to 24→64→32→1 at 4,000+ stars)
+            Adaptive MLP ensemble (scales automatically from 32→12→6 up to 32→64→32→1 at 4,000+ stars)
             with SGDR multi-round training, WebGPU local GPU compute, and zero-bloat feature storage.
           </p>
         </div>

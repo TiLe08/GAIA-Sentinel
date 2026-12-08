@@ -41,8 +41,16 @@ interface WebGpuCommandEncoder {
 
 interface WebGpuDevice {
   createShaderModule: (desc: { code: string }) => unknown;
+  createBindGroupLayout: (desc: {
+    entries: Array<{
+      binding: number;
+      visibility: number;
+      buffer: { type: 'uniform' | 'storage' | 'read-only-storage' };
+    }>;
+  }) => unknown;
+  createPipelineLayout: (desc: { bindGroupLayouts: unknown[] }) => unknown;
   createComputePipeline: (desc: {
-    layout: 'auto';
+    layout: unknown;
     compute: { module: unknown; entryPoint: string };
   }) => { getBindGroupLayout: (idx: number) => unknown };
   createBuffer: (desc: { size: number; usage: number; mappedAtCreation?: boolean }) => WebGpuBuffer;
@@ -51,6 +59,8 @@ interface WebGpuDevice {
     entries: Array<{ binding: number; resource: { buffer: WebGpuBuffer } }>;
   }) => unknown;
   createCommandEncoder: () => WebGpuCommandEncoder;
+  pushErrorScope?: (filter: 'validation' | 'out-of-memory' | 'internal') => void;
+  popErrorScope?: () => Promise<{ message?: string } | null>;
   queue: {
     writeBuffer: (buf: WebGpuBuffer, offset: number, data: ArrayBufferView) => void;
     submit: (cmds: unknown[]) => void;
@@ -73,6 +83,7 @@ const GPUBufferUsage = {
   STORAGE: 0x0080,
 };
 const GPUMapMode = { READ: 0x0001 };
+const GPUShaderStage = { COMPUTE: 0x0004 };
 
 export interface GpuHardwareInfo {
   available: boolean;
@@ -645,7 +656,7 @@ function calibrateThreshold(scores: Array<{ prob: number; y: number }>) {
   let bestThreshold = 0.5;
   let bestObj = -1;
   let best = { tp: 0, fp: 0, tn: 0, fn: 0, accuracy: 0, precision: 0, recall: 0, f1: 0 };
-  for (let step = 34; step <= 66; step += 2) {
+  for (let step = 22; step <= 78; step += 2) {
     const t = step / 100;
     let tp = 0;
     let fp = 0;
@@ -824,7 +835,9 @@ class WebGpuTrainingController {
 
       const inputDim = featureNames.length;
       const parentWeights =
-        req.continueFromActiveModel && datasetRes.activeWeights?.version === 2
+        req.continueFromActiveModel &&
+        datasetRes.activeWeights?.version === 2 &&
+        datasetRes.activeWeights.inputDim === inputDim
           ? datasetRes.activeWeights
           : null;
       const generation = parentWeights ? (parentWeights.generation ?? 1) + 1 : 1;
@@ -864,30 +877,68 @@ class WebGpuTrainingController {
       this.progress.totalRounds = totalRounds;
       this.progress.maxEpochs = epochs;
 
-      // Deterministic K-fold split matching server engine
+      // Truly stratified deterministic K-fold split (balanced by label + subCategory)
       const folds: MlTrainingSampleRecord[][] = Array.from({ length: kFolds }, () => []);
+      const stratBuckets = new Map<string, MlTrainingSampleRecord[]>();
       for (const s of samples) {
-        folds[hashSourceId32(s.sourceId) % kFolds].push(s);
+        const key = `${s.label}:${s.subCategory}`;
+        const list = stratBuckets.get(key) ?? [];
+        list.push(s);
+        stratBuckets.set(key, list);
+      }
+      let rrFold = 0;
+      for (const key of Array.from(stratBuckets.keys()).sort()) {
+        const bucket = stratBuckets.get(key)!;
+        bucket.sort((a, b) => hashSourceId32(a.sourceId) - hashSourceId32(b.sourceId));
+        for (const s of bucket) {
+          folds[rrFold % kFolds].push(s);
+          rrFold++;
+        }
       }
 
-      // Compile WGSL compute pipelines once
+      // Explicit shared bind-group layout covering all 13 shader bindings (0..12).
+      // Using layout:'auto' would strip unused bindings per entryPoint and invalidate bind groups!
+      device.pushErrorScope?.('validation');
+      const bindGroupLayout = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 11, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 12, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+
       const shaderMod = device.createShaderModule({ code: WGSL_MLP_SHADERS });
       const fbPipeline = device.createComputePipeline({
-        layout: 'auto',
+        layout: pipelineLayout,
         compute: { module: shaderMod, entryPoint: 'forward_backward' },
       });
       const optPipeline = device.createComputePipeline({
-        layout: 'auto',
+        layout: pipelineLayout,
         compute: { module: shaderMod, entryPoint: 'reduce_and_adamw' },
       });
+      const pipelineErr = await device.popErrorScope?.();
+      if (pipelineErr) {
+        throw new Error(`WebGPU pipeline validation failed: ${pipelineErr.message ?? 'unknown GPU error'}`);
+      }
 
       const totalParams = h1Dim * inputDim + h1Dim + h2Dim * h1Dim + h2Dim + h2Dim + 1;
       const batchSize =
         samples.length >= 4000 ? 256 : samples.length >= 1200 ? 128 : samples.length >= 300 ? 64 : 24;
-      const evalInterval = Math.max(1, Math.min(12, Math.floor(epochs / 18)));
+      const evalInterval = Math.max(1, Math.min(8, Math.floor(epochs / 24)));
       const largePool = samples.length >= 1200;
-      const labelSmooth = largePool ? 0.015 : samples.length >= 350 ? 0.03 : 0.05;
-      const jitterSigma = largePool ? 0.02 : 0.045;
+      const labelSmooth = largePool ? 0.015 : samples.length >= 350 ? 0.03 : 0.04;
+      const jitterSigma = largePool ? 0.02 : 0.04;
 
       // Allocate persistent GPU scratch & weight buffers reused across folds/rounds
       const paramsBuf = device.createBuffer({
@@ -933,6 +984,7 @@ class WebGpuTrainingController {
 
       let bestSnap: GpuRoundSnap | null = null;
       let initMembers: MemberWeights[] | null = parentWeights ? (parentWeights.members as MemberWeights[]) : null;
+      let gpuVerifiedWorking = false;
 
       try {
         for (let round = 1; round <= totalRounds; round++) {
@@ -991,28 +1043,23 @@ class WebGpuTrainingController {
             device.queue.writeBuffer(mBuf, 0, zerosParams);
             device.queue.writeBuffer(vBuf, 0, zerosParams);
 
-            const bgEntries = [
-              { binding: 0, resource: { buffer: paramsBuf } },
-              { binding: 1, resource: { buffer: xTrainBuf } },
-              { binding: 2, resource: { buffer: yTrainBuf } },
-              { binding: 3, resource: { buffer: orderBuf } },
-              { binding: 4, resource: { buffer: wBuf } },
-              { binding: 5, resource: { buffer: mBuf } },
-              { binding: 6, resource: { buffer: vBuf } },
-              { binding: 7, resource: { buffer: batchXBuf } },
-              { binding: 8, resource: { buffer: batchA1Buf } },
-              { binding: 9, resource: { buffer: batchA2Buf } },
-              { binding: 10, resource: { buffer: batchDZ1Buf } },
-              { binding: 11, resource: { buffer: batchDZ2Buf } },
-              { binding: 12, resource: { buffer: batchDLogitBuf } },
-            ];
-            const fbBindGroup = device.createBindGroup({
-              layout: fbPipeline.getBindGroupLayout(0),
-              entries: bgEntries,
-            });
-            const optBindGroup = device.createBindGroup({
-              layout: optPipeline.getBindGroupLayout(0),
-              entries: bgEntries,
+            const sharedBindGroup = device.createBindGroup({
+              layout: bindGroupLayout,
+              entries: [
+                { binding: 0, resource: { buffer: paramsBuf } },
+                { binding: 1, resource: { buffer: xTrainBuf } },
+                { binding: 2, resource: { buffer: yTrainBuf } },
+                { binding: 3, resource: { buffer: orderBuf } },
+                { binding: 4, resource: { buffer: wBuf } },
+                { binding: 5, resource: { buffer: mBuf } },
+                { binding: 6, resource: { buffer: vBuf } },
+                { binding: 7, resource: { buffer: batchXBuf } },
+                { binding: 8, resource: { buffer: batchA1Buf } },
+                { binding: 9, resource: { buffer: batchA2Buf } },
+                { binding: 10, resource: { buffer: batchDZ1Buf } },
+                { binding: 11, resource: { buffer: batchDZ2Buf } },
+                { binding: 12, resource: { buffer: batchDLogitBuf } },
+              ],
             });
 
             const orderArr = new Uint32Array(nTrain);
@@ -1045,7 +1092,10 @@ class WebGpuTrainingController {
                 }
                 device.queue.writeBuffer(orderBuf, 0, orderArr);
 
-                // Dispatch all mini-batches in this epoch on the RTX 3080
+                const checkScope = !gpuVerifiedWorking && epoch === 1;
+                if (checkScope) device.pushErrorScope?.('validation');
+
+                // Dispatch all mini-batches in this epoch on the GPU
                 for (let start = 0; start < nTrain; start += batchSize) {
                   const curLen = Math.min(batchSize, nTrain - start);
                   step++;
@@ -1070,16 +1120,23 @@ class WebGpuTrainingController {
                   const enc = device.createCommandEncoder();
                   const pass = enc.beginComputePass();
                   pass.setPipeline(fbPipeline);
-                  pass.setBindGroup(0, fbBindGroup);
+                  pass.setBindGroup(0, sharedBindGroup);
                   pass.dispatchWorkgroups(Math.ceil(curLen / 64));
                   pass.setPipeline(optPipeline);
-                  pass.setBindGroup(0, optBindGroup);
+                  pass.setBindGroup(0, sharedBindGroup);
                   pass.dispatchWorkgroups(wgParams);
                   pass.end();
                   device.queue.submit([enc.finish()]);
                 }
 
-                // Read back compact weights (~15 KB) only at validation checkpoints so GPU stays saturated
+                if (checkScope) {
+                  const dispatchErr = await device.popErrorScope?.();
+                  if (dispatchErr) {
+                    throw new Error(`WebGPU compute dispatch failed: ${dispatchErr.message ?? 'validation error'}`);
+                  }
+                }
+
+                // Read back compact weights (~20 KB) at validation checkpoints so GPU stays saturated
                 if (epoch === 1 || epoch === epochs || epoch % evalInterval === 0) {
                   const enc = device.createCommandEncoder();
                   enc.copyBufferToBuffer(wBuf, 0, readbackW, 0, totalParams * 4);
@@ -1087,6 +1144,20 @@ class WebGpuTrainingController {
                   await readbackW.mapAsync(GPUMapMode.READ);
                   const curW = new Float32Array(readbackW.getMappedRange().slice(0));
                   readbackW.unmap();
+
+                  if (!gpuVerifiedWorking) {
+                    let maxDelta = 0;
+                    for (let p = 0; p < curW.length; p++) {
+                      const d = Math.abs(curW[p] - startFlatW[p]);
+                      if (d > maxDelta) maxDelta = d;
+                    }
+                    if (!(maxDelta > 1e-7) || !Number.isFinite(maxDelta)) {
+                      throw new Error(
+                        'WebGPU shader executed without updating weights (driver drop). Switch Compute Backend to Server CPU or update GPU drivers.'
+                      );
+                    }
+                    gpuVerifiedWorking = true;
+                  }
 
                   const valEval = evalDatasetCpu(valFlat.X, valFlat.Y, nVal, curW, inputDim, h1Dim, h2Dim);
                   const trainSliceN = Math.min(nTrain, 1000);
@@ -1116,7 +1187,7 @@ class WebGpuTrainingController {
                   }
 
                   this.progress.currentEpoch = epoch;
-                  this.progress.detail = `GPU Round ${round}/${totalRounds} · Fold ${foldIdx + 1}/${kFolds} · Epoch ${epoch}/${epochs}${
+                  this.progress.detail = `GPU Round ${round}/${totalRounds} · Fold ${foldIdx + 1}/${kFolds} · Epoch ${epoch}/${epochs} · Val Loss ${valEval.loss.toFixed(3)}${
                     this.progress.bestAccuracy !== null
                       ? ` · Peak OOF ${(this.progress.bestAccuracy * 100).toFixed(2)}% (AUC ${this.progress.bestRocAuc?.toFixed(3)})`
                       : ''
