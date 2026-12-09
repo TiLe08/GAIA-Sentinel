@@ -18,6 +18,8 @@ import {
   ChevronRight,
   ArrowLeft,
   Trash2,
+  Satellite,
+  Download,
 } from 'lucide-react';
 import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
 import {
@@ -38,8 +40,14 @@ import {
   formatRaHms,
   icrsToGalactic,
 } from '../shared/astro.ts';
-import type { CandidateDetail, CandidateSummary } from '../shared/types.ts';
-import { LightCurvePlot, SpectrumPlot } from './ScientificPlots.tsx';
+import type { CandidateDetail, CandidateSummary, ObservatoryCrossCheckResult } from '../shared/types.ts';
+import {
+  GaiaHrCmdPlot,
+  KeplerianRvPlot,
+  LightCurvePlot,
+  PhotometricSedPlot,
+  SpectrumPlot,
+} from './ScientificPlots.tsx';
 import { SystemPreview3D, type SystemPreview3DHandle } from './SystemPreview3D.tsx';
 
 interface InspectorViewProps {
@@ -68,7 +76,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [plotMode, setPlotMode] = useState<'folded' | 'detrended' | 'raw' | 'periodogram'>('folded');
+  const [plotMode, setPlotMode] = useState<
+    'folded' | 'detrended' | 'raw' | 'periodogram' | 'rv_orbit' | 'hr_cmd' | 'sed'
+  >('folded');
   const [specMode, setSpecMode] = useState<'xp' | 'rvs'>('xp');
 
   // Interactive re-detrend & BLS override parameters
@@ -87,6 +97,23 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [exportingMode, setExportingMode] = useState<'pdf' | 'png' | 'gif' | null>(null);
   const [gifProgress, setGifProgress] = useState(0);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [refreshingCatalogs, setRefreshingCatalogs] = useState(false);
+  const [includeStolasInPdf, setIncludeStolasInPdf] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('gaia_sentinel_pdf_include_stolas');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [obsCheck, setObsCheck] = useState<ObservatoryCrossCheckResult | null>(null);
+  const [obsChecking, setObsChecking] = useState(false);
+  const [enriching, setEnriching] = useState(false);
+  const [enrichSummary, setEnrichSummary] = useState<{
+    sourcesQueried: string[];
+    addedItems: string[];
+  } | null>(null);
+  const obsPanelRef = useRef<HTMLElement | null>(null);
 
   const navOrder = discoveryQueueIds.length > 0 ? discoveryQueueIds : recentList.map((c) => c.id);
   const currentIndex = candidateId !== null ? navOrder.indexOf(candidateId) : -1;
@@ -95,7 +122,18 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
   useEffect(() => {
     setConfirmRemove(false);
+    setObsCheck(null);
+    setEnrichSummary(null);
   }, [candidateId]);
+
+  const toggleIncludeStolasInPdf = (next: boolean) => {
+    setIncludeStolasInPdf(next);
+    try {
+      window.localStorage.setItem('gaia_sentinel_pdf_include_stolas', String(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -162,6 +200,29 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
         } else {
           setSpecMode('xp');
         }
+        // Automatically select the most scientifically informative telemetry plot for this star
+        const hasDet = candidate.dsp.detrendedPoints.length > 0;
+        const hasRaw = candidate.star.epochPhotometry.length > 0;
+        const hasPeriod =
+          (candidate.dsp.physicalEstimates.orbitalPeriodDays ?? candidate.star.nssOrbit?.periodDays ?? 0) > 0;
+        const hasRvModel =
+          hasPeriod &&
+          Boolean(
+            candidate.star.nssOrbit?.semiAmplitudeKmS ||
+              candidate.dsp.physicalEstimates.companionMinMassSolar ||
+              candidate.dsp.physicalEstimates.planetRadiusEarth
+          );
+        if (hasDet && candidate.dsp.blsPeriodDays) {
+          setPlotMode('folded');
+        } else if (hasDet) {
+          setPlotMode('detrended');
+        } else if (hasRaw) {
+          setPlotMode('raw');
+        } else if (hasRvModel) {
+          setPlotMode('rv_orbit');
+        } else {
+          setPlotMode('hr_cmd');
+        }
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load candidate'))
       .finally(() => setLoading(false));
@@ -184,6 +245,26 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       setError(err instanceof Error ? err.message : 'Re-analysis failed');
     } finally {
       setReanalyzing(false);
+    }
+  };
+
+  const handleRefreshCatalogs = async () => {
+    if (!detail) return;
+    setRefreshingCatalogs(true);
+    setError(null);
+    try {
+      const { candidate } = await api.refreshCandidateCatalogs(detail.id);
+      setDetail(candidate);
+      onStatsChanged();
+      const desigCount = candidate.nasaMatch.designations?.length ?? 0;
+      const hitCount = candidate.nasaMatch.catalogHits?.length ?? 0;
+      setStatusNotice(
+        `Re-checked NASA, Gaia DR4 BH/Compact/Planet, TESS/Kepler & SIMBAD (${hitCount} catalogue hits, ${desigCount} designations).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Catalog cross-match refresh failed');
+    } finally {
+      setRefreshingCatalogs(false);
     }
   };
 
@@ -231,13 +312,92 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     );
   };
 
+  const handleObservatoryCrossCheck = async (scrollIntoView = false) => {
+    if (!detail) return;
+    setObsChecking(true);
+    setError(null);
+    try {
+      const { crossCheck } = await api.crossCheckObservatories(detail.id);
+      setObsCheck(crossCheck);
+      setStatusNotice(
+        `Observatory cross-check complete: ${crossCheck.tessSectors.sectors.length} TESS sector(s), ${
+          crossCheck.tic.matched ? `TIC ${crossCheck.tic.ticId}` : 'no TIC match'
+        }, ${crossCheck.allWise.matched ? 'AllWISE IR matched' : 'no AllWISE match'}.`
+      );
+      if (scrollIntoView) {
+        setTimeout(() => {
+          obsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 80);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Multi-observatory cross-check failed');
+    } finally {
+      setObsChecking(false);
+    }
+  };
+
+  const handleFetchMoreData = async () => {
+    if (!detail) return;
+    setEnriching(true);
+    setError(null);
+    try {
+      const prevPhotCount = detail.star.epochPhotometry.length;
+      const { candidate, crossCheck, sourcesQueried, addedItems } = await api.enrichCandidate(detail.id);
+      setDetail(candidate);
+      setObsCheck(crossCheck);
+      setEnrichSummary({ sourcesQueried, addedItems });
+      onStatsChanged();
+
+      // Auto-upgrade active plots if new epoch photometry, spectra, or multi-band SED photometry just arrived
+      if (prevPhotCount === 0 && candidate.star.epochPhotometry.length > 0) {
+        if (candidate.dsp.detrendedPoints.length > 0 && candidate.dsp.blsPeriodDays) {
+          setPlotMode('folded');
+        } else if (candidate.dsp.detrendedPoints.length > 0) {
+          setPlotMode('detrended');
+        } else {
+          setPlotMode('raw');
+        }
+      } else if (
+        candidate.star.epochPhotometry.length === 0 &&
+        (crossCheck.allWise.matched || crossCheck.tic.matched) &&
+        plotMode === 'hr_cmd'
+      ) {
+        setPlotMode('sed');
+      }
+
+      if (candidate.star.xpSpectrum.length === 0 && candidate.star.rvsSpectrum.length > 0) {
+        setSpecMode('rvs');
+      } else if (candidate.star.xpSpectrum.length > 0) {
+        setSpecMode('xp');
+      }
+
+      setStatusNotice(
+        addedItems.length > 0
+          ? `Deep multi-archive fetch complete (${sourcesQueried.length} sources queried, ${addedItems.length} updates merged & re-analyzed).`
+          : `Queried ${sourcesQueried.length} archives (Gaia DR4/DR3, MAST TIC/TESS, AllWISE, NASA, SIMBAD) — target already holds all available telemetry; DSP & ML re-evaluated.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Deep multi-source data fetch failed');
+    } finally {
+      setEnriching(false);
+    }
+  };
+
   const handleExportPdf = async () => {
     if (!detail) return;
     setExportingMode('pdf');
     setError(null);
     try {
-      await exportCandidatePdf(detail, () => preview3dRef.current?.capturePngDataUrl(960, 460) ?? null);
-      setStatusNotice(`Exported Observatory Target Dossier PDF for Gaia ${detail.sourceId}.`);
+      await exportCandidatePdf(
+        detail,
+        () => preview3dRef.current?.capturePngDataUrl(960, 460) ?? null,
+        { includeStolas: includeStolasInPdf }
+      );
+      setStatusNotice(
+        `Exported Observatory Target Dossier PDF for Gaia ${detail.sourceId}${
+          includeStolasInPdf && detail.geminiDossier ? ' (with STOLAS evaluation)' : ''
+        }.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PDF export failed');
     } finally {
@@ -410,8 +570,20 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
             {detail && (() => {
               const mkClass = deriveSpectralType(detail.star.teffK, detail.star.logg, detail.star.bpRp);
+              const topDesignations = (detail.nasaMatch.designations ?? detail.designations ?? []).slice(0, 4);
               return (
                 <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
+                  {topDesignations.length > 0 && (
+                    <>
+                      <span
+                        className="font-semibold text-cyan-300"
+                        title={`Existing designations: ${(detail.nasaMatch.designations ?? []).join(' · ')}`}
+                      >
+                        {topDesignations.join(' · ')}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
                   <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
                     {formatClassLabel(detail.primaryClass)}
                   </span>
@@ -436,7 +608,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     {detail.multiplicityLabel} ({detail.multiplicityOrder}★)
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span className={detail.noveltyStatus === 'known_planet' ? 'text-emerald-300' : 'text-amber-300'}>
+                  <span
+                    className={
+                      detail.noveltyStatus === 'known_planet'
+                        ? 'text-emerald-300'
+                        : detail.noveltyStatus === 'known_compact'
+                          ? 'font-semibold text-fuchsia-300'
+                          : detail.noveltyStatus === 'known_candidate'
+                            ? 'text-sky-300'
+                            : detail.noveltyStatus === 'known_binary'
+                              ? 'text-rose-300'
+                              : 'text-amber-300'
+                    }
+                  >
                     {formatNoveltyLabel(detail.noveltyStatus)}
                   </span>
                   <span aria-hidden="true">·</span>
@@ -469,14 +653,50 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
           {detail && (
             <div className="flex flex-wrap items-center gap-1.5">
               <button
-                onClick={handleExportPdf}
-                disabled={exportingMode !== null}
-                title="Download A4 Observatory Target Dossier PDF with astrometry, ephemeris windows, follow-up feasibility, plots, and ADQL query"
-                className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                onClick={() => void handleFetchMoreData()}
+                disabled={enriching}
+                title="Query Gaia DR4/DR3 TAP & DataLink, co-moving companions, MAST TIC v8/TESS, IRSA AllWISE, NASA Exoplanet Archive, and SIMBAD to pull missing data and re-run full DSP & ML analysis"
+                className="inline-flex items-center gap-1.5 border border-amber-500/60 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                <FileText className="h-3.5 w-3.5" />
-                <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Target Dossier PDF'}</span>
+                <Download className={`h-3.5 w-3.5 ${enriching ? 'animate-bounce' : ''}`} />
+                <span>{enriching ? 'Fetching Multi-Archive Data...' : 'Fetch More Data'}</span>
               </button>
+              <button
+                onClick={() => handleObservatoryCrossCheck(true)}
+                disabled={obsChecking}
+                title="Live cross-check against TESS (MAST TESSCut & TIC v8), IRSA AllWISE Mid-IR, Kepler/K2, and SIMBAD X-ray/UV/Spectroscopy archives"
+                className="inline-flex items-center gap-1.5 border border-cyan-500/60 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Satellite className={`h-3.5 w-3.5 ${obsChecking ? 'animate-pulse' : ''}`} />
+                <span>{obsChecking ? 'Querying TESS / MAST...' : 'Cross-Check Observatories'}</span>
+              </button>
+              <div className="inline-flex items-stretch border border-emerald-500/60 bg-emerald-500/10 shrink-0">
+                <button
+                  onClick={handleExportPdf}
+                  disabled={exportingMode !== null}
+                  title="Download A4 Observatory Target Dossier PDF with white top-down schematic, astrometry, ephemeris windows, follow-up feasibility, plots, and ADQL query"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Target Dossier PDF'}</span>
+                </button>
+                <label
+                  title={
+                    detail.geminiDossier
+                      ? 'Toggle whether to include the saved STOLAS astrophysical evaluation in the exported PDF'
+                      : 'Toggle to include STOLAS evaluation in PDF once generated'
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 border-l border-emerald-500/40 bg-[#071110] px-2 py-1.5 font-mono text-[10px] text-slate-300 hover:text-emerald-200 whitespace-nowrap select-none"
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeStolasInPdf}
+                    onChange={(e) => toggleIncludeStolasInPdf(e.target.checked)}
+                    className="h-3 w-3 accent-emerald-500"
+                  />
+                  <span>+ STOLAS</span>
+                </label>
+              </div>
               <button
                 onClick={handleExportFigurePng}
                 disabled={exportingMode !== null}
@@ -570,6 +790,36 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
         {statusNotice && (
           <p className="mt-3 border-t border-[#1C2633] pt-2 text-xs text-emerald-400">{statusNotice}</p>
+        )}
+        {enrichSummary && (
+          <div className="mt-2.5 border border-amber-500/35 bg-amber-500/5 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                Multi-Archive Data Acquisition Log ({enrichSummary.sourcesQueried.length} sources queried)
+              </span>
+              <button
+                type="button"
+                onClick={() => setEnrichSummary(null)}
+                className="font-mono text-[10px] text-slate-400 hover:text-slate-200"
+              >
+                Dismiss
+              </button>
+            </div>
+            {enrichSummary.addedItems.length > 0 ? (
+              <ul className="mt-1.5 space-y-0.5 font-mono text-[11px] text-slate-300">
+                {enrichSummary.addedItems.map((item, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span className="text-emerald-400">+</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-1 font-mono text-[11px] text-slate-400">
+                All queried archives ({enrichSummary.sourcesQueried.join(', ')}) returned no additional missing fields; DSP, vetting, and neural scoring were refreshed.
+              </p>
+            )}
+          </div>
         )}
         {error && <p className="mt-3 text-xs text-rose-400">{error}</p>}
       </section>
@@ -781,114 +1031,161 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               {/* Procedural 3D System Preview */}
               <SystemPreview3D ref={preview3dRef} detail={detail} />
 
-            {/* Photometry & Periodogram Panel */}
-            <section className="border border-[#1C2633] bg-[#0B1016] p-5">
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="font-display text-base font-semibold text-slate-100">
-                    Photometric Time-Series & BLS Periodogram
-                  </h3>
-                  <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
-                    {detail.star.epochPhotometry.length} raw epochs · BLS P ={' '}
-                    {fmt(detail.dsp.blsPeriodDays, 5, ' d')} · Depth ={' '}
-                    {detail.dsp.blsDepthPpm ? `${detail.dsp.blsDepthPpm.toLocaleString()} ppm` : '—'} · SNR ={' '}
-                    {detail.dsp.blsSnr.toFixed(2)}
-                  </p>
-                </div>
+            {/* Adaptive Photometry, Keplerian Orbit & Gaia HR/SED Panel */}
+            {(() => {
+              const hasDet = detail.dsp.detrendedPoints.length > 0;
+              const hasRaw = detail.star.epochPhotometry.length > 0;
+              const hasEpochPhot = hasDet || hasRaw;
+              const hasPeriodogram = detail.dsp.periodogram.length > 0;
+              const orbitP = detail.dsp.physicalEstimates.orbitalPeriodDays ?? detail.star.nssOrbit?.periodDays ?? null;
+              const hasRvOrbit =
+                orbitP !== null &&
+                orbitP > 0 &&
+                Boolean(
+                  detail.star.nssOrbit?.semiAmplitudeKmS ||
+                    detail.dsp.physicalEstimates.companionMinMassSolar ||
+                    detail.dsp.physicalEstimates.planetRadiusEarth
+                );
 
-                <div className="flex items-center gap-1 border border-[#1C2633] bg-[#05070A] p-1">
-                  {(
-                    [
-                      ['folded', 'Phase-Folded'],
-                      ['detrended', 'Detrended'],
-                      ['raw', 'Raw G Mag'],
-                      ['periodogram', 'BLS Periodogram'],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      onClick={() => setPlotMode(id)}
-                      className={`px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        plotMode === id
-                          ? 'bg-emerald-600 text-slate-950 font-semibold'
-                          : 'text-slate-400 hover:text-slate-100'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              const tabs: Array<{
+                id: 'folded' | 'detrended' | 'raw' | 'periodogram' | 'rv_orbit' | 'hr_cmd' | 'sed';
+                label: string;
+              }> = [];
+              if (hasDet) {
+                tabs.push({ id: 'folded', label: 'Phase-Folded' });
+                tabs.push({ id: 'detrended', label: 'Detrended' });
+              }
+              if (hasRaw) {
+                tabs.push({ id: 'raw', label: 'Raw G Mag' });
+              }
+              if (hasPeriodogram) {
+                tabs.push({ id: 'periodogram', label: 'BLS Periodogram' });
+              }
+              if (hasRvOrbit) {
+                tabs.push({ id: 'rv_orbit', label: 'RV Orbit' });
+              }
+              tabs.push({ id: 'hr_cmd', label: 'Gaia HR / CMD' });
+              tabs.push({ id: 'sed', label: 'Multi-Band SED' });
 
-              <LightCurvePlot
-                mode={plotMode}
-                detrended={detail.dsp.detrendedPoints}
-                rawPhotometry={detail.star.epochPhotometry}
-                periodogram={detail.dsp.periodogram}
-                blsPeriodDays={detail.dsp.blsPeriodDays}
-                blsDepthPpm={detail.dsp.blsDepthPpm}
-                blsDurationHours={detail.dsp.blsDurationHours}
-              />
+              const effectiveMode = tabs.some((t) => t.id === plotMode) ? plotMode : tabs[0].id;
+              const panelTitle = hasEpochPhot
+                ? 'Photometric Time-Series & BLS Periodogram'
+                : hasRvOrbit
+                  ? 'Keplerian Orbital Dynamics & Gaia HR / SED Diagnostics'
+                  : 'Gaia Color-Magnitude (HR) & Multi-Band SED Diagnostics';
 
-              {/* Interactive Re-Detrending & Period Override Bar */}
-              <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#1C2633] pt-4">
-                <div>
-                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Clip Sigma</label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    min={1.5}
-                    max={8}
-                    value={detrendSigma}
-                    onChange={(e) => setDetrendSigma(Number(e.target.value))}
-                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Window (d)</label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={120}
-                    value={detrendWindow}
-                    onChange={(e) => setDetrendWindow(Number(e.target.value))}
-                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Min P (d)</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min={0.25}
-                    max={20}
-                    value={blsMinP}
-                    onChange={(e) => setBlsMinP(Number(e.target.value))}
-                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-mono text-[11px] text-slate-400">Max P (d)</label>
-                  <input
-                    type="number"
-                    step="1"
-                    min={1}
-                    max={60}
-                    value={blsMaxP}
-                    onChange={(e) => setBlsMaxP(Number(e.target.value))}
-                    className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
-                  />
-                </div>
-                <button
-                  onClick={handleReanalyze}
-                  disabled={reanalyzing}
-                  className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${reanalyzing ? 'animate-spin' : ''}`} />
-                  <span>{reanalyzing ? 'Re-running DSP...' : 'Re-Detrend & Re-Fold'}</span>
-                </button>
-              </div>
-            </section>
+              const panelSubtitle = hasEpochPhot
+                ? `${detail.star.epochPhotometry.length} raw epochs · BLS P = ${fmt(detail.dsp.blsPeriodDays, 5, ' d')} · Depth = ${detail.dsp.blsDepthPpm ? `${detail.dsp.blsDepthPpm.toLocaleString()} ppm` : '—'} · SNR = ${detail.dsp.blsSnr.toFixed(2)}`
+                : hasRvOrbit
+                  ? `No Gaia epoch photometry archived — auto-switched to Keplerian orbit (P = ${fmt(orbitP, 3, ' d')}, e = ${fmt(detail.star.nssOrbit?.eccentricity ?? 0, 3)}) · G = ${fmt(detail.star.photGMeanMag, 2)} mag`
+                  : `No Gaia epoch photometry archived — auto-switched to Gaia HR placement & SED · G = ${fmt(detail.star.photGMeanMag, 2)} mag · BP−RP = ${fmt(detail.star.bpRp, 3)} · RUWE = ${fmt(detail.star.ruwe, 2)}`;
+
+              return (
+                <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-base font-semibold text-slate-100">{panelTitle}</h3>
+                      <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">{panelSubtitle}</p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 border border-[#1C2633] bg-[#05070A] p-1">
+                      {tabs.map((tab) => (
+                        <button
+                          key={tab.id}
+                          onClick={() => setPlotMode(tab.id)}
+                          className={`px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            effectiveMode === tab.id
+                              ? 'bg-emerald-600 text-slate-950 font-semibold'
+                              : 'text-slate-400 hover:text-slate-100'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {effectiveMode === 'rv_orbit' ? (
+                    <KeplerianRvPlot detail={detail} />
+                  ) : effectiveMode === 'hr_cmd' ? (
+                    <GaiaHrCmdPlot detail={detail} />
+                  ) : effectiveMode === 'sed' ? (
+                    <PhotometricSedPlot detail={detail} obsCheck={obsCheck} />
+                  ) : (
+                    <LightCurvePlot
+                      mode={effectiveMode}
+                      detrended={detail.dsp.detrendedPoints}
+                      rawPhotometry={detail.star.epochPhotometry}
+                      periodogram={detail.dsp.periodogram}
+                      blsPeriodDays={detail.dsp.blsPeriodDays}
+                      blsDepthPpm={detail.dsp.blsDepthPpm}
+                      blsDurationHours={detail.dsp.blsDurationHours}
+                    />
+                  )}
+
+                  {/* Interactive Re-Detrending & Period Override Bar (only when epoch photometry exists) */}
+                  {hasEpochPhot && (
+                    <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#1C2633] pt-4">
+                      <div>
+                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Clip Sigma</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={1.5}
+                          max={8}
+                          value={detrendSigma}
+                          onChange={(e) => setDetrendSigma(Number(e.target.value))}
+                          className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Window (d)</label>
+                        <input
+                          type="number"
+                          min={5}
+                          max={120}
+                          value={detrendWindow}
+                          onChange={(e) => setDetrendWindow(Number(e.target.value))}
+                          className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Min P (d)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.25}
+                          max={20}
+                          value={blsMinP}
+                          onChange={(e) => setBlsMinP(Number(e.target.value))}
+                          className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Max P (d)</label>
+                        <input
+                          type="number"
+                          step="1"
+                          min={1}
+                          max={60}
+                          value={blsMaxP}
+                          onChange={(e) => setBlsMaxP(Number(e.target.value))}
+                          className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
+                        />
+                      </div>
+                      <button
+                        onClick={handleReanalyze}
+                        disabled={reanalyzing}
+                        className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${reanalyzing ? 'animate-spin' : ''}`} />
+                        <span>{reanalyzing ? 'Re-running DSP...' : 'Re-Detrend & Re-Fold'}</span>
+                      </button>
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
 
             {/* Spectra Analysis Panel */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-5">
@@ -1440,11 +1737,51 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               )}
             </section>
 
-            {/* Multi-Catalogue Cross-Match (NASA + TESS TOI + Kepler KOI + SIMBAD) */}
+            {/* Multi-Catalogue Cross-Match (NASA + Gaia DR4 BH/Compact/Planet + TESS TOI + Kepler KOI + SIMBAD) */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-4">
-              <h3 className="mb-3 border-b border-[#1C2633] pb-2 font-display text-sm font-semibold text-slate-100">
-                Multi-Catalogue Cross-Match
-              </h3>
+              <div className="mb-3 flex items-center justify-between gap-2 border-b border-[#1C2633] pb-2">
+                <h3 className="font-display text-sm font-semibold text-slate-100">
+                  Catalogues &amp; Designations
+                </h3>
+                <button
+                  onClick={handleRefreshCatalogs}
+                  disabled={refreshingCatalogs}
+                  title="Re-query NASA, Gaia DR4 BH/Compact/Planet, TESS TOI, Kepler KOI, and SIMBAD designations"
+                  className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${refreshingCatalogs ? 'animate-spin text-cyan-400' : 'text-slate-400'}`} />
+                  <span>{refreshingCatalogs ? 'Checking...' : 'Re-check'}</span>
+                </button>
+              </div>
+
+              {/* Existing Cross-Catalogue Star Designations (HD, HIP, HR, GJ, TYC, TIC, 2MASS, etc.) */}
+              {(() => {
+                const designations = detail.nasaMatch.designations ?? detail.designations ?? [];
+                return (
+                  <div className="mb-3 border-b border-[#161E29] pb-3">
+                    <p className="mb-1.5 font-mono text-[11px] font-semibold text-cyan-400">
+                      Existing Designations ({designations.length})
+                    </p>
+                    {designations.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {designations.map((idStr) => (
+                          <span
+                            key={idStr}
+                            className="border border-[#1E2B3B] bg-[#070B10] px-2 py-0.5 font-mono text-[11px] text-slate-200"
+                          >
+                            {idStr}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">
+                        No external HD / HIP / HR / Bayer / TYC / TIC designation found in SIMBAD within 8&quot;.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
               {detail.nasaMatch.matched ? (
                 <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
                   <div className="flex justify-between py-1.5">
@@ -1484,33 +1821,271 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 if (otherHits.length === 0) {
                   return (
                     <p className="mt-2.5 border-t border-[#1C2633] pt-2.5 text-[11px] text-slate-400">
-                      Also checked TESS TOI, Kepler KOI, and SIMBAD feature catalogues — no additional external
-                      designation within 8&quot;.
+                      Checked Gaia DR4 Dormant BH (<span className="font-mono">bh_two_body_orbit</span>), DR4 Compact
+                      Companions, DR4 Exoplanet Candidates, TESS TOI, Kepler KOI &amp; SIMBAD — no prior catalogue
+                      match.
                     </p>
                   );
                 }
                 return (
                   <div className="mt-3 space-y-2 border-t border-[#1C2633] pt-3">
                     <p className="font-mono text-[11px] font-semibold text-cyan-400">
-                      Feature Catalogue Hits (TESS / Kepler / SIMBAD)
+                      Feature &amp; Compact-Object Hits (Gaia DR4 / TESS / Kepler / SIMBAD)
                     </p>
-                    {otherHits.map((hit, idx) => (
-                      <div key={idx} className="border border-[#161E29] bg-[#070B10] px-2.5 py-2 font-mono text-[11px]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-slate-100">
-                            {hit.catalog} · {hit.identifier}
-                          </span>
-                          {hit.separationArcsec !== null && hit.separationArcsec !== undefined && (
-                            <span className="text-[10px] text-slate-500">{hit.separationArcsec}&quot;</span>
-                          )}
+                    {otherHits.map((hit, idx) => {
+                      const isKnownBhOrCompact = hit.category === 'compact_remnant';
+                      return (
+                        <div
+                          key={idx}
+                          className={`border px-2.5 py-2 font-mono text-[11px] ${
+                            isKnownBhOrCompact
+                              ? 'border-fuchsia-500/45 bg-fuchsia-950/20'
+                              : 'border-[#161E29] bg-[#070B10]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={`font-semibold ${isKnownBhOrCompact ? 'text-fuchsia-300' : 'text-slate-100'}`}>
+                              {hit.catalog} · {hit.identifier}
+                            </span>
+                            {hit.separationArcsec !== null && hit.separationArcsec !== undefined && (
+                              <span className="text-[10px] text-slate-500">{hit.separationArcsec}&quot;</span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-slate-300">{hit.objectType}</div>
+                          {hit.details && <div className="mt-0.5 text-[10px] text-slate-400">{hit.details}</div>}
                         </div>
-                        <div className="mt-0.5 text-slate-300">{hit.objectType}</div>
-                        {hit.details && <div className="mt-0.5 text-[10px] text-slate-400">{hit.details}</div>}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 );
               })()}
+            </section>
+
+            {/* External Multi-Observatory Cross-Check (TESS / MAST TIC / AllWISE / Kepler-K2 / SIMBAD X-Ray & UV) */}
+            <section ref={obsPanelRef} className="border border-[#1C2633] bg-[#0B1016] p-4">
+              <div className="mb-3 flex items-center justify-between gap-2 border-b border-[#1C2633] pb-2">
+                <h3 className="font-display text-sm font-semibold text-slate-100">
+                  Other Observatories (TESS / WISE / X-Ray)
+                </h3>
+                <button
+                  onClick={() => handleObservatoryCrossCheck(false)}
+                  disabled={obsChecking}
+                  className="inline-flex items-center gap-1 border border-cyan-500/50 bg-cyan-500/10 px-2 py-1 font-mono text-[10px] font-medium text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50"
+                >
+                  <Satellite className={`h-3 w-3 ${obsChecking ? 'animate-pulse' : ''}`} />
+                  <span>{obsChecking ? 'Querying...' : obsCheck ? 'Re-run' : 'Cross-Check'}</span>
+                </button>
+              </div>
+
+              {!obsCheck ? (
+                <p className="text-xs leading-relaxed text-slate-400">
+                  Query live <span className="font-mono text-slate-300">TESS</span> (MAST TESSCut sectors &amp; TIC v8
+                  crowding/photometry), <span className="font-mono text-slate-300">AllWISE</span> mid-IR dust excess,{' '}
+                  <span className="font-mono text-slate-300">Kepler/K2</span>, and{' '}
+                  <span className="font-mono text-slate-300">SIMBAD</span> X-ray/UV/spectroscopic survey counterparts
+                  for this star.
+                </p>
+              ) : (
+                <div className="space-y-3 font-mono text-[11px]">
+                  {/* Automated Multi-Observatory Synthesis */}
+                  {obsCheck.findings.length > 0 && (
+                    <ul className="space-y-1.5 border border-cyan-500/30 bg-cyan-950/15 p-2.5 font-sans text-xs text-slate-200">
+                      {obsCheck.findings.map((f, idx) => (
+                        <li key={idx} className="leading-relaxed">
+                          • {f}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {/* TESS Sector Coverage */}
+                  <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-cyan-300">TESS Sectors (MAST TESSCut)</span>
+                      <span className="text-[10px] text-slate-400">
+                        {obsCheck.tessSectors.checked
+                          ? `${obsCheck.tessSectors.sectors.length} sector(s)`
+                          : 'Unavailable'}
+                      </span>
+                    </div>
+                    {obsCheck.tessSectors.sectors.length > 0 ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {obsCheck.tessSectors.sectors.map((s) => (
+                          <span
+                            key={s.sectorName}
+                            title={`Camera ${s.camera}, CCD ${s.ccd}`}
+                            className="border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] text-cyan-200"
+                          >
+                            S{s.sector} (C{s.camera}/{s.ccd})
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-[10px] text-slate-500">
+                        {obsCheck.tessSectors.error ?? 'No TESS FFI sector coverage found at these coordinates.'}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* MAST TIC v8 */}
+                  <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-emerald-300">
+                        TESS Input Catalog {obsCheck.tic.ticId ? `(TIC ${obsCheck.tic.ticId})` : '(TIC v8)'}
+                      </span>
+                      {obsCheck.tic.separationArcsec !== undefined && (
+                        <span className="text-[10px] text-slate-500">{obsCheck.tic.separationArcsec}&quot;</span>
+                      )}
+                    </div>
+                    {obsCheck.tic.matched ? (
+                      <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-[10.5px] text-slate-300">
+                        <div>Tmag: {fmt(obsCheck.tic.tmag, 2)}</div>
+                        <div>V / B: {fmt(obsCheck.tic.vmag, 2)} / {fmt(obsCheck.tic.bmag, 2)}</div>
+                        <div>2MASS J/H/K: {fmt(obsCheck.tic.jmag, 2)}/{fmt(obsCheck.tic.hmag, 2)}/{fmt(obsCheck.tic.kmag, 2)}</div>
+                        <div
+                          className={
+                            obsCheck.tic.contaminationRatio !== null &&
+                            obsCheck.tic.contaminationRatio !== undefined &&
+                            obsCheck.tic.contaminationRatio > 0.25
+                              ? 'text-rose-300'
+                              : 'text-emerald-300'
+                          }
+                        >
+                          Contam: {obsCheck.tic.contaminationRatio !== null && obsCheck.tic.contaminationRatio !== undefined ? obsCheck.tic.contaminationRatio.toFixed(4) : '—'}
+                        </div>
+                        <div>Teff: {fmt(obsCheck.tic.teffK, 0, ' K')}</div>
+                        <div>
+                          R/M: {fmt(obsCheck.tic.radiusSolar, 2, ' R☉')} / {fmt(obsCheck.tic.massSolar, 2, ' M☉')}
+                        </div>
+                        {obsCheck.tic.kicId && (
+                          <div className="col-span-2 text-amber-300">Kepler Field: KIC {obsCheck.tic.kicId}</div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-[10px] text-slate-500">
+                        {obsCheck.tic.error ?? 'No TIC v8 counterpart within 10".'}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* AllWISE Mid-IR */}
+                  <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-300">NASA AllWISE Mid-Infrared</span>
+                      {obsCheck.allWise.separationArcsec !== undefined && (
+                        <span className="text-[10px] text-slate-500">{obsCheck.allWise.separationArcsec}&quot;</span>
+                      )}
+                    </div>
+                    {obsCheck.allWise.matched ? (
+                      <div className="mt-1 space-y-1 text-[10.5px] text-slate-300">
+                        <div>
+                          W1={fmt(obsCheck.allWise.w1, 2)} · W2={fmt(obsCheck.allWise.w2, 2)} · W3=
+                          {fmt(obsCheck.allWise.w3, 2)} · W4={fmt(obsCheck.allWise.w4, 2)} mag
+                        </div>
+                        <div className="text-slate-400">
+                          W1−W2 ={' '}
+                          <span
+                            className={
+                              (obsCheck.allWise.w1MinusW2 ?? 0) > 0.25 ? 'font-semibold text-amber-300' : 'text-slate-200'
+                            }
+                          >
+                            {fmt(obsCheck.allWise.w1MinusW2, 3)}
+                          </span>{' '}
+                          · W1−W4 ={' '}
+                          <span
+                            className={
+                              (obsCheck.allWise.w1MinusW4 ?? 0) > 0.6 ? 'font-semibold text-amber-300' : 'text-slate-200'
+                            }
+                          >
+                            {fmt(obsCheck.allWise.w1MinusW4, 3)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-[10px] text-slate-500">
+                        {obsCheck.allWise.error ?? 'No AllWISE mid-IR source within 8.5".'}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Multi-Wavelength Archive Detections (X-ray / UV / Spectroscopy / Radio) */}
+                  <div className="border border-[#161E29] bg-[#070B10] p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">Multi-Wavelength &amp; Literature</span>
+                      <span className="text-[10px] text-slate-400">
+                        {obsCheck.multiWavelength.literatureRefs} SIMBAD refs
+                      </span>
+                    </div>
+                    <div className="mt-1.5 space-y-1 text-[10.5px] text-slate-300">
+                      <div>
+                        <span className="text-slate-500">X-Ray:</span>{' '}
+                        {obsCheck.multiWavelength.xrayCounterparts.length > 0 ? (
+                          <span className="text-fuchsia-300">
+                            {obsCheck.multiWavelength.xrayCounterparts.join(', ')}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">None in Chandra/XMM/ROSAT/Swift</span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-slate-500">UV (GALEX):</span>{' '}
+                        {obsCheck.multiWavelength.uvCounterparts.length > 0 ? (
+                          <span className="text-sky-300">{obsCheck.multiWavelength.uvCounterparts.join(', ')}</span>
+                        ) : (
+                          <span className="text-slate-500">None</span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Spectroscopy:</span>{' '}
+                        {obsCheck.multiWavelength.spectroscopicSurveys.length > 0 ? (
+                          <span className="text-emerald-300">
+                            {obsCheck.multiWavelength.spectroscopicSurveys.join(', ')}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">None tagged</span>
+                        )}
+                      </div>
+                      {obsCheck.multiWavelength.simbadRadialVelocityKmS !== null && (
+                        <div>
+                          <span className="text-slate-500">SIMBAD Archival RV:</span>{' '}
+                          {obsCheck.multiWavelength.simbadRadialVelocityKmS.toFixed(2)} km/s
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Direct External Observatory Portal Links */}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <a
+                      href={obsCheck.links.exofopTess}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2 py-1 text-[10px] text-cyan-300 hover:border-cyan-500/60"
+                    >
+                      <span>ExoFOP-TESS</span>
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                    <a
+                      href={obsCheck.links.mastPortal}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2 py-1 text-[10px] text-emerald-300 hover:border-emerald-500/60"
+                    >
+                      <span>MAST Portal</span>
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                    <a
+                      href={obsCheck.links.irsaFinder}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2 py-1 text-[10px] text-amber-300 hover:border-amber-500/60"
+                    >
+                      <span>IRSA Finder</span>
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* Analyst Notes */}

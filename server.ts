@@ -51,6 +51,9 @@ import {
   stopMlTrainingJob,
 } from './src/server/mlEngine.ts';
 import { scanOrchestrator } from './src/server/scanManager.ts';
+import { crossMatchNasaExoplanetArchive, deriveNoveltyStatus } from './src/server/nasaClient.ts';
+import { runObservatoryCrossCheck } from './src/server/observatoryCrossCheck.ts';
+import { enrichCandidateFromAllSources } from './src/server/deepEnrich.ts';
 import { buildCalibrationReport } from './src/server/calibrationReport.ts';
 import { runGaiaSelfTest } from './src/server/selfTest.ts';
 import {
@@ -588,7 +591,44 @@ async function startServer() {
     res.send(lines.join('\n'));
   });
 
-  app.get('/api/candidates/:id', (req, res) => {
+  app.get('/api/candidates/:id', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    let detail = getCandidateDetail(id);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    // Automatically upgrade legacy discoveries that predate Gaia DR4 BH/Compact + SIMBAD designation lookup
+    if (!detail.nasaMatch.gaiaDr4Checked || !Array.isArray(detail.nasaMatch.designations)) {
+      try {
+        const refreshedMatch = await crossMatchNasaExoplanetArchive(
+          detail.sourceId,
+          detail.star.ra,
+          detail.star.dec,
+          { persistCache: true, forceRefresh: true }
+        );
+        const updatedNovelty = deriveNoveltyStatus(detail.primaryClass, refreshedMatch);
+        upsertCandidate({
+          star: detail.star,
+          jobId: detail.jobId,
+          dsp: detail.dsp,
+          nasaMatch: refreshedMatch,
+          mlScore: detail.mlScore,
+          noveltyStatus: updatedNovelty,
+        });
+        detail = getCandidateDetail(id) ?? detail;
+      } catch {
+        // Non-fatal: return existing record if external catalog lookup is unavailable
+      }
+    }
+    res.json({ candidate: detail });
+  });
+
+  app.post('/api/candidates/:id/refresh-catalogs', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid candidate ID' });
@@ -599,7 +639,92 @@ async function startServer() {
       res.status(404).json({ error: 'Candidate not found' });
       return;
     }
-    res.json({ candidate: detail });
+    try {
+      const refreshedMatch = await crossMatchNasaExoplanetArchive(
+        detail.sourceId,
+        detail.star.ra,
+        detail.star.dec,
+        { persistCache: true, forceRefresh: true }
+      );
+      const updatedNovelty = deriveNoveltyStatus(detail.primaryClass, refreshedMatch);
+      upsertCandidate({
+        star: detail.star,
+        jobId: detail.jobId,
+        dsp: detail.dsp,
+        nasaMatch: refreshedMatch,
+        mlScore: detail.mlScore,
+        noveltyStatus: updatedNovelty,
+      });
+      const updated = getCandidateDetail(id);
+      res.json({ candidate: updated });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh external catalogues.',
+      });
+    }
+  });
+
+  app.post('/api/candidates/:id/observatory-crosscheck', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    const detail = getCandidateDetail(id);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    try {
+      const result = await runObservatoryCrossCheck({
+        sourceId: detail.sourceId,
+        ra: detail.star.ra,
+        dec: detail.star.dec,
+        gaiaTeffK: detail.star.teffK,
+        gaiaPrimaryClass: detail.primaryClass,
+      });
+      res.json({ crossCheck: result });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Multi-observatory cross-check failed.',
+      });
+    }
+  });
+
+  // Deep multi-source data acquisition & full DSP/ML re-analysis
+  app.post('/api/candidates/:id/enrich', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid candidate ID' });
+      return;
+    }
+    const detail = getCandidateDetail(id);
+    if (!detail) {
+      res.status(404).json({ error: 'Candidate not found' });
+      return;
+    }
+    try {
+      const result = await enrichCandidateFromAllSources(detail);
+      upsertCandidate({
+        star: result.enrichedStar,
+        jobId: detail.jobId,
+        dsp: result.dsp,
+        nasaMatch: result.nasaMatch,
+        mlScore: result.mlScore,
+        noveltyStatus: result.noveltyStatus,
+      });
+      const updated = getCandidateDetail(id);
+      res.json({
+        candidate: updated,
+        crossCheck: result.crossCheck,
+        sourcesQueried: result.sourcesQueried,
+        addedItems: result.addedItems,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Deep multi-source data fetch failed.',
+      });
+    }
   });
 
   app.patch('/api/candidates/:id', (req, res) => {

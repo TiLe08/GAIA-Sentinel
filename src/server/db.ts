@@ -665,15 +665,20 @@ function mapCandidateSummary(
   }
 
   let catalogHits: NasaExoplanetMatch['catalogHits'] = [];
+  let designations: string[] = [];
   try {
     if (row.nasa_json) {
       const parsedNasa = JSON.parse(String(row.nasa_json)) as Partial<NasaExoplanetMatch>;
       if (Array.isArray(parsedNasa.catalogHits)) {
         catalogHits = parsedNasa.catalogHits;
       }
+      if (Array.isArray(parsedNasa.designations)) {
+        designations = parsedNasa.designations.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+      }
     }
   } catch {
     catalogHits = [];
+    designations = [];
   }
 
   let detectedJobIds: string[] = [];
@@ -742,6 +747,7 @@ function mapCandidateSummary(
     nasaPlanetName: row.nasa_planet_name ? String(row.nasa_planet_name) : null,
     nasaDiscoveryMethod: row.nasa_discovery_method ? String(row.nasa_discovery_method) : null,
     catalogHits,
+    designations,
     detectionCount,
     detectedJobIds,
     hasGeminiReview: Boolean(row.gemini_json),

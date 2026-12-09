@@ -22,7 +22,7 @@ export type AnomalyClass =
   | 'eclipsing_binary'
   | 'quiet_star';
 
-export type NoveltyStatus = 'novel' | 'known_planet' | 'known_binary';
+export type NoveltyStatus = 'novel' | 'known_planet' | 'known_compact' | 'known_binary' | 'known_candidate';
 
 export type TriageStatus = 'unreviewed' | 'watchlist' | 'dismissed';
 
@@ -222,7 +222,14 @@ export interface DspAnalysisResult {
 }
 
 export interface ExternalCatalogHit {
-  catalog: 'NASA Confirmed' | 'TESS TOI' | 'Kepler KOI' | 'SIMBAD';
+  catalog:
+    | 'NASA Confirmed'
+    | 'Gaia DR4 BH'
+    | 'Gaia DR4 Compact'
+    | 'Gaia DR4 Planet'
+    | 'TESS TOI'
+    | 'Kepler KOI'
+    | 'SIMBAD';
   identifier: string;
   objectType: string;
   category:
@@ -252,6 +259,10 @@ export interface NasaExoplanetMatch {
   equilibriumTempK: number | null;
   separationArcsec: number | null;
   catalogHits?: ExternalCatalogHit[];
+  /** Known cross-catalogue designations for the host star (HD, HIP, HR, Bayer/Flamsteed, GJ, TYC, TIC, 2MASS, etc.) */
+  designations?: string[];
+  /** Schema marker indicating Gaia DR4 BH/Compact/Exoplanet + SIMBAD designation cross-match has been executed */
+  gaiaDr4Checked?: boolean;
   checkedAt: string;
 }
 
@@ -299,6 +310,7 @@ export interface CandidateSummary {
   nasaPlanetName: string | null;
   nasaDiscoveryMethod: string | null;
   catalogHits?: ExternalCatalogHit[];
+  designations?: string[];
   detectionCount?: number;
   detectedJobIds?: string[];
   hasGeminiReview: boolean;
@@ -565,5 +577,80 @@ export interface LocalOllamaStatus {
   models: string[];
   recommendedModel: string | null;
   error?: string | null;
+}
+
+export interface ObservatoryCrossCheckResult {
+  checkedAt: string;
+  tessSectors: {
+    checked: boolean;
+    sectors: Array<{
+      sector: number;
+      camera: number;
+      ccd: number;
+      sectorName: string;
+    }>;
+    error?: string;
+  };
+  tic: {
+    checked: boolean;
+    matched: boolean;
+    ticId?: string | null;
+    separationArcsec?: number;
+    tmag?: number | null;
+    vmag?: number | null;
+    bmag?: number | null;
+    jmag?: number | null;
+    hmag?: number | null;
+    kmag?: number | null;
+    teffK?: number | null;
+    logg?: number | null;
+    radiusSolar?: number | null;
+    massSolar?: number | null;
+    luminosityClass?: string | null;
+    contaminationRatio?: number | null;
+    kicId?: string | null;
+    twomassId?: string | null;
+    error?: string;
+  };
+  allWise: {
+    checked: boolean;
+    matched: boolean;
+    designation?: string | null;
+    separationArcsec?: number;
+    w1?: number | null;
+    w2?: number | null;
+    w3?: number | null;
+    w4?: number | null;
+    w1MinusW2?: number | null;
+    w1MinusW4?: number | null;
+    error?: string;
+  };
+  nasaMissions: {
+    checked: boolean;
+    records: Array<{
+      mission: 'TESS TOI' | 'Kepler KOI' | 'K2';
+      identifier: string;
+      disposition: string;
+      periodDays: number | null;
+      radiusEarth: number | null;
+      separationArcsec: number;
+    }>;
+  };
+  multiWavelength: {
+    checked: boolean;
+    simbadMainId: string | null;
+    literatureRefs: number;
+    simbadRadialVelocityKmS: number | null;
+    xrayCounterparts: string[];
+    uvCounterparts: string[];
+    spectroscopicSurveys: string[];
+    radioCounterparts: string[];
+  };
+  findings: string[];
+  links: {
+    mastPortal: string;
+    exofopTess: string;
+    irsaFinder: string;
+  };
 }
 

@@ -485,7 +485,7 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search Gaia source_id, NASA/TOI/SIMBAD match, or hypothesis..."
+              placeholder="Search Gaia ID, HD/HIP/Gaia-BH designation, or hypothesis..."
               className="w-full border border-[#1C2633] bg-[#05070A] py-2 pl-8 pr-3 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -507,7 +507,9 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
           >
             <option value="all">All Novelty States</option>
             <option value="novel">Novel Uncataloged</option>
-            <option value="known_planet">NASA Confirmed Planets</option>
+            <option value="known_planet">Known Confirmed Planets</option>
+            <option value="known_compact">Known BH / Compact (DR4/SIMBAD)</option>
+            <option value="known_candidate">Known Candidates (DR4/TOI/KOI)</option>
             <option value="known_binary">Vetted Binaries</option>
           </select>
 
@@ -801,6 +803,14 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
                         >
                           Gaia {c.release.toUpperCase()} {c.sourceId}
                         </a>
+                        {c.designations && c.designations.length > 0 && (
+                          <span
+                            title={`Known designations: ${c.designations.join(' · ')}`}
+                            className="font-mono text-[11px] font-medium text-cyan-300"
+                          >
+                            {c.designations.slice(0, 2).join(' · ')}
+                          </span>
+                        )}
                         {isLastInspected ? (
                           <span className="border border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
                             Last viewed
@@ -832,9 +842,13 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
                           className={
                             c.noveltyStatus === 'known_planet'
                               ? 'text-emerald-300'
-                              : c.noveltyStatus === 'known_binary'
-                                ? 'text-rose-300'
-                                : 'text-amber-300'
+                              : c.noveltyStatus === 'known_compact'
+                                ? 'text-fuchsia-300'
+                                : c.noveltyStatus === 'known_candidate'
+                                  ? 'text-sky-300'
+                                  : c.noveltyStatus === 'known_binary'
+                                    ? 'text-rose-300'
+                                    : 'text-amber-300'
                           }
                         >
                           {formatNoveltyLabel(c.noveltyStatus)}

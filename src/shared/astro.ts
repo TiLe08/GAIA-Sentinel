@@ -298,6 +298,17 @@ export function computeDiscoveryConfidence(input: {
     };
   }
 
+  if (input.noveltyStatus === 'known_compact') {
+    const pct = input.dspScore >= 55 ? 97 : 92;
+    reasons.push('Catalogued Dormant BH / Compact Object');
+    if (input.mlScore !== null) reasons.push(`ML ${(input.mlScore * 100).toFixed(0)}%`);
+    return {
+      confidencePercent: pct,
+      confidenceTier: 'Confirmed',
+      confidenceBasis: reasons.join(' · '),
+    };
+  }
+
   if (input.primaryClass === 'quiet_star') {
     const quietPct = Math.round(
       Math.min(35, Math.max(4, input.mlScore !== null ? input.mlScore * 35 : input.dspScore * 0.45))
