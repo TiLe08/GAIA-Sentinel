@@ -116,10 +116,10 @@ function sanitizeScanConfig(body: Record<string, unknown>): ScanConfig {
       ? Math.min(Math.max(Number(body.detrendWindow), 5), 120)
       : 35,
     blsMinPeriodDays: Number.isFinite(Number(body.blsMinPeriodDays))
-      ? Math.min(Math.max(Number(body.blsMinPeriodDays), 0.25), 20)
+      ? Math.min(Math.max(Number(body.blsMinPeriodDays), 0.25), 450)
       : 0.4,
     blsMaxPeriodDays: Number.isFinite(Number(body.blsMaxPeriodDays))
-      ? Math.min(Math.max(Number(body.blsMaxPeriodDays), 1), 60)
+      ? Math.min(Math.max(Number(body.blsMaxPeriodDays), 1), 600)
       : 20,
     channels: {
       photometry: channelsObj.photometry !== false,
@@ -798,8 +798,8 @@ async function startServer() {
     const dsp = runMultiModalDsp(detail.star, {
       detrendSigma: Math.min(Math.max(Number(body.detrendSigma ?? 3.5), 1.5), 8),
       detrendWindow: Math.min(Math.max(Number(body.detrendWindow ?? 35), 5), 120),
-      blsMinPeriodDays: Math.min(Math.max(Number(body.blsMinPeriodDays ?? 0.4), 0.25), 20),
-      blsMaxPeriodDays: Math.min(Math.max(Number(body.blsMaxPeriodDays ?? 20), 1), 60),
+      blsMinPeriodDays: Math.min(Math.max(Number(body.blsMinPeriodDays ?? 0.4), 0.25), 450),
+      blsMaxPeriodDays: Math.min(Math.max(Number(body.blsMaxPeriodDays ?? 20), 1), 600),
       channels: {
         photometry: true,
         rvAndOrbits: true,

@@ -40,7 +40,7 @@ echo Starting Gaia Sentinel on http://localhost:3000 ...
 echo SQLite checkpoint database: %CD%\data\gaia-sentinel.db
 echo Tip: Run update-windows.bat anytime to pull updates from GitHub without losing data.
 echo Waiting for server to come online before opening your browser...
-start /b "" node -e "const http=require('http');const cp=require('child_process');const deadline=Date.now()+90000;(function poll(){if(Date.now()>deadline)process.exit(0);const req=http.get('http://127.0.0.1:3000/api/health',res=>{res.resume();if(res.statusCode===200){cp.exec('start \"\" http://localhost:3000');process.exit(0);}else{setTimeout(poll,350);}});req.on('error',()=>setTimeout(poll,350));req.setTimeout(1500,()=>{req.destroy();setTimeout(poll,350);});})();"
+start /b "" node "%~dp0scripts\open-browser.mjs" http://localhost:3000
 call npx tsx server.ts
 if errorlevel 1 (
   echo.

@@ -1192,7 +1192,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           type="number"
                           step="0.1"
                           min={0.25}
-                          max={20}
+                          max={450}
                           value={blsMinP}
                           onChange={(e) => setBlsMinP(Number(e.target.value))}
                           className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
@@ -1204,14 +1204,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                             compact
                             label="Max P (d)"
                             title="Maximum BLS Search Period (Days)"
-                            tip="Longest orbital period in days to test when re-folding this star's light curve."
+                            tip="Longest orbital period in days to test when re-folding this star's light curve (up to 600 days, auto-bounded to 75% of the light-curve span)."
                           />
                         </div>
                         <input
                           type="number"
                           step="1"
                           min={1}
-                          max={60}
+                          max={600}
                           value={blsMaxP}
                           onChange={(e) => setBlsMaxP(Number(e.target.value))}
                           className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"

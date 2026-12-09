@@ -702,7 +702,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   type="number"
                   step="0.1"
                   min={0.25}
-                  max={10}
+                  max={450}
                   value={config.blsMinPeriodDays}
                   onChange={(e) => setConfig({ ...config, blsMinPeriodDays: Number(e.target.value) })}
                   className="w-full border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
@@ -714,14 +714,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     compact
                     label="BLS Max P (d)"
                     title="Maximum Transit Orbital Period (Days)"
-                    tip="Longest repeating orbital period (in days) tested by BLS. Larger bounds find wider orbits but take slightly more compute time per star."
+                    tip="Longest repeating transit period tested by BLS (up to 600 days, automatically capped at 75% of each star's Gaia observing baseline). Note: Gaia's NSS astrometric & RV orbit channels are NOT limited by this setting and already detect 100–2,000+ day orbits."
+                    hint="Default 20 d is optimal for hot/warm transits; set 500 d to test long-period transits."
                   />
                 </div>
                 <input
                   type="number"
                   step="1"
                   min={2}
-                  max={60}
+                  max={600}
                   value={config.blsMaxPeriodDays}
                   onChange={(e) => setConfig({ ...config, blsMaxPeriodDays: Number(e.target.value) })}
                   className="w-full border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"

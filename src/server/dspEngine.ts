@@ -275,13 +275,17 @@ function evaluateTrialPeriodBls(
   let bestStartBin = 0;
   let bestWidthBins = 2;
 
+  // Cap transit box width physically by orbital period: Keplerian transit duty cycle scales as ~P^(-2/3),
+  // so long-period orbits (>15 d or >50 d) must not fit multi-week starspot troughs as wide "transits".
+  const maxWidthBins = period > 50 ? 1 : period > 15 ? 2 : BLS_MAX_WIDTH_BINS;
+
   for (let start = 0; start < numBins; start++) {
     let inSum = 0;
     let inCnt = 0;
     let minCyc = Number.POSITIVE_INFINITY;
     let maxCyc = Number.NEGATIVE_INFINITY;
-    // Grow the box one bin at a time from this start bin (widths 1..BLS_MAX_WIDTH_BINS)
-    for (let w = 1; w <= BLS_MAX_WIDTH_BINS; w++) {
+    // Grow the box one bin at a time from this start bin (widths 1..maxWidthBins)
+    for (let w = 1; w <= maxWidthBins; w++) {
       const idx = (start + w - 1) % numBins;
       inSum += binSum[idx];
       inCnt += binCount[idx];
@@ -354,8 +358,11 @@ function runBlsSearch(
   const fluxes = clean.map((p) => p.detrendedFlux);
   const scatter = Math.max(mad(fluxes, median(fluxes)), 0.0008);
 
-  const pMin = Math.max(0.25, minP);
-  const pMax = Math.max(pMin + 0.5, Math.min(maxP, 60));
+  const baseline = Math.max(1, times[times.length - 1] - times[0]);
+  const pMin = Math.max(0.25, Math.min(minP, 450));
+  // Cap searchable period to 600 d and 75% of the star's observing baseline so at least 2 cycles can occur
+  const baselineCap = Math.max(pMin + 0.5, baseline * 0.75);
+  const pMax = Math.max(pMin + 0.5, Math.min(maxP, 600, baselineCap));
 
   const fMin = 1 / pMax;
   const fMax = 1 / pMin;
@@ -363,7 +370,6 @@ function runBlsSearch(
   // a real transit does not drift out of its phase bin. With Gaia's ~1000-day baseline
   // the old fixed 260-step grid was ~100x too coarse, so real periods fell *between*
   // grid points and were never found. Step = (half a phase bin) / baseline.
-  const baseline = Math.max(1, times[times.length - 1] - times[0]);
   const idealDf = (0.5 / BLS_PHASE_BINS) / baseline;
   const maxGrid = 150000;
   const numGrid = Math.max(260, Math.min(maxGrid, Math.ceil((fMax - fMin) / idealDf)));
@@ -374,7 +380,7 @@ function runBlsSearch(
     candidatePeriods.push(1 / (fMin + i * df));
   }
 
-  if (hintPeriod && hintPeriod >= 0.15 && hintPeriod <= 120) {
+  if (hintPeriod && hintPeriod >= 0.15 && hintPeriod <= 600) {
     for (let k = -20; k <= 20; k++) {
       const p = hintPeriod * (1 + k * 0.0008);
       if (p > 0.1) candidatePeriods.push(p);
