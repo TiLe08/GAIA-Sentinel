@@ -12,6 +12,7 @@ import type {
   SpectrumPoint,
   StellarCompanionComponent,
 } from '../shared/types.ts';
+import { isExpectedPhotosphericAbsorption } from '../shared/astro.ts';
 
 export interface DspParams {
   detrendSigma: number;
@@ -737,12 +738,16 @@ function computeNssMassFunction(star: GaiaStarRecord, m1Solar: number): {
 
 const KNOWN_SPECTRAL_LINES: Array<{ nm: number; tol: number; name: string }> = [
   { nm: 395.0, tol: 7, name: 'Ca II H&K' },
-  { nm: 434.0, tol: 6, name: 'H-gamma' },
+  { nm: 430.5, tol: 6, name: 'CH G-band' },
+  { nm: 434.0, tol: 5, name: 'H-gamma' },
   { nm: 486.1, tol: 7, name: 'H-beta' },
   { nm: 500.7, tol: 6, name: '[O III]' },
+  { nm: 517.5, tol: 14, name: 'Mg I b / MgH' },
   { nm: 589.3, tol: 7, name: 'Na I D' },
+  { nm: 622.0, tol: 10, name: 'TiO Band' },
   { nm: 656.3, tol: 8, name: 'H-alpha' },
-  { nm: 705.0, tol: 12, name: 'TiO Band' },
+  { nm: 705.0, tol: 14, name: 'TiO Band' },
+  { nm: 770.0, tol: 14, name: 'TiO / K I Band' },
   { nm: 849.8, tol: 3, name: 'Ca II IRT 850' },
   { nm: 854.2, tol: 3, name: 'Ca II IRT 854' },
   { nm: 866.2, tol: 3, name: 'Ca II IRT 866' },
@@ -757,7 +762,11 @@ function identifySpectralSpecies(nm: number): string {
   return 'Unidentified Feature';
 }
 
-function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnalysisResult {
+function analyzeSpectra(
+  xp: SpectrumPoint[],
+  rvs: SpectrumPoint[],
+  teffK?: number | null
+): SpectralAnalysisResult {
   const isXp = xp.length >= 12;
   const rawActive = isXp ? xp : rvs;
   // Gaia DR3 XP prism calibration exhibits strong basis-function ringing and low SNR
@@ -884,11 +893,26 @@ function analyzeSpectra(xp: SpectrumPoint[], rvs: SpectrumPoint[]): SpectralAnal
   const rms = Math.sqrt(
     interiorResiduals.reduce((a, r) => a + r * r, 0) / Math.max(1, interiorResiduals.length)
   );
-  const lineEvidence = topEmission.length * 18 + topAbsorption.length * 10;
+  // Distinguish genuinely unusual absorption anomalies from normal photospheric troughs
+  // (e.g. Mg I b / MgH around 517.5 nm in cool G/K/M stars, TiO in M-dwarfs, Balmer in A/F stars).
+  // We still report those features in topAbsorption so the Inspector can explain them clearly,
+  // but we do NOT let expected cool-star Mg/TiO dips trigger high-priority spectral anomaly alarms.
+  const unexpectedAbsorption = topAbsorption.filter(
+    (a) => !isExpectedPhotosphericAbsorption(a.wavelengthNm, teffK)
+  );
+  const unusualMaxSigma = Math.max(
+    0,
+    ...topEmission.map((e) => e.sigma),
+    ...unexpectedAbsorption.map((a) => a.sigma)
+  );
+  // Red M-dwarfs naturally have steep red/NIR slopes; only treat IR excess as anomalous for Teff > 4100 K
+  const effectiveIrExcess = teffK !== null && teffK !== undefined && teffK < 4100 ? Math.max(0, irExcess - 0.35) : irExcess;
+
+  const lineEvidence = topEmission.length * 18 + unexpectedAbsorption.length * 12;
   const rawScore =
-    topEmission.length > 0 || topAbsorption.length > 0 || irExcess > 0.25
-      ? Math.max(0, (maxSigma - 3.2) * 11 + lineEvidence + irExcess * 55)
-      : Math.min(28, Math.max(0, (maxSigma - 1.5) * 6 + irExcess * 40));
+    topEmission.length > 0 || unexpectedAbsorption.length > 0 || effectiveIrExcess > 0.25
+      ? Math.max(0, (Math.max(unusualMaxSigma, 3.2) - 3.2) * 11 + lineEvidence + effectiveIrExcess * 55)
+      : Math.min(24, Math.max(0, (maxSigma - 2.0) * 3.5 + effectiveIrExcess * 35));
   const score = Math.min(100, rawScore);
 
   return {
@@ -928,7 +952,8 @@ function analyzeMultipleSystem(params: {
   const resolved = [...(params.star.coMovingCompanions ?? [])];
   const innerComponents: StellarCompanionComponent[] = [];
 
-  // Count inner stellar/compact companion (skip sub-stellar planets with M2 < 0.08 M_sun)
+  // IAU physical mass boundaries:
+  // Planet < 13 M_Jup (~0.0124 M_sun) | Brown Dwarf 13–80 M_Jup (0.0124–0.0764 M_sun) | Low-mass star >= 80 M_Jup (~0.0764 M_sun)
   if (params.compactCandidate && params.m2Solar !== null) {
     innerComponents.push({
       sourceId: `${params.star.sourceId}-Ab`,
@@ -948,7 +973,7 @@ function analyzeMultipleSystem(params: {
       pmDiffMasYr: 0,
       parallaxDiffMas: 0,
     });
-  } else if (params.star.nssOrbit && (params.m2Solar === null || params.m2Solar >= 0.08)) {
+  } else if (params.star.nssOrbit && (params.m2Solar === null || params.m2Solar >= 0.0764)) {
     innerComponents.push({
       sourceId: `${params.star.sourceId}-Ab`,
       label: `Component Ab (${params.star.nssOrbit.nssSolutionType})`,
@@ -1131,7 +1156,7 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
 
   // 3. Spectral Analysis
   const spectral = params.channels.spectra
-    ? analyzeSpectra(star.xpSpectrum, star.rvsSpectrum)
+    ? analyzeSpectra(star.xpSpectrum, star.rvsSpectrum, star.teffK)
     : {
         pointsAnalyzed: 0,
         continuumRms: 0,
@@ -1212,15 +1237,40 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     vettingNotes.push(`Elevated Gaia RUWE (${star.ruwe?.toFixed(2)}) indicates astrometric wobble or unresolved stellar companion.`);
   }
 
+  // Strict IAU substellar mass boundaries:
+  // Planet: < 13 M_Jup (~0.0124 M_sun, deuterium-burning limit)
+  // Brown Dwarf: 13–80 M_Jup (0.0124–0.0764 M_sun, between deuterium and hydrogen fusion)
+  // Low-mass M-dwarf star: >= 80 M_Jup (~0.0764 M_sun, ~7.6–8% solar mass)
+  const PLANET_MAX_MASS_SOLAR = 0.0124;
+  const BROWN_DWARF_MAX_MASS_SOLAR = 0.0764;
+  const m2Eff = m2 ?? star.dr4Mass2Solar ?? null;
+  const isMassBrownDwarf =
+    m2Eff !== null && m2Eff >= PLANET_MAX_MASS_SOLAR && m2Eff < BROWN_DWARF_MAX_MASS_SOLAR;
+  const isMassLowMassStar =
+    m2Eff !== null && m2Eff >= BROWN_DWARF_MAX_MASS_SOLAR && m2Eff < 0.5;
+
+  if (isMassBrownDwarf) {
+    vettingNotes.push(
+      `Companion mass M2 ~ ${(m2Eff * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup (${m2Eff.toFixed(4)} M_sun) lies in the substellar brown dwarf regime (13–80 M_Jup, above the 13 M_Jup planetary limit).`
+    );
+  } else if (isMassLowMassStar) {
+    vettingNotes.push(
+      `Companion mass M2 ~ ${(m2Eff * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup (${m2Eff.toFixed(4)} M_sun) exceeds the ~80 M_Jup hydrogen-burning limit: low-mass M-dwarf stellar binary, not a planet or brown dwarf.`
+    );
+  }
+
   let verdict: BinaryVettingMetrics['verdict'] = 'inconclusive';
   if (compactCandidate) {
     verdict = 'compact_binary_elevated';
-  } else if (isPhotometricEb) {
+  } else if (isPhotometricEb || isMassLowMassStar) {
     verdict = 'ordinary_binary_rejected';
-  } else if (bls.bestSnr >= BLS_DETECTION_SNR || (m2 !== null && m2 < 0.08)) {
+  } else if (
+    (bls.bestSnr >= BLS_DETECTION_SNR && (m2Eff === null || m2Eff < PLANET_MAX_MASS_SOLAR)) ||
+    (m2Eff !== null && m2Eff < PLANET_MAX_MASS_SOLAR)
+  ) {
     verdict = 'planet_consistent';
     if (vettingNotes.length === 0) {
-      vettingNotes.push('No secondary eclipse, odd/even mismatch, or oversized stellar radius detected.');
+      vettingNotes.push('No secondary eclipse, odd/even mismatch, or oversized stellar/brown-dwarf companion detected.');
     }
   }
 
@@ -1255,6 +1305,9 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   const isTransitPlanetHit =
     !isCompactHit &&
     !isEbHit &&
+    !isMassBrownDwarf &&
+    !isMassLowMassStar &&
+    (m2Eff === null || m2Eff < PLANET_MAX_MASS_SOLAR) &&
     params.channels.photometry &&
     (bls.bestSnr >= BLS_DETECTION_SNR || (Boolean(star.gaiaTransitHint) && bls.bestDepth > 0.0015)) &&
     transitRpEarth !== null &&
@@ -1265,18 +1318,32 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     star.dr4ExoplanetProba !== null &&
     star.dr4ExoplanetProba !== undefined &&
     star.dr4ExoplanetProba >= 0.45 &&
-    (m2 === null || m2 < 0.08);
+    (m2Eff === null || m2Eff < PLANET_MAX_MASS_SOLAR);
 
   const isNssPlanetHit =
     isDr4ExoplanetMassHit ||
     (params.channels.rvAndOrbits &&
       Boolean(star.nssOrbit?.periodDays) &&
-      m2 !== null &&
-      m2 > 0.0001 &&
-      m2 < 0.08);
+      m2Eff !== null &&
+      m2Eff > 0.0001 &&
+      m2Eff < PLANET_MAX_MASS_SOLAR);
+
+  const isBrownDwarfHit =
+    !isCompactHit &&
+    params.channels.rvAndOrbits &&
+    (isMassBrownDwarf ||
+      (star.dr4LowMassProba !== null &&
+        star.dr4LowMassProba !== undefined &&
+        star.dr4LowMassProba >= 0.5 &&
+        !isDr4ExoplanetMassHit &&
+        !isMassLowMassStar &&
+        (m2Eff === null || isMassBrownDwarf)));
 
   const isRvScatterHit =
     !isNssPlanetHit &&
+    !isBrownDwarfHit &&
+    !isMassLowMassStar &&
+    (m2Eff === null || m2Eff < PLANET_MAX_MASS_SOLAR) &&
     params.channels.rvAndOrbits &&
     star.rvAmplitudeRobustKmS !== null &&
     star.radialVelocityErrorKmS !== null &&
@@ -1300,10 +1367,11 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   if (isCompactHit) detectedCategories.push('compact_binary');
   if (isTransitPlanetHit) detectedCategories.push('transit_planet');
   if (isNssPlanetHit || isRvScatterHit) detectedCategories.push('rv_astrometric_planet');
+  if (isBrownDwarfHit) detectedCategories.push('brown_dwarf');
   if (isMultipleSystemHit) detectedCategories.push('multiple_system');
   if (isDustDipperHit) detectedCategories.push('dust_dipper');
   if (isSpectralHit) detectedCategories.push('spectral_anomaly');
-  if (isEbHit && detectedCategories.length === 0) detectedCategories.push('eclipsing_binary');
+  if ((isEbHit || isMassLowMassStar) && detectedCategories.length === 0) detectedCategories.push('eclipsing_binary');
 
   // 7. Physical Estimates & Highest-Priority Primary Classification
   let primaryClass: AnomalyClass = 'quiet_star';
@@ -1357,7 +1425,26 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
       star.dr4ExoplanetProba !== null && star.dr4ExoplanetProba !== undefined
         ? ` · DR4 HRD Pr ${(star.dr4ExoplanetProba * 100).toFixed(0)}%`
         : '';
-    summaryHypothesis = `Non-transiting ${method === 'astrometric_nss' ? 'astrometric' : 'radial-velocity'} substellar companion (${pText}${mText}${probText}).`;
+    summaryHypothesis = `Non-transiting ${method === 'astrometric_nss' ? 'astrometric' : 'radial-velocity'} planetary companion (${pText}${mText}${probText}).`;
+  } else if (isBrownDwarfHit) {
+    primaryClass = 'brown_dwarf';
+    orbitalPeriodDays = star.nssOrbit?.periodDays ?? bls.bestPeriod;
+    if (m2Eff !== null) {
+      const mEarth = m2Eff * SOLAR_MASS_IN_EARTH;
+      massRange = { min: Number((mEarth * 0.85).toFixed(0)), max: Number((mEarth * 1.35).toFixed(0)) };
+    }
+    method = nssMass.method !== 'none' ? nssMass.method : 'astrometric_nss';
+    const dr4Bonus =
+      star.dr4LowMassProba !== null && star.dr4LowMassProba !== undefined
+        ? star.dr4LowMassProba * 20
+        : 0;
+    dspScore = Math.min(94, 66 + Math.max(dr4Bonus, Math.min(22, (star.nssOrbit?.significance ?? 8) * 1.1)));
+    const pText = orbitalPeriodDays ? `P = ${orbitalPeriodDays.toFixed(1)} d, ` : '';
+    const mText =
+      m2Eff !== null
+        ? `M2 ~ ${(m2Eff * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup (${m2Eff.toFixed(4)} M_sun)`
+        : 'substellar companion';
+    summaryHypothesis = `Brown dwarf companion candidate (${pText}${mText}, 13–80 M_Jup deuterium-burning regime).`;
   } else if (isMultipleSystemHit) {
     primaryClass = 'multiple_system';
     orbitalPeriodDays = star.nssOrbit?.periodDays ?? bls.bestPeriod;
@@ -1375,23 +1462,28 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
     primaryClass = 'spectral_anomaly';
     method = 'spectral';
     dspScore = Math.min(92, spectral.spectralAnomalyScore);
+    const unexpectedAbs = spectral.absorptionAnomalies.filter(
+      (a) => !isExpectedPhotosphericAbsorption(a.wavelengthNm, star.teffK)
+    );
     const featureStr =
       spectral.emissionLinesDetected[0]?.likelySpecies ??
-      spectral.absorptionAnomalies[0]?.likelySpecies ??
-      'continuum excess';
+      unexpectedAbs[0]?.likelySpecies ??
+      'continuum / near-IR excess';
     summaryHypothesis = `Anomalous XP/RVS spectral feature (${spectral.maxDeviationSigma.toFixed(1)} sigma near ${featureStr}; IR excess ${spectral.infraredExcessIndex.toFixed(2)}).`;
   } else if (isRvScatterHit && star.rvAmplitudeRobustKmS !== null) {
     primaryClass = 'rv_astrometric_planet';
     method = 'rv_nss_orbit';
     dspScore = Math.min(82, 48 + star.rvAmplitudeRobustKmS * 1.4);
     summaryHypothesis = `Elevated Gaia radial-velocity variability (robust amplitude ${star.rvAmplitudeRobustKmS.toFixed(2)} km/s) suggesting an unseen orbiting companion.`;
-  } else if (isEbHit) {
+  } else if (isEbHit || isMassLowMassStar) {
     primaryClass = 'eclipsing_binary';
-    orbitalPeriodDays = bls.bestPeriod;
+    orbitalPeriodDays = star.nssOrbit?.periodDays ?? bls.bestPeriod;
     estRpEarth = transitRpEarth;
-    method = 'transit_bls';
+    method = isMassLowMassStar && nssMass.method !== 'none' ? nssMass.method : 'transit_bls';
     dspScore = 24;
-    summaryHypothesis = `Filtered ordinary eclipsing binary (P = ${bls.bestPeriod?.toFixed(3)} d, depth ${(bls.bestDepth * 100).toFixed(2)}%).`;
+    summaryHypothesis = isMassLowMassStar && m2Eff !== null
+      ? `Low-mass M-dwarf stellar binary (M2 ~ ${(m2Eff * SOLAR_MASS_IN_JUPITER).toFixed(1)} M_Jup / ${m2Eff.toFixed(3)} M_sun, above the 80 M_Jup brown-dwarf limit).`
+      : `Filtered ordinary eclipsing binary (P = ${bls.bestPeriod?.toFixed(3)} d, depth ${(bls.bestDepth * 100).toFixed(2)}%).`;
   } else {
     dspScore = Math.max(
       8,
@@ -1418,7 +1510,10 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
   let habitableZoneStatus: PhysicalEstimates['habitableZoneStatus'] = null;
   if (orbitalPeriodDays && orbitalPeriodDays > 0) {
     const pYr = orbitalPeriodDays / 365.25;
-    semiMajorAxisAu = Number(Math.cbrt(mStar * pYr * pYr).toFixed(4));
+    // Exact two-body Kepler's Third Law: a^3 = (M1 + M2) * P_yr^2
+    // Essential for compact binaries, stellar binaries, and massive brown dwarfs
+    const totalSystemMassSolar = mStar + (m2Eff !== null && m2Eff > 0 ? m2Eff : 0);
+    semiMajorAxisAu = Number(Math.cbrt(Math.max(0.05, totalSystemMassSolar) * pYr * pYr).toFixed(4));
     const rStarAu = rStar * 0.00465047;
     if (semiMajorAxisAu > rStarAu * 1.1) {
       equilibriumTempK = Math.round(teff * Math.sqrt(rStarAu / (2 * semiMajorAxisAu)) * Math.pow(0.7, 0.25));
@@ -1432,9 +1527,9 @@ export function runMultiModalDsp(star: GaiaStarRecord, params: DspParams): DspAn
       const sEarth = lumSolar / (semiMajorAxisAu * semiMajorAxisAu);
       if (Number.isFinite(sEarth) && sEarth > 0) {
         insolationEarth = sEarth >= 100 ? Math.round(sEarth) : Number(sEarth.toFixed(2));
-        // Conservative Kopparapu et al. habitable-zone insolation boundaries (~0.28 - 1.78 S_earth)
-        if (sEarth > 1.78) habitableZoneStatus = 'Hot Interior';
-        else if (sEarth >= 0.28) habitableZoneStatus = 'Habitable Zone';
+        // Conservative Kopparapu et al. (2013) Habitable Zone: 0.95*sqrt(L) to 1.67*sqrt(L) AU => S in [0.36, 1.11] S_earth
+        if (sEarth > 1.11) habitableZoneStatus = 'Hot Interior';
+        else if (sEarth >= 0.36) habitableZoneStatus = 'Habitable Zone';
         else habitableZoneStatus = 'Cold Exterior';
       }
     }

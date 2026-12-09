@@ -14,6 +14,7 @@ export type ScanStatus = 'idle' | 'running' | 'paused' | 'completed' | 'error';
 export type AnomalyClass =
   | 'transit_planet'
   | 'rv_astrometric_planet'
+  | 'brown_dwarf'
   | 'multiple_system'
   | 'dust_dipper'
   | 'spectral_anomaly'
@@ -220,6 +221,24 @@ export interface DspAnalysisResult {
   featureVector: number[]; // 24-dim normalized vector for MLP
 }
 
+export interface ExternalCatalogHit {
+  catalog: 'NASA Confirmed' | 'TESS TOI' | 'Kepler KOI' | 'SIMBAD';
+  identifier: string;
+  objectType: string;
+  category:
+    | 'planet_confirmed'
+    | 'planet_candidate'
+    | 'brown_dwarf'
+    | 'binary_multiple'
+    | 'compact_remnant'
+    | 'variable_star'
+    | 'spectral_peculiar'
+    | 'stellar';
+  disposition?: string | null;
+  details?: string | null;
+  separationArcsec?: number | null;
+}
+
 export interface NasaExoplanetMatch {
   matched: boolean;
   matchMethod: 'gaia_id' | 'cone_search' | 'none';
@@ -232,6 +251,7 @@ export interface NasaExoplanetMatch {
   planetMassEarth: number | null;
   equilibriumTempK: number | null;
   separationArcsec: number | null;
+  catalogHits?: ExternalCatalogHit[];
   checkedAt: string;
 }
 
@@ -278,6 +298,9 @@ export interface CandidateSummary {
   summaryHypothesis: string;
   nasaPlanetName: string | null;
   nasaDiscoveryMethod: string | null;
+  catalogHits?: ExternalCatalogHit[];
+  detectionCount?: number;
+  detectedJobIds?: string[];
   hasGeminiReview: boolean;
   userNotes: string;
   createdAt: string;
@@ -316,6 +339,8 @@ export interface ScanConfig {
   };
   autoGeminiTopScore: boolean;
   storeOnlyInteresting?: boolean;
+  continueFromLastCursor?: boolean;
+  startSourceId?: string;
 }
 
 export interface DatabaseDiskStats {
@@ -506,3 +531,39 @@ export interface BenchmarkRunRecord {
   recoveryRatePercent: number;
   results: BenchmarkTargetResult[];
 }
+
+export type StolasEngine = 'gemini' | 'local_ollama';
+
+export interface StolasMessage {
+  id: number;
+  threadId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  modelUsed: string | null;
+  createdAt: string;
+}
+
+export interface StolasThreadSummary {
+  id: string;
+  title: string;
+  candidateId: number | null;
+  sourceId: string | null;
+  engine: StolasEngine;
+  messageCount: number;
+  lastMessagePreview: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StolasThreadDetail extends StolasThreadSummary {
+  messages: StolasMessage[];
+}
+
+export interface LocalOllamaStatus {
+  reachable: boolean;
+  baseUrl: string;
+  models: string[];
+  recommendedModel: string | null;
+  error?: string | null;
+}
+

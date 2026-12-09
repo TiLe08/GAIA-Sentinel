@@ -44,6 +44,8 @@ const DEFAULT_CONFIG: ScanConfig = {
   },
   autoGeminiTopScore: false,
   storeOnlyInteresting: true,
+  continueFromLastCursor: true,
+  startSourceId: '',
 };
 
 function loadSavedScanConfig(): ScanConfig {
@@ -59,6 +61,8 @@ function loadSavedScanConfig(): ScanConfig {
         ...(parsed.channels ?? {}),
       },
       storeOnlyInteresting: parsed.storeOnlyInteresting !== false,
+      continueFromLastCursor: parsed.continueFromLastCursor !== false,
+      startSourceId: typeof parsed.startSourceId === 'string' ? parsed.startSourceId : '',
     };
   } catch {
     return DEFAULT_CONFIG;
@@ -92,6 +96,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [pruning, setPruning] = useState(false);
   const [pruneNotice, setPruneNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cohortCursor, setCohortCursor] = useState<{
+    lastSourceId: string;
+    totalJobs: number;
+    scannedStars: number;
+  }>({ lastSourceId: '0', totalJobs: 0, scannedStars: 0 });
 
   useEffect(() => {
     try {
@@ -100,6 +109,22 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       // ignore storage quota errors
     }
   }, [config]);
+
+  useEffect(() => {
+    if (config.cohort === 'custom_ids') return;
+    let cancelled = false;
+    void api
+      .getScanCursor(config.release, config.cohort)
+      .then((res) => {
+        if (!cancelled) setCohortCursor(res);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config.release, config.cohort, jobs]);
 
   const handlePruneStorage = async () => {
     setPruning(true);
@@ -134,10 +159,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const handleLaunchNewJob = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    const cleanedStartId = (config.startSourceId ?? '').trim().replace(/^Gaia\s+DR[234]\s+/i, '');
+    if (cleanedStartId && !/^\d{1,20}$/.test(cleanedStartId)) {
+      setErrorMsg('Starting Gaia source_id must be a numeric ID (up to 20 digits) or left blank.');
+      return;
+    }
     setSubmitting(true);
     try {
       const payload: Partial<ScanConfig> = {
         ...config,
+        startSourceId: cleanedStartId,
         customSourceIds:
           config.cohort === 'custom_ids'
             ? customIdsText
@@ -195,12 +226,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               Batch Scan Configuration
             </h2>
             <span className="font-mono text-xs text-emerald-400">
-              {stats?.archiveTransport?.dataLinkBypassed ? 'CDN77 Bulk Edge' : 'Multi-Mirror TAP'}
+              {stats?.archiveTransport?.esaTapBypassed || stats?.archiveTransport?.dataLinkBypassed
+                ? 'Mirror Pinned'
+                : 'Multi-Mirror TAP'}
             </span>
           </div>
           <p className="mt-1 font-mono text-[10px] text-slate-500">
-            {stats?.archiveTransport?.dataLinkBypassed
-              ? `ESA DataLink bypassed · DR4/DR3 light curves streaming via cdn.gea.esac.esa.int (${stats.archiveTransport.mirrors.cdnBulkHits} hydrated · ARI DR4 ${stats.archiveTransport.mirrors.ariDr4TapHits})`
+            {stats?.archiveTransport?.esaTapBypassed || stats?.archiveTransport?.dataLinkBypassed
+              ? `ESA bypassed (pinned ${Math.max(
+                  Math.ceil((stats?.archiveTransport?.esaTapBypassRemainingSec ?? 0) / 60),
+                  Math.ceil((stats?.archiveTransport?.dataLinkBypassRemainingSec ?? 0) / 60)
+                )}m) · ARI DR4 (${stats?.archiveTransport?.mirrors.ariDr4TapHits ?? 0}) · CDN77 (${stats?.archiveTransport?.mirrors.cdnBulkHits ?? 0})`
               : `Auto-failover: ARI Heidelberg DR4 (${stats?.archiveTransport?.mirrors.ariDr4TapHits ?? 0}) · ESA TAP · NASA IRSA · ESA CDN77`}
           </p>
         </div>
@@ -342,6 +378,76 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               />
             </div>
           </div>
+
+          {config.cohort !== 'custom_ids' && (
+            <div className="space-y-2 border border-[#1C2633] bg-[#070B10] p-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-300">Catalogue Cursor Position</span>
+                <span className="font-mono text-[10px] tabular-nums text-slate-500">
+                  {cohortCursor.totalJobs > 0
+                    ? `${cohortCursor.scannedStars.toLocaleString()} scanned (${cohortCursor.totalJobs} job${cohortCursor.totalJobs === 1 ? '' : 's'})`
+                    : 'Fresh cohort'}
+                </span>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={config.continueFromLastCursor !== false}
+                  onChange={(e) => setConfig({ ...config, continueFromLastCursor: e.target.checked })}
+                  className="mt-0.5 accent-emerald-500"
+                />
+                <span>
+                  Skip previously scanned stars{' '}
+                  <span className="text-slate-500">
+                    ({cohortCursor.lastSourceId !== '0'
+                      ? `resume after ${cohortCursor.lastSourceId}`
+                      : 'auto-advance across jobs'})
+                  </span>
+                </span>
+              </label>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="font-mono text-[11px] text-slate-400">
+                    Manual Starting source_id (optional)
+                  </label>
+                  <div className="flex items-center gap-2 font-mono text-[10px]">
+                    {cohortCursor.lastSourceId !== '0' && (
+                      <button
+                        type="button"
+                        onClick={() => setConfig({ ...config, startSourceId: cohortCursor.lastSourceId })}
+                        className="text-emerald-400 hover:underline"
+                      >
+                        Use Latest
+                      </button>
+                    )}
+                    {config.startSourceId && (
+                      <button
+                        type="button"
+                        onClick={() => setConfig({ ...config, startSourceId: '' })}
+                        className="text-slate-400 hover:text-slate-200 hover:underline"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={config.startSourceId ?? ''}
+                  onChange={(e) => setConfig({ ...config, startSourceId: e.target.value })}
+                  placeholder={
+                    config.continueFromLastCursor !== false && cohortCursor.lastSourceId !== '0'
+                      ? `Auto: > ${cohortCursor.lastSourceId}`
+                      : '0 (start from beginning of catalogue)'
+                  }
+                  className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
 
           {/* Multi-Modal Channel Matrix */}
           <div className="border-t border-[#1C2633] pt-3">

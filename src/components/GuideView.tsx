@@ -12,7 +12,12 @@ import {
   Check,
   Copy,
   ShieldCheck,
+  Cpu,
+  Download,
+  ExternalLink,
 } from 'lucide-react';
+import { api } from '../lib/api.ts';
+import type { LocalOllamaStatus } from '../shared/types.ts';
 
 interface GuideViewProps {
   geminiConfigured: boolean;
@@ -22,6 +27,24 @@ interface GuideViewProps {
   onNavigateCalibration: () => void;
 }
 
+const LOCAL_QWEN_PRESETS = [
+  {
+    tag: 'qwen2.5:3b-instruct-q4_K_M',
+    label: 'Qwen 2.5 3B Instruct (Q4 · ~2.0 GB)',
+    note: 'Ultra-lightweight; fits easily on any laptop, higher risk of astrophysics oversimplification.',
+  },
+  {
+    tag: 'qwen2.5:7b-instruct-q4_K_M',
+    label: 'Qwen 2.5 7B Instruct (Q4 · ~4.7 GB)',
+    note: 'Fits cleanly in 6–8 GB RTX 3060/3070 VRAM (Acer Nitro AN517-41). Fast local testing.',
+  },
+  {
+    tag: 'qwen2.5:14b-instruct-q4_K_M',
+    label: 'Qwen 2.5 14B Instruct (Q4 · ~9.0 GB)',
+    note: 'Stronger reasoning; splits across VRAM + system RAM on 6–8 GB GPUs (slower, ~5–12 tok/s).',
+  },
+];
+
 export const GuideView: React.FC<GuideViewProps> = ({
   geminiConfigured,
   databasePath,
@@ -30,6 +53,13 @@ export const GuideView: React.FC<GuideViewProps> = ({
   onNavigateCalibration,
 }) => {
   const [copiedEnv, setCopiedEnv] = useState(false);
+  const [ollamaStatus, setOllamaStatus] = useState<LocalOllamaStatus | null>(null);
+  const [checkingOllama, setCheckingOllama] = useState(false);
+  const [selectedQwenTag, setSelectedQwenTag] = useState(LOCAL_QWEN_PRESETS[1].tag);
+  const [pulling, setPulling] = useState(false);
+  const [pullStatus, setPullStatus] = useState<string | null>(null);
+  const [pullPercent, setPullPercent] = useState<number | null>(null);
+  const [pullError, setPullError] = useState<string | null>(null);
 
   const handleCopyEnvTemplate = async () => {
     try {
@@ -38,6 +68,42 @@ export const GuideView: React.FC<GuideViewProps> = ({
       setTimeout(() => setCopiedEnv(false), 3000);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleCheckOllama = async () => {
+    setCheckingOllama(true);
+    setPullError(null);
+    try {
+      const st = await api.getStolasLocalStatus();
+      setOllamaStatus(st);
+    } catch (err) {
+      setPullError(err instanceof Error ? err.message : 'Unable to probe local Ollama.');
+    } finally {
+      setCheckingOllama(false);
+    }
+  };
+
+  const handleManualPullQwen = async () => {
+    setPulling(true);
+    setPullError(null);
+    setPullStatus(`Requesting ${selectedQwenTag} from local Ollama daemon...`);
+    setPullPercent(null);
+    try {
+      await api.pullLocalOllamaModel(selectedQwenTag, (ev) => {
+        setPullStatus(ev.status);
+        if (ev.total && ev.total > 0 && ev.completed !== undefined) {
+          setPullPercent(Math.min(100, Math.round((ev.completed / ev.total) * 100)));
+        }
+      });
+      setPullStatus(`Installed ${selectedQwenTag} locally. You can now select Local Ollama in the STOLAS tab.`);
+      setPullPercent(100);
+      await handleCheckOllama();
+    } catch (err) {
+      setPullError(err instanceof Error ? err.message : 'Manual model download failed');
+      setPullStatus(null);
+    } finally {
+      setPulling(false);
     }
   };
 
@@ -96,9 +162,9 @@ export const GuideView: React.FC<GuideViewProps> = ({
         <p className="mt-3 text-xs leading-relaxed text-slate-300">
           All core scanning, Gaia DR4/DR3 queries, DSP transit/orbit detection, 3D orbital simulations, and WebGPU
           neural-net training work <strong>100% free with no API key required</strong>. A Gemini API key is only needed
-          if you click <strong>Analyze with Gemini</strong> in the Inspector to generate written astrophysical dossiers.
-          For security, API keys are read exclusively by the local Node.js server from environment secrets—never stored
-          in browser local storage.
+          if you click <strong>Ask STOLAS for Prognosis</strong> or open a conversation in the <strong>STOLAS</strong>{' '}
+          tab using Gemini. For security, API keys are read exclusively by the local Node.js server from environment
+          secrets—never stored in browser local storage.
         </p>
 
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -163,6 +229,136 @@ export const GuideView: React.FC<GuideViewProps> = ({
               <div className="mt-1">
                 Default Archive: <span className="text-emerald-400">ESA Gaia DR4 (5.5-year baseline, Live)</span>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Strictly Manual / Opt-In Local Qwen (Ollama) Setup — Zero Auto-Downloads */}
+      <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1C2633] pb-3">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-cyan-400" />
+            <h3 className="font-display text-base font-semibold text-slate-100">
+              Optional Local STOLAS Backend (Manual Qwen / Ollama Install)
+            </h3>
+          </div>
+          <span className="font-mono text-[11px] text-emerald-400">
+            Zero automatic downloads · 100% opt-in
+          </span>
+        </div>
+
+        <p className="mt-3 text-xs leading-relaxed text-slate-300">
+          Gaia Sentinel <strong>never</strong> downloads multi-GB model weights or installs background LLM daemons
+          automatically. STOLAS defaults to Gemini for higher scientific reliability. If you are running Gaia Sentinel
+          locally on your PC and explicitly want to experiment with a local Qwen model offline, use the manual controls
+          below.
+        </p>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {/* Step 1: Install & Detect Local Ollama */}
+          <div className="border border-[#1C2633] bg-[#070B10] p-4">
+            <p className="font-mono text-xs font-semibold text-slate-200">
+              STEP 1 · INSTALL &amp; DETECT OLLAMA (LOCALHOST ONLY)
+            </p>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Ollama handles GPU offloading (CUDA/ROCm) and automatic RAM/SSD streaming when VRAM is tight. Install it
+              manually on your machine, then probe <code className="font-mono text-slate-200">127.0.0.1:11434</code>:
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <a
+                href="https://ollama.com/download"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-500/60"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-cyan-400" />
+                <span>Download Ollama Installer</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleCheckOllama()}
+                disabled={checkingOllama}
+                className="inline-flex items-center gap-1.5 border border-emerald-500/50 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingOllama ? 'animate-spin' : ''}`} />
+                <span>{checkingOllama ? 'Checking...' : 'Check Local Ollama Status'}</span>
+              </button>
+            </div>
+
+            {ollamaStatus && (
+              <div className="mt-3 border border-[#1C2633] bg-[#05070A] p-2.5 font-mono text-[11px]">
+                <div className={ollamaStatus.reachable ? 'text-emerald-400' : 'text-amber-400'}>
+                  {ollamaStatus.reachable
+                    ? `Connected to ${ollamaStatus.baseUrl} (${ollamaStatus.models.length} local model${ollamaStatus.models.length === 1 ? '' : 's'} installed)`
+                    : ollamaStatus.error ?? 'Local Ollama daemon not reachable'}
+                </div>
+                {ollamaStatus.models.length > 0 && (
+                  <div className="mt-1.5 text-slate-400">
+                    Installed: <span className="text-slate-200">{ollamaStatus.models.join(', ')}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Step 2: Explicit Manual Qwen Model Download */}
+          <div className="border border-[#1C2633] bg-[#070B10] p-4">
+            <p className="font-mono text-xs font-semibold text-slate-200">
+              STEP 2 · MANUALLY DOWNLOAD A QWEN MODEL (ONLY ON CLICK)
+            </p>
+            <div className="mt-2.5 space-y-2">
+              <select
+                value={selectedQwenTag}
+                onChange={(e) => setSelectedQwenTag(e.target.value)}
+                disabled={pulling}
+                className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+              >
+                {LOCAL_QWEN_PRESETS.map((p) => (
+                  <option key={p.tag} value={p.tag}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-400">
+                {LOCAL_QWEN_PRESETS.find((p) => p.tag === selectedQwenTag)?.note}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void handleManualPullQwen()}
+                  disabled={pulling}
+                  className="inline-flex items-center gap-1.5 bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{pulling ? 'Downloading via Local Ollama...' : 'Download & Install Selected Qwen'}</span>
+                </button>
+              </div>
+
+              {pullStatus && (
+                <div className="mt-2 border border-cyan-500/40 bg-[#05070A] p-2.5 font-mono text-[11px] text-cyan-300">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate">{pullStatus}</span>
+                    {pullPercent !== null && <span className="tabular-nums">{pullPercent}%</span>}
+                  </div>
+                  {pullPercent !== null && (
+                    <div className="mt-1.5 h-1.5 w-full bg-[#141D28]">
+                      <div className="h-full bg-cyan-500 transition-all" style={{ width: `${pullPercent}%` }} />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {pullError && (
+                <div className="mt-2 border border-rose-500/40 bg-rose-950/30 p-2.5 text-[11px] text-rose-300">
+                  {pullError}
+                </div>
+              )}
+
+              <p className="pt-1 font-mono text-[10px] text-slate-500">
+                Terminal equivalent: <span className="text-slate-300">ollama pull {selectedQwenTag}</span>
+              </p>
             </div>
           </div>
         </div>
@@ -298,28 +494,28 @@ export const GuideView: React.FC<GuideViewProps> = ({
               <div className="border border-[#1C2633] bg-[#070B10] p-2.5">
                 <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
                   <FileText className="h-3.5 w-3.5" />
-                  <span>PDF Dossier</span>
+                  <span>Target Dossier PDF</span>
                 </div>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  Full A4 report with 3D render, light curve, parameters, vetting, companions &amp; Gemini review.
+                  Publication-style A4 follow-up brief with ICRS/Galactic astrometry, upcoming BJD/UTC ephemeris windows, RV/AO feasibility, plots, and reproducible ADQL.
                 </p>
               </div>
               <div className="border border-[#1C2633] bg-[#070B10] p-2.5">
                 <div className="flex items-center gap-1.5 font-semibold text-amber-400">
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>Twitter JPEG</span>
+                  <span>Publication Figure PNG</span>
                 </div>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  1200×675 widescreen discovery card pairing the 3D render, light curve &amp; headline KPIs.
+                  1800×1120 white-ground journal figure sheet pairing phase-folded telemetry, periodogram/spectrum, 3D geometry &amp; follow-up table.
                 </p>
               </div>
               <div className="border border-[#1C2633] bg-[#070B10] p-2.5">
-                <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
-                  <Orbit className="h-3.5 w-3.5" />
-                  <span>System GIF</span>
+                <div className="flex items-center gap-1.5 font-semibold text-cyan-400">
+                  <Database className="h-3.5 w-3.5" />
+                  <span>VOTable &amp; Astropy ECSV</span>
                 </div>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  32-frame animated orbital loop captured deterministically from your current 3D camera angle.
+                  IVOA VOTable 1.4 (.vot) for TOPCAT/Aladin and Astropy ECSV 1.0 with full YAML metadata plus raw epoch photometry or spectra.
                 </p>
               </div>
             </div>

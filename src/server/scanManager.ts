@@ -23,7 +23,9 @@ import {
   fetchGaiaBatchMetadata,
   fetchLiveEclipsingBinarySample,
   fetchStarsBySourceIds,
+  getActiveTapMirrorLabel,
   getLastTapError,
+  isDataLinkCircuitOpen,
   prefetchDataLinkBatch,
   runGaiaTapQuery,
 } from './gaiaClient.ts';
@@ -186,9 +188,10 @@ class ScanOrchestrator extends EventEmitter {
     const mlScore = predictWithActiveModel(dsp.featureVector);
 
     let noveltyStatus: CandidateSummary['noveltyStatus'] = 'novel';
+    const hasCatalogBinary = (nasaMatch.catalogHits ?? []).some((h) => h.category === 'binary_multiple');
     if (nasaMatch.matched) {
       noveltyStatus = 'known_planet';
-    } else if (dsp.primaryClass === 'eclipsing_binary') {
+    } else if (dsp.primaryClass === 'eclipsing_binary' || hasCatalogBinary) {
       noveltyStatus = 'known_binary';
     }
 
@@ -271,11 +274,12 @@ class ScanOrchestrator extends EventEmitter {
         const effectiveBatchSize = Math.min(job.config.batchSize, remaining);
         const batchNumber = job.batchIndex + 1;
 
+        const activeMirror = getActiveTapMirrorLabel(job.config.release);
         this.emitEvent({
           type: 'batch_start',
           jobId,
           timestamp: new Date().toISOString(),
-          message: `Querying ESA ${job.config.release.toUpperCase()} TAP for batch #${batchNumber} (${effectiveBatchSize} stars after cursor ${job.lastSourceId})...`,
+          message: `Querying ${activeMirror} for batch #${batchNumber} (${effectiveBatchSize} stars after cursor ${job.lastSourceId})...`,
           batchIndex: batchNumber,
           processedCount: job.processedCount,
           anomaliesFound: job.anomaliesFound,
@@ -397,8 +401,8 @@ class ScanOrchestrator extends EventEmitter {
             });
           }
 
-          // Polite inter-star delay to respect ESA DataLink rate limits
-          await new Promise((r) => setTimeout(r, 180));
+          // Fast pacing when ESA DataLink is bypassed via CDN77 edge; polite delay when hitting live DataLink
+          await new Promise((r) => setTimeout(r, isDataLinkCircuitOpen() ? 15 : 180));
         }
 
         job.batchIndex = batchNumber;

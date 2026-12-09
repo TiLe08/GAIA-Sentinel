@@ -18,6 +18,10 @@ import type {
   NasaExoplanetMatch,
   ScanConfig,
   ScanJobRecord,
+  StolasEngine,
+  StolasMessage,
+  StolasThreadDetail,
+  StolasThreadSummary,
   TriageStatus,
 } from '../shared/types.ts';
 import { computeDiscoveryConfidence, deriveSpectralType, PC_TO_LY } from '../shared/astro.ts';
@@ -152,6 +156,29 @@ db.exec(`
     recovery_rate_percent REAL NOT NULL,
     results_json TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS stolas_threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    candidate_id INTEGER,
+    source_id TEXT,
+    engine TEXT NOT NULL DEFAULT 'gemini',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS stolas_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    model_used TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (thread_id) REFERENCES stolas_threads(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_stolas_messages_thread ON stolas_messages(thread_id, id ASC);
+  CREATE INDEX IF NOT EXISTS idx_stolas_threads_updated ON stolas_threads(updated_at DESC);
 `);
 
 // Idempotent schema migration for pre-existing local SQLite databases
@@ -159,6 +186,8 @@ const migrationColumns = [
   `ALTER TABLE candidates ADD COLUMN detected_categories_json TEXT NOT NULL DEFAULT '[]'`,
   `ALTER TABLE candidates ADD COLUMN multiplicity_order INTEGER NOT NULL DEFAULT 1`,
   `ALTER TABLE candidates ADD COLUMN multiplicity_label TEXT NOT NULL DEFAULT 'Single'`,
+  `ALTER TABLE candidates ADD COLUMN detection_count INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE candidates ADD COLUMN detected_job_ids_json TEXT NOT NULL DEFAULT '[]'`,
 ];
 for (const sql of migrationColumns) {
   try {
@@ -169,26 +198,136 @@ for (const sql of migrationColumns) {
 }
 try {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_candidates_multiplicity ON candidates(multiplicity_order DESC)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_candidates_source_id ON candidates(source_id)`);
 } catch {
   // Ignore if index already exists
 }
 
-// One-time idempotent cleanup of legacy duplicate benchmark candidate rows (job_id LIKE 'bench-%')
+// One-time idempotent deduplication of candidates by source_id across all jobs
+// Keeps the richest canonical row, preserves watchlist/notes/Gemini dossier, and tracks detection_count & job IDs
 try {
+  const dupGroups = db
+    .prepare(`SELECT source_id FROM candidates GROUP BY source_id HAVING COUNT(*) > 1`)
+    .all() as Array<{ source_id: string }>;
+
+  for (const grp of dupGroups) {
+    const rows = db
+      .prepare(`SELECT * FROM candidates WHERE source_id = ? ORDER BY updated_at DESC, id DESC`)
+      .all(grp.source_id) as Record<string, unknown>[];
+    if (rows.length <= 1) continue;
+
+    // Pick canonical row: prefer watchlist, then has gemini_json, then highest combined_score, then newest
+    const ranked = [...rows].sort((a, b) => {
+      const aWatch = a.triage_status === 'watchlist' ? 1 : 0;
+      const bWatch = b.triage_status === 'watchlist' ? 1 : 0;
+      if (aWatch !== bWatch) return bWatch - aWatch;
+      const aGem = a.gemini_json ? 1 : 0;
+      const bGem = b.gemini_json ? 1 : 0;
+      if (aGem !== bGem) return bGem - aGem;
+      return Number(b.combined_score ?? 0) - Number(a.combined_score ?? 0);
+    });
+    const keeper = ranked[0];
+    const jobIdSet = new Set<string>();
+    let bestTriage = String(keeper.triage_status ?? 'unreviewed');
+    let mergedNotes = String(keeper.user_notes ?? '').trim();
+    let bestGemini = keeper.gemini_json ? String(keeper.gemini_json) : null;
+    let totalDetections = 0;
+
+    for (const r of rows) {
+      if (r.job_id) jobIdSet.add(String(r.job_id));
+      try {
+        const parsedIds = JSON.parse(String(r.detected_job_ids_json ?? '[]'));
+        if (Array.isArray(parsedIds)) {
+          for (const jid of parsedIds) {
+            if (typeof jid === 'string' && jid.trim()) jobIdSet.add(jid.trim());
+          }
+        }
+      } catch {
+        // ignore
+      }
+      totalDetections += Math.max(1, Number(r.detection_count ?? 1));
+      if (bestTriage === 'unreviewed' && String(r.triage_status) !== 'unreviewed') {
+        bestTriage = String(r.triage_status);
+      }
+      const note = String(r.user_notes ?? '').trim();
+      if (note && !mergedNotes.includes(note)) {
+        mergedNotes = mergedNotes ? `${mergedNotes}\n${note}` : note;
+      }
+      if (!bestGemini && r.gemini_json) {
+        bestGemini = String(r.gemini_json);
+      }
+    }
+
+    const jobIds = Array.from(jobIdSet);
+    const finalCount = Math.max(jobIds.length, totalDetections, rows.length);
+    const deleteIds = rows.filter((r) => Number(r.id) !== Number(keeper.id)).map((r) => Number(r.id));
+    for (const did of deleteIds) {
+      db.prepare(`DELETE FROM candidates WHERE id = ?`).run(did);
+    }
+    db.prepare(
+      `UPDATE candidates SET triage_status = ?, user_notes = ?, gemini_json = ?, detection_count = ?, detected_job_ids_json = ? WHERE id = ?`
+    ).run(bestTriage, mergedNotes, bestGemini, finalCount, JSON.stringify(jobIds), Number(keeper.id));
+  }
+
+  // Ensure single rows have their own job_id in detected_job_ids_json
   db.exec(`
-    DELETE FROM candidates
-    WHERE (job_id LIKE 'bench-%' OR job_id = 'benchmark-calibration')
-      AND id NOT IN (
-        SELECT MAX(id) FROM candidates
-        WHERE job_id LIKE 'bench-%' OR job_id = 'benchmark-calibration'
-        GROUP BY source_id
-      );
     UPDATE candidates
-    SET job_id = 'benchmark-calibration'
-    WHERE job_id LIKE 'bench-%';
+    SET detected_job_ids_json = json_array(job_id)
+    WHERE detected_job_ids_json = '[]' OR detected_job_ids_json IS NULL;
   `);
 } catch {
-  // Ignore cleanup errors on locked or fresh DB
+  // Ignore deduplication errors on locked or fresh DB
+}
+
+// One-time idempotent reclassification of legacy candidates flagged as planets above the IAU 13 M_Jup (0.0124 M_sun) limit
+try {
+  const misclassified = db
+    .prepare(
+      `SELECT id, primary_class, detected_categories_json, multiplicity_order, companion_min_mass_solar, orbital_period_days
+       FROM candidates
+       WHERE primary_class = 'rv_astrometric_planet'
+         AND companion_min_mass_solar IS NOT NULL
+         AND companion_min_mass_solar >= 0.0124`
+    )
+    .all() as Array<{
+    id: number;
+    primary_class: string;
+    detected_categories_json: string;
+    multiplicity_order: number;
+    companion_min_mass_solar: number;
+    orbital_period_days: number | null;
+  }>;
+
+  for (const row of misclassified) {
+    const m2 = Number(row.companion_min_mass_solar);
+    const mJup = m2 * 1047.56;
+    const pText = row.orbital_period_days ? `P = ${Number(row.orbital_period_days).toFixed(1)} d, ` : '';
+    let cats: string[] = [];
+    try {
+      const parsed = JSON.parse(row.detected_categories_json || '[]');
+      if (Array.isArray(parsed)) cats = parsed.map(String);
+    } catch {
+      cats = [];
+    }
+    cats = cats.filter((c) => c !== 'rv_astrometric_planet');
+
+    if (m2 < 0.0764) {
+      if (!cats.includes('brown_dwarf')) cats.unshift('brown_dwarf');
+      const summary = `Brown dwarf companion candidate (${pText}M2 ~ ${mJup.toFixed(1)} M_Jup / ${m2.toFixed(4)} M_sun, 13–80 M_Jup deuterium-burning regime).`;
+      db.prepare(
+        `UPDATE candidates SET primary_class = 'brown_dwarf', detected_categories_json = ?, summary_hypothesis = ? WHERE id = ?`
+      ).run(JSON.stringify(cats), summary, row.id);
+    } else {
+      const nextClass = Number(row.multiplicity_order ?? 1) >= 3 ? 'multiple_system' : 'eclipsing_binary';
+      if (!cats.includes(nextClass)) cats.unshift(nextClass);
+      const summary = `Low-mass M-dwarf stellar binary (${pText}M2 ~ ${mJup.toFixed(1)} M_Jup / ${m2.toFixed(3)} M_sun, above the 80 M_Jup brown-dwarf limit).`;
+      db.prepare(
+        `UPDATE candidates SET primary_class = ?, detected_categories_json = ?, summary_hypothesis = ? WHERE id = ?`
+      ).run(nextClass, JSON.stringify(cats), summary, row.id);
+    }
+  }
+} catch {
+  // Ignore migration errors on locked or fresh DB
 }
 
 export function getDatabaseFilePath(): string {
@@ -256,9 +395,46 @@ function mapJobRow(row: Record<string, unknown>): ScanJobRecord {
   };
 }
 
-export function createScanJob(id: string, config: ScanConfig): ScanJobRecord {
+export function getLatestCursorForCohort(
+  release: string,
+  cohort: string
+): { lastSourceId: string; totalJobs: number; scannedStars: number } {
+  const rows = db
+    .prepare(`SELECT config_json, last_source_id, processed_count FROM scan_jobs`)
+    .all() as Array<{ config_json: string; last_source_id: string; processed_count: number }>;
+
+  let maxId = 0n;
+  let totalJobs = 0;
+  let scannedStars = 0;
+
+  for (const row of rows) {
+    try {
+      const cfg = JSON.parse(row.config_json) as Partial<ScanConfig>;
+      if (cfg.release === release && cfg.cohort === cohort) {
+        totalJobs++;
+        scannedStars += Number(row.processed_count ?? 0);
+        const sid = String(row.last_source_id ?? '0').trim();
+        if (/^\d{1,20}$/.test(sid)) {
+          const val = BigInt(sid);
+          if (val > maxId) maxId = val;
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return {
+    lastSourceId: maxId.toString(),
+    totalJobs,
+    scannedStars,
+  };
+}
+
+export function createScanJob(id: string, config: ScanConfig, initialSourceId = '0'): ScanJobRecord {
   const now = new Date().toISOString();
-  insertJobStmt.run(id, JSON.stringify(config), 'idle', '0', 0, 0, 0, 0, 0, null, now, now);
+  const safeCursor = /^\d{1,20}$/.test(initialSourceId.trim()) ? initialSourceId.trim() : '0';
+  insertJobStmt.run(id, JSON.stringify(config), 'idle', safeCursor, 0, 0, 0, 0, 0, null, now, now);
   return getScanJob(id)!;
 }
 
@@ -383,7 +559,7 @@ export function getCachedNasaMatch(sourceId: string): NasaExoplanetMatch | null 
 
 // --- Candidates ---
 
-const upsertCandidateStmt = db.prepare(`
+const insertCandidateStmt = db.prepare(`
   INSERT INTO candidates (
     source_id, job_id, release, primary_class, detected_categories_json,
     multiplicity_order, multiplicity_label, novelty_status, triage_status,
@@ -391,7 +567,8 @@ const upsertCandidateStmt = db.prepare(`
     transit_depth_ppm, planet_radius_earth, companion_min_mass_solar,
     phot_g_mean_mag, teff_k, distance_pc, ra, dec, summary_hypothesis,
     nasa_planet_name, nasa_discovery_method, dsp_json, nasa_json,
-    gemini_json, user_notes, created_at, updated_at
+    gemini_json, user_notes, detection_count, detected_job_ids_json,
+    created_at, updated_at
   ) VALUES (
     ?, ?, ?, ?, ?,
     ?, ?, ?, ?,
@@ -399,31 +576,47 @@ const upsertCandidateStmt = db.prepare(`
     ?, ?, ?,
     ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?,
-    ?, ?, ?, ?
+    ?, ?, ?, ?,
+    ?, ?
   )
-  ON CONFLICT(source_id, job_id) DO UPDATE SET
-    primary_class = excluded.primary_class,
-    detected_categories_json = excluded.detected_categories_json,
-    multiplicity_order = excluded.multiplicity_order,
-    multiplicity_label = excluded.multiplicity_label,
-    novelty_status = excluded.novelty_status,
-    dsp_score = excluded.dsp_score,
-    ml_score = excluded.ml_score,
-    combined_score = excluded.combined_score,
-    bls_snr = excluded.bls_snr,
-    orbital_period_days = excluded.orbital_period_days,
-    transit_depth_ppm = excluded.transit_depth_ppm,
-    planet_radius_earth = excluded.planet_radius_earth,
-    companion_min_mass_solar = excluded.companion_min_mass_solar,
-    summary_hypothesis = excluded.summary_hypothesis,
-    nasa_planet_name = excluded.nasa_planet_name,
-    nasa_discovery_method = excluded.nasa_discovery_method,
-    dsp_json = excluded.dsp_json,
-    nasa_json = excluded.nasa_json,
-    updated_at = excluded.updated_at
 `);
 
-const getCandidateBySourceJobStmt = db.prepare(`SELECT id FROM candidates WHERE source_id = ? AND job_id = ?`);
+const updateCanonicalCandidateStmt = db.prepare(`
+  UPDATE candidates SET
+    job_id = ?,
+    release = ?,
+    primary_class = ?,
+    detected_categories_json = ?,
+    multiplicity_order = ?,
+    multiplicity_label = ?,
+    novelty_status = ?,
+    dsp_score = ?,
+    ml_score = ?,
+    combined_score = ?,
+    bls_snr = ?,
+    orbital_period_days = ?,
+    transit_depth_ppm = ?,
+    planet_radius_earth = ?,
+    companion_min_mass_solar = ?,
+    phot_g_mean_mag = ?,
+    teff_k = ?,
+    distance_pc = ?,
+    ra = ?,
+    dec = ?,
+    summary_hypothesis = ?,
+    nasa_planet_name = ?,
+    nasa_discovery_method = ?,
+    dsp_json = ?,
+    nasa_json = ?,
+    detection_count = ?,
+    detected_job_ids_json = ?,
+    updated_at = ?
+  WHERE id = ?
+`);
+
+const getCandidateBySourceIdStmt = db.prepare(
+  `SELECT id, job_id, detection_count, detected_job_ids_json FROM candidates WHERE source_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1`
+);
 const getCandidateByIdStmt = db.prepare(`SELECT * FROM candidates WHERE id = ?`);
 
 function parseDetectedCategories(raw: unknown, fallbackPrimary: AnomalyClass): AnomalyClass[] {
@@ -471,6 +664,32 @@ function mapCandidateSummary(
     binaryVetting = null;
   }
 
+  let catalogHits: NasaExoplanetMatch['catalogHits'] = [];
+  try {
+    if (row.nasa_json) {
+      const parsedNasa = JSON.parse(String(row.nasa_json)) as Partial<NasaExoplanetMatch>;
+      if (Array.isArray(parsedNasa.catalogHits)) {
+        catalogHits = parsedNasa.catalogHits;
+      }
+    }
+  } catch {
+    catalogHits = [];
+  }
+
+  let detectedJobIds: string[] = [];
+  try {
+    const parsedIds = JSON.parse(String(row.detected_job_ids_json ?? '[]'));
+    if (Array.isArray(parsedIds)) {
+      detectedJobIds = parsedIds.map(String).filter(Boolean);
+    }
+  } catch {
+    detectedJobIds = row.job_id ? [String(row.job_id)] : [];
+  }
+  if (detectedJobIds.length === 0 && row.job_id) {
+    detectedJobIds = [String(row.job_id)];
+  }
+  const detectionCount = Math.max(1, Number(row.detection_count ?? detectedJobIds.length));
+
   const conf = computeDiscoveryConfidence({
     primaryClass,
     noveltyStatus,
@@ -500,7 +719,11 @@ function mapCandidateSummary(
     confidencePercent: conf.confidencePercent,
     confidenceTier: conf.confidenceTier,
     confidenceBasis: conf.confidenceBasis,
-    spectralType: deriveSpectralType(teffK, optionalStar?.logg ?? null),
+    spectralType: deriveSpectralType(
+      teffK,
+      optionalStar?.logg ?? (row.star_logg !== null && row.star_logg !== undefined ? Number(row.star_logg) : null),
+      optionalStar?.bpRp ?? (row.star_bp_rp !== null && row.star_bp_rp !== undefined ? Number(row.star_bp_rp) : null)
+    ),
     blsSnr,
     orbitalPeriodDays: row.orbital_period_days !== null && row.orbital_period_days !== undefined ? Number(row.orbital_period_days) : null,
     transitDepthPpm: row.transit_depth_ppm !== null && row.transit_depth_ppm !== undefined ? Number(row.transit_depth_ppm) : null,
@@ -518,6 +741,9 @@ function mapCandidateSummary(
     summaryHypothesis: String(row.summary_hypothesis),
     nasaPlanetName: row.nasa_planet_name ? String(row.nasa_planet_name) : null,
     nasaDiscoveryMethod: row.nasa_discovery_method ? String(row.nasa_discovery_method) : null,
+    catalogHits,
+    detectionCount,
+    detectedJobIds,
     hasGeminiReview: Boolean(row.gemini_json),
     userNotes: String(row.user_notes ?? ''),
     createdAt: String(row.created_at),
@@ -543,7 +769,65 @@ export function upsertCandidate(params: {
   const multOrder = params.dsp.multipleSystem?.multiplicityOrder ?? 1;
   const multLabel = params.dsp.multipleSystem?.multiplicityLabel ?? multiplicityLabelFromOrder(multOrder);
 
-  upsertCandidateStmt.run(
+  // Automatic deduplication by source_id across successive jobs while preserving triage, notes & Gemini dossiers
+  const existing = getCandidateBySourceIdStmt.get(params.star.sourceId) as
+    | { id: number; job_id: string; detection_count: number; detected_job_ids_json: string }
+    | undefined;
+
+  if (existing) {
+    const prevJobIds = new Set<string>();
+    if (existing.job_id) prevJobIds.add(String(existing.job_id));
+    try {
+      const parsed = JSON.parse(String(existing.detected_job_ids_json ?? '[]'));
+      if (Array.isArray(parsed)) {
+        for (const jid of parsed) {
+          if (typeof jid === 'string' && jid.trim()) prevJobIds.add(jid.trim());
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const isNewJobHit = !prevJobIds.has(params.jobId);
+    prevJobIds.add(params.jobId);
+    const nextCount = isNewJobHit
+      ? Math.max(prevJobIds.size, Number(existing.detection_count ?? 1) + 1)
+      : Math.max(prevJobIds.size, Number(existing.detection_count ?? 1));
+
+    updateCanonicalCandidateStmt.run(
+      params.jobId,
+      params.star.release,
+      params.dsp.primaryClass,
+      JSON.stringify(detectedCategories),
+      multOrder,
+      multLabel,
+      params.noveltyStatus,
+      Number(params.dsp.dspAnomalyScore.toFixed(2)),
+      params.mlScore !== null ? Number(params.mlScore.toFixed(4)) : null,
+      combinedScore,
+      Number(params.dsp.blsSnr.toFixed(2)),
+      params.dsp.physicalEstimates.orbitalPeriodDays,
+      params.dsp.physicalEstimates.transitDepthPpm,
+      params.dsp.physicalEstimates.planetRadiusEarth,
+      params.dsp.physicalEstimates.companionMinMassSolar,
+      params.star.photGMeanMag,
+      params.star.teffK,
+      params.star.distancePc,
+      params.star.ra,
+      params.star.dec,
+      params.dsp.summaryHypothesis,
+      params.nasaMatch.planetName,
+      params.nasaMatch.discoveryMethod,
+      JSON.stringify(params.dsp),
+      JSON.stringify(params.nasaMatch),
+      nextCount,
+      JSON.stringify(Array.from(prevJobIds)),
+      now,
+      Number(existing.id)
+    );
+    return Number(existing.id);
+  }
+
+  const res = insertCandidateStmt.run(
     params.star.sourceId,
     params.jobId,
     params.star.release,
@@ -573,14 +857,13 @@ export function upsertCandidate(params: {
     JSON.stringify(params.nasaMatch),
     null,
     '',
+    1,
+    JSON.stringify([params.jobId]),
     now,
     now
   );
 
-  const existing = getCandidateBySourceJobStmt.get(params.star.sourceId, params.jobId) as
-    | { id: number }
-    | undefined;
-  return existing ? Number(existing.id) : 0;
+  return Number(res.lastInsertRowid ?? 0);
 }
 
 export function listCandidates(filters: {
@@ -594,6 +877,7 @@ export function listCandidates(filters: {
   multiHitOnly?: boolean;
   search?: string;
   sortBy?: string;
+  sortDir?: 'asc' | 'desc';
   limit?: number;
 }): CandidateSummary[] {
   const where: string[] = [];
@@ -638,29 +922,46 @@ export function listCandidates(filters: {
   }
   if (filters.search && filters.search.trim().length > 0) {
     const q = `%${filters.search.trim()}%`;
-    where.push('(source_id LIKE ? OR nasa_planet_name LIKE ? OR summary_hypothesis LIKE ? OR multiplicity_label LIKE ?)');
-    params.push(q, q, q, q);
+    where.push(
+      '(source_id LIKE ? OR nasa_planet_name LIKE ? OR summary_hypothesis LIKE ? OR multiplicity_label LIKE ? OR nasa_json LIKE ?)'
+    );
+    params.push(q, q, q, q, q);
   }
 
+  const sortBy = filters.sortBy ?? 'confidence';
+  const defaultDir: 'asc' | 'desc' =
+    sortBy === 'distance' || sortBy === 'period' || sortBy === 'class' ? 'asc' : 'desc';
+  const dir: 'ASC' | 'DESC' = (filters.sortDir ?? defaultDir) === 'asc' ? 'ASC' : 'DESC';
+
   const orderMap: Record<string, string> = {
-    score: 'combined_score DESC',
-    confidence: 'combined_score DESC',
-    multiplicity: 'multiplicity_order DESC, combined_score DESC',
-    planets_first: `CASE WHEN primary_class IN ('transit_planet', 'rv_astrometric_planet') THEN 0 WHEN detected_categories_json LIKE '%"transit_planet"%' OR detected_categories_json LIKE '%"rv_astrometric_planet"%' THEN 1 ELSE 2 END ASC, combined_score DESC`,
-    snr: 'bls_snr DESC',
-    distance: 'CASE WHEN distance_pc IS NULL OR distance_pc <= 0 THEN 1 ELSE 0 END ASC, distance_pc ASC',
-    period: 'CASE WHEN orbital_period_days IS NULL THEN 1 ELSE 0 END ASC, orbital_period_days ASC',
-    newest: 'updated_at DESC',
+    score: `combined_score ${dir}`,
+    confidence: `combined_score ${dir}`,
+    multiplicity: `multiplicity_order ${dir}, combined_score ${dir}`,
+    planets_first: `CASE WHEN primary_class IN ('transit_planet', 'rv_astrometric_planet') THEN 0 WHEN detected_categories_json LIKE '%"transit_planet"%' OR detected_categories_json LIKE '%"rv_astrometric_planet"%' THEN 1 ELSE 2 END ${dir === 'DESC' ? 'ASC' : 'DESC'}, combined_score ${dir}`,
+    snr: `bls_snr ${dir}`,
+    distance: `CASE WHEN distance_pc IS NULL OR distance_pc <= 0 THEN 1 ELSE 0 END ASC, distance_pc ${dir}`,
+    period: `CASE WHEN orbital_period_days IS NULL THEN 1 ELSE 0 END ASC, orbital_period_days ${dir}`,
+    class: `primary_class ${dir}, combined_score DESC`,
+    radius_mass: `CASE WHEN companion_min_mass_solar IS NULL AND planet_radius_earth IS NULL THEN 1 ELSE 0 END ASC, COALESCE(companion_min_mass_solar * 1000.0, planet_radius_earth) ${dir}`,
+    catalog: `CASE WHEN nasa_planet_name IS NOT NULL THEN 0 WHEN nasa_json LIKE '%"catalogHits":[{%' THEN 1 ELSE 2 END ${dir === 'DESC' ? 'ASC' : 'DESC'}, combined_score DESC`,
+    newest: `updated_at ${dir}`,
   };
-  const orderClause = orderMap[filters.sortBy ?? 'score'] ?? 'combined_score DESC';
+  const orderClause = orderMap[sortBy] ?? `combined_score ${dir}`;
   const limit = Math.min(Math.max(Number(filters.limit ?? 250), 1), 1000);
   const needsPostFilterOrSort =
-    filters.sortBy === 'confidence' ||
+    sortBy === 'confidence' ||
+    sortBy === 'catalog' ||
+    sortBy === 'radius_mass' ||
     (typeof filters.minConfidence === 'number' && !Number.isNaN(filters.minConfidence) && filters.minConfidence > 0);
   const sqlLimit = needsPostFilterOrSort ? Math.min(1000, Math.max(limit * 3, 500)) : limit;
 
   const sql = `
-    SELECT * FROM candidates
+    SELECT
+      candidates.*,
+      json_extract(gs.payload_json, '$.logg') AS star_logg,
+      json_extract(gs.payload_json, '$.bpRp') AS star_bp_rp
+    FROM candidates
+    LEFT JOIN gaia_stars gs ON gs.source_id = candidates.source_id
     ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY ${orderClause}
     LIMIT ?
@@ -672,8 +973,30 @@ export function listCandidates(filters: {
   if (typeof filters.minConfidence === 'number' && !Number.isNaN(filters.minConfidence) && filters.minConfidence > 0) {
     mapped = mapped.filter((c) => c.confidencePercent >= filters.minConfidence!);
   }
-  if (filters.sortBy === 'confidence') {
-    mapped.sort((a, b) => b.confidencePercent - a.confidencePercent || b.combinedScore - a.combinedScore);
+  const sign = dir === 'ASC' ? 1 : -1;
+  if (sortBy === 'confidence') {
+    mapped.sort((a, b) => sign * (a.confidencePercent - b.confidencePercent) || sign * (a.combinedScore - b.combinedScore));
+  } else if (sortBy === 'catalog') {
+    const rankCat = (c: CandidateSummary) => {
+      if (c.nasaPlanetName) return 3;
+      if ((c.catalogHits?.length ?? 0) > 0) return 2;
+      return 1;
+    };
+    mapped.sort((a, b) => sign * (rankCat(a) - rankCat(b)) || b.confidencePercent - a.confidencePercent);
+  } else if (sortBy === 'radius_mass') {
+    const metric = (c: CandidateSummary) => {
+      if (c.companionMinMassSolar !== null) return c.companionMinMassSolar * 1000;
+      if (c.planetRadiusEarth !== null) return c.planetRadiusEarth;
+      return null;
+    };
+    mapped.sort((a, b) => {
+      const ma = metric(a);
+      const mb = metric(b);
+      if (ma === null && mb === null) return 0;
+      if (ma === null) return 1;
+      if (mb === null) return -1;
+      return sign * (ma - mb);
+    });
   }
   return mapped.slice(0, limit);
 }
@@ -729,6 +1052,30 @@ export function updateCandidateTriage(
   );
   const refreshed = getCandidateByIdStmt.get(id) as Record<string, unknown>;
   return mapCandidateSummary(refreshed);
+}
+
+export function deleteCandidate(id: number): boolean {
+  const existing = getCandidateByIdStmt.get(id) as Record<string, unknown> | undefined;
+  if (!existing) return false;
+  // Preserve any STOLAS conversation history by detaching its candidate foreign link
+  db.prepare(`UPDATE stolas_threads SET candidate_id = NULL WHERE candidate_id = ?`).run(id);
+  const res = db.prepare(`DELETE FROM candidates WHERE id = ?`).run(id);
+  return Number(res.changes ?? 0) > 0;
+}
+
+export function deleteCandidatesBulk(ids: number[]): number {
+  const cleanIds = Array.from(new Set(ids.filter((n) => Number.isInteger(n) && n > 0)));
+  if (cleanIds.length === 0) return 0;
+  const placeholders = cleanIds.map(() => '?').join(',');
+  db.prepare(`UPDATE stolas_threads SET candidate_id = NULL WHERE candidate_id IN (${placeholders})`).run(...cleanIds);
+  const res = db.prepare(`DELETE FROM candidates WHERE id IN (${placeholders})`).run(...cleanIds);
+  return Number(res.changes ?? 0);
+}
+
+export function deleteDismissedCandidates(): number {
+  const rows = db.prepare(`SELECT id FROM candidates WHERE triage_status = 'dismissed'`).all() as Array<{ id: number }>;
+  if (rows.length === 0) return 0;
+  return deleteCandidatesBulk(rows.map((r) => Number(r.id)));
 }
 
 export function saveCandidateGeminiDossier(id: number, dossier: GeminiDossier): void {
@@ -1246,4 +1593,164 @@ export function getCachedStarCoverage(): {
     avgXpPoints: withXpSpectrum > 0 ? Number((totalXpPoints / withXpSpectrum).toFixed(1)) : 0,
   };
 }
+
+// ============================================================================
+// STOLAS Conversational Thread & Message Persistence
+// ============================================================================
+
+export function listStolasThreads(limit = 60): StolasThreadSummary[] {
+  const rows = db
+    .prepare(
+      `SELECT t.id, t.title, t.candidate_id, t.source_id, t.engine, t.created_at, t.updated_at,
+              (SELECT COUNT(*) FROM stolas_messages m WHERE m.thread_id = t.id) AS message_count,
+              (SELECT m.content FROM stolas_messages m WHERE m.thread_id = t.id ORDER BY m.id DESC LIMIT 1) AS last_content
+       FROM stolas_threads t
+       ORDER BY t.updated_at DESC
+       LIMIT ?`
+    )
+    .all(Math.min(Math.max(limit, 1), 200)) as Record<string, unknown>[];
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    title: String(r.title),
+    candidateId: r.candidate_id !== null && r.candidate_id !== undefined ? Number(r.candidate_id) : null,
+    sourceId: r.source_id ? String(r.source_id) : null,
+    engine: (String(r.engine) === 'local_ollama' ? 'local_ollama' : 'gemini') as StolasEngine,
+    messageCount: Number(r.message_count ?? 0),
+    lastMessagePreview: r.last_content ? String(r.last_content).slice(0, 140) : null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  }));
+}
+
+export function findLatestStolasThreadForCandidate(candidateId: number): StolasThreadSummary | null {
+  const row = db
+    .prepare(
+      `SELECT t.id, t.title, t.candidate_id, t.source_id, t.engine, t.created_at, t.updated_at,
+              (SELECT COUNT(*) FROM stolas_messages m WHERE m.thread_id = t.id) AS message_count,
+              (SELECT m.content FROM stolas_messages m WHERE m.thread_id = t.id ORDER BY m.id DESC LIMIT 1) AS last_content
+       FROM stolas_threads t
+       WHERE t.candidate_id = ?
+       ORDER BY t.updated_at DESC
+       LIMIT 1`
+    )
+    .get(candidateId) as Record<string, unknown> | undefined;
+
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    candidateId: Number(row.candidate_id),
+    sourceId: row.source_id ? String(row.source_id) : null,
+    engine: (String(row.engine) === 'local_ollama' ? 'local_ollama' : 'gemini') as StolasEngine,
+    messageCount: Number(row.message_count ?? 0),
+    lastMessagePreview: row.last_content ? String(row.last_content).slice(0, 140) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function createStolasThread(params: {
+  title: string;
+  candidateId?: number | null;
+  sourceId?: string | null;
+  engine?: StolasEngine;
+}): StolasThreadDetail {
+  const id = `stolas-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const now = new Date().toISOString();
+  const engine: StolasEngine = params.engine === 'local_ollama' ? 'local_ollama' : 'gemini';
+  db.prepare(
+    `INSERT INTO stolas_threads (id, title, candidate_id, source_id, engine, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, params.title.slice(0, 120), params.candidateId ?? null, params.sourceId ?? null, engine, now, now);
+
+  return {
+    id,
+    title: params.title.slice(0, 120),
+    candidateId: params.candidateId ?? null,
+    sourceId: params.sourceId ?? null,
+    engine,
+    messageCount: 0,
+    lastMessagePreview: null,
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+}
+
+export function getStolasThreadDetail(threadId: string): StolasThreadDetail | null {
+  const row = db
+    .prepare(`SELECT id, title, candidate_id, source_id, engine, created_at, updated_at FROM stolas_threads WHERE id = ?`)
+    .get(threadId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const msgRows = db
+    .prepare(
+      `SELECT id, thread_id, role, content, model_used, created_at FROM stolas_messages WHERE thread_id = ? ORDER BY id ASC`
+    )
+    .all(threadId) as Record<string, unknown>[];
+
+  const messages: StolasMessage[] = msgRows.map((m) => ({
+    id: Number(m.id),
+    threadId: String(m.thread_id),
+    role: m.role === 'user' ? 'user' : 'assistant',
+    content: String(m.content),
+    modelUsed: m.model_used ? String(m.model_used) : null,
+    createdAt: String(m.created_at),
+  }));
+
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    candidateId: row.candidate_id !== null && row.candidate_id !== undefined ? Number(row.candidate_id) : null,
+    sourceId: row.source_id ? String(row.source_id) : null,
+    engine: (String(row.engine) === 'local_ollama' ? 'local_ollama' : 'gemini') as StolasEngine,
+    messageCount: messages.length,
+    lastMessagePreview: messages.length > 0 ? messages[messages.length - 1].content.slice(0, 140) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    messages,
+  };
+}
+
+export function appendStolasMessage(params: {
+  threadId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  modelUsed?: string | null;
+  engine?: StolasEngine;
+}): StolasMessage {
+  const now = new Date().toISOString();
+  const res = db
+    .prepare(
+      `INSERT INTO stolas_messages (thread_id, role, content, model_used, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(params.threadId, params.role, params.content, params.modelUsed ?? null, now);
+
+  if (params.engine) {
+    db.prepare(`UPDATE stolas_threads SET updated_at = ?, engine = ? WHERE id = ?`).run(
+      now,
+      params.engine,
+      params.threadId
+    );
+  } else {
+    db.prepare(`UPDATE stolas_threads SET updated_at = ? WHERE id = ?`).run(now, params.threadId);
+  }
+
+  return {
+    id: Number(res.lastInsertRowid ?? 0),
+    threadId: params.threadId,
+    role: params.role,
+    content: params.content,
+    modelUsed: params.modelUsed ?? null,
+    createdAt: now,
+  };
+}
+
+export function deleteStolasThread(threadId: string): void {
+  db.prepare(`DELETE FROM stolas_messages WHERE thread_id = ?`).run(threadId);
+  db.prepare(`DELETE FROM stolas_threads WHERE id = ?`).run(threadId);
+}
+
 

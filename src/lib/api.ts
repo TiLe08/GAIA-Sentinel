@@ -15,6 +15,11 @@ import type {
   NoveltyStatus,
   ScanConfig,
   ScanJobRecord,
+  StolasEngine,
+  StolasMessage,
+  StolasThreadDetail,
+  StolasThreadSummary,
+  LocalOllamaStatus,
   TriageStatus,
 } from '../shared/types.ts';
 
@@ -36,6 +41,9 @@ export interface DashboardStats {
     dataLinkBypassed: boolean;
     dataLinkBypassRemainingSec: number;
     lastDataLinkError: string | null;
+    esaTapBypassed?: boolean;
+    esaTapBypassRemainingSec?: number;
+    lastEsaTapError?: string | null;
     mirrors: {
       esaTapHits: number;
       ariDr4TapHits: number;
@@ -73,6 +81,11 @@ export const api = {
   getStats: () => requestJson<DashboardStats>('/api/stats'),
 
   listScans: () => requestJson<{ jobs: ScanJobRecord[] }>('/api/scans'),
+
+  getScanCursor: (release: GaiaRelease, cohort: string) =>
+    requestJson<{ lastSourceId: string; totalJobs: number; scannedStars: number }>(
+      `/api/scans/cursor?release=${encodeURIComponent(release)}&cohort=${encodeURIComponent(cohort)}`
+    ),
 
   createScan: (config: Partial<ScanConfig>) =>
     requestJson<{ job: ScanJobRecord }>('/api/scans', {
@@ -116,6 +129,22 @@ export const api = {
     requestJson<{ candidate: CandidateSummary }>(`/api/candidates/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
+    }),
+
+  deleteCandidate: (id: number) =>
+    requestJson<{ deleted: boolean; id: number }>(`/api/candidates/${id}`, {
+      method: 'DELETE',
+    }),
+
+  deleteCandidatesBulk: (ids: number[]) =>
+    requestJson<{ deletedCount: number }>('/api/candidates/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+
+  deleteDismissedCandidates: () =>
+    requestJson<{ deletedCount: number }>('/api/candidates/dismissed', {
+      method: 'DELETE',
     }),
 
   reanalyzeCandidate: (
@@ -257,6 +286,93 @@ export const api = {
     requestJson<Record<string, unknown>>(
       `/api/calibration/report?includeSelfTest=${includeSelfTest ? 'true' : 'false'}`
     ),
+
+  // STOLAS Conversational Advisor API
+  getStolasLocalStatus: (baseUrl?: string) =>
+    requestJson<LocalOllamaStatus>(
+      `/api/stolas/local-status${baseUrl ? `?baseUrl=${encodeURIComponent(baseUrl)}` : ''}`
+    ),
+
+  listStolasThreads: () => requestJson<{ threads: StolasThreadSummary[] }>('/api/stolas/threads'),
+
+  createOrOpenStolasThread: (body: {
+    candidateId?: number | null;
+    title?: string;
+    reuseExisting?: boolean;
+    engine?: StolasEngine;
+  }) =>
+    requestJson<{ thread: StolasThreadDetail; candidate: CandidateDetail | null }>('/api/stolas/threads', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getStolasThread: (threadId: string) =>
+    requestJson<{ thread: StolasThreadDetail; candidate: CandidateDetail | null }>(
+      `/api/stolas/threads/${encodeURIComponent(threadId)}`
+    ),
+
+  sendStolasMessage: (
+    threadId: string,
+    body: { content: string; engine?: StolasEngine; localModel?: string; localBaseUrl?: string }
+  ) =>
+    requestJson<{
+      userMessage: StolasMessage;
+      assistantMessage: StolasMessage;
+      thread: StolasThreadDetail;
+    }>(`/api/stolas/threads/${encodeURIComponent(threadId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteStolasThread: (threadId: string) =>
+    requestJson<{ deleted: boolean }>(`/api/stolas/threads/${encodeURIComponent(threadId)}`, {
+      method: 'DELETE',
+    }),
+
+  pullLocalOllamaModel: async (
+    model: string,
+    onProgress: (ev: { status: string; completed?: number; total?: number }) => void,
+    baseUrl?: string
+  ): Promise<void> => {
+    const res = await fetch('/api/stolas/local-pull', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, baseUrl }),
+    });
+    if (!res.ok || !res.body) {
+      let msg = `Pull failed (${res.status})`;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j.error) msg = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const obj = JSON.parse(trimmed) as { status?: string; completed?: number; total?: number; error?: string };
+          if (obj.error) throw new Error(obj.error);
+          if (obj.status) {
+            onProgress({ status: obj.status, completed: obj.completed, total: obj.total });
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes('JSON')) throw err;
+        }
+      }
+    }
+  },
 };
 
 export function formatClassLabel(c: AnomalyClass): string {
@@ -265,6 +381,8 @@ export function formatClassLabel(c: AnomalyClass): string {
       return 'Transit Planet';
     case 'rv_astrometric_planet':
       return 'RV / Astrometric Planet';
+    case 'brown_dwarf':
+      return 'Brown Dwarf';
     case 'multiple_system':
       return 'Multiple System';
     case 'dust_dipper':
@@ -285,6 +403,8 @@ export function classToneText(c: AnomalyClass): string {
     case 'transit_planet':
     case 'rv_astrometric_planet':
       return 'text-emerald-400';
+    case 'brown_dwarf':
+      return 'text-orange-400';
     case 'multiple_system':
     case 'compact_binary':
     case 'dust_dipper':

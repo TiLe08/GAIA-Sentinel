@@ -11,14 +11,29 @@ import {
   Film,
   ExternalLink,
   Settings,
+  Database,
+  Table as TableIcon,
+  MessageSquare,
+  ChevronLeft,
+  ChevronRight,
+  ArrowLeft,
+  Trash2,
 } from 'lucide-react';
 import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
-import { exportCandidatePdf, exportSystemGif, exportTwitterJpeg } from '../lib/exportStudio.ts';
+import {
+  exportCandidatePdf,
+  exportPublicationFigurePng,
+  exportSystemGif,
+  exportTargetEcsv,
+  exportTargetVotable,
+} from '../lib/exportStudio.ts';
 import {
   computeAbsoluteMagG,
   computeDistanceTelemetry,
   computeKinematics,
   deriveSpectralType,
+  describeSpectralType,
+  explainSpectralFeature,
   formatDecDms,
   formatRaHms,
   icrsToGalactic,
@@ -29,17 +44,21 @@ import { SystemPreview3D, type SystemPreview3DHandle } from './SystemPreview3D.t
 
 interface InspectorViewProps {
   candidateId: number | null;
+  discoveryQueueIds?: number[];
   onSelectCandidateId: (id: number) => void;
   onNavigateDiscoveries: () => void;
   onNavigateGuide?: () => void;
+  onTalkToStolas?: (candidateId: number) => void;
   onStatsChanged: () => void;
 }
 
 export const InspectorView: React.FC<InspectorViewProps> = ({
   candidateId,
+  discoveryQueueIds = [],
   onSelectCandidateId,
   onNavigateDiscoveries,
   onNavigateGuide,
+  onTalkToStolas,
   onStatsChanged,
 }) => {
   const preview3dRef = useRef<SystemPreview3DHandle | null>(null);
@@ -65,8 +84,58 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const [exportingMode, setExportingMode] = useState<'pdf' | 'jpeg' | 'gif' | null>(null);
+  const [exportingMode, setExportingMode] = useState<'pdf' | 'png' | 'gif' | null>(null);
   const [gifProgress, setGifProgress] = useState(0);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const navOrder = discoveryQueueIds.length > 0 ? discoveryQueueIds : recentList.map((c) => c.id);
+  const currentIndex = candidateId !== null ? navOrder.indexOf(candidateId) : -1;
+  const prevId = currentIndex > 0 ? navOrder[currentIndex - 1] : null;
+  const nextId = currentIndex >= 0 && currentIndex < navOrder.length - 1 ? navOrder[currentIndex + 1] : null;
+
+  useEffect(() => {
+    setConfirmRemove(false);
+  }, [candidateId]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if (e.key === '[' && prevId !== null) {
+        onSelectCandidateId(prevId);
+      } else if (e.key === ']' && nextId !== null) {
+        onSelectCandidateId(nextId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [prevId, nextId, onSelectCandidateId]);
+
+  const handleRemoveCurrent = async () => {
+    if (!detail) return;
+    if (!confirmRemove) {
+      setConfirmRemove(true);
+      setTimeout(() => setConfirmRemove(false), 4000);
+      return;
+    }
+    try {
+      const deletedId = detail.id;
+      await api.deleteCandidate(deletedId);
+      setRecentList((prev) => prev.filter((c) => c.id !== deletedId));
+      onStatsChanged();
+      if (nextId !== null) {
+        onSelectCandidateId(nextId);
+      } else if (prevId !== null) {
+        onSelectCandidateId(prevId);
+      } else {
+        onNavigateDiscoveries();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove discovery');
+    }
+  };
 
   useEffect(() => {
     void api.listCandidates({ limit: 50 }).then(({ candidates }) => {
@@ -125,9 +194,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     try {
       const { dossier } = await api.requestAiReview(detail.id);
       setDetail({ ...detail, geminiDossier: dossier, hasGeminiReview: true });
-      setStatusNotice('Gemini astrophysical dossier saved to SQLite.');
+      setStatusNotice('STOLAS astrophysical prognosis saved to SQLite.');
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Gemini review failed');
+      setAiError(err instanceof Error ? err.message : 'STOLAS prognosis failed');
     } finally {
       setAiLoading(false);
     }
@@ -167,8 +236,8 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     setExportingMode('pdf');
     setError(null);
     try {
-      await exportCandidatePdf(detail, () => preview3dRef.current?.capturePngDataUrl(960, 540) ?? null);
-      setStatusNotice(`Exported scientific PDF dossier for Gaia ${detail.sourceId}.`);
+      await exportCandidatePdf(detail, () => preview3dRef.current?.capturePngDataUrl(960, 460) ?? null);
+      setStatusNotice(`Exported Observatory Target Dossier PDF for Gaia ${detail.sourceId}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PDF export failed');
     } finally {
@@ -176,17 +245,37 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
   };
 
-  const handleExportTwitterJpeg = async () => {
+  const handleExportFigurePng = async () => {
     if (!detail) return;
-    setExportingMode('jpeg');
+    setExportingMode('png');
     setError(null);
     try {
-      await exportTwitterJpeg(detail, () => preview3dRef.current?.capturePngDataUrl(960, 816) ?? null);
-      setStatusNotice(`Exported 1200×675 Twitter/X discovery JPEG for Gaia ${detail.sourceId}.`);
+      await exportPublicationFigurePng(detail, () => preview3dRef.current?.capturePngDataUrl(960, 440) ?? null);
+      setStatusNotice(`Exported 1800×1120 publication multi-panel figure PNG for Gaia ${detail.sourceId}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'JPEG export failed');
+      setError(err instanceof Error ? err.message : 'Figure PNG export failed');
     } finally {
       setExportingMode(null);
+    }
+  };
+
+  const handleExportVotable = () => {
+    if (!detail) return;
+    try {
+      exportTargetVotable(detail);
+      setStatusNotice(`Exported IVOA VOTable 1.4 (.vot) for TOPCAT / Aladin / Astropy.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'VOTable export failed');
+    }
+  };
+
+  const handleExportEcsv = () => {
+    if (!detail) return;
+    try {
+      exportTargetEcsv(detail);
+      setStatusNotice(`Exported Astropy ECSV 1.0 data pack (metadata + raw telemetry) for Gaia ${detail.sourceId}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ECSV export failed');
     }
   };
 
@@ -231,8 +320,73 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Target Switcher, Triage & Export Studio Header */}
+      {/* Target Switcher, Prev/Next Discovery Stepper & Export Studio Header */}
       <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#1C2633] pb-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onNavigateDiscoveries}
+              className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#070B10] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-emerald-500/60 hover:text-slate-100"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back to Discoveries</span>
+            </button>
+            <div className="inline-flex items-center border border-[#1C2633] bg-[#05070A] font-mono text-[11px]">
+              <button
+                type="button"
+                disabled={prevId === null}
+                onClick={() => prevId !== null && onSelectCandidateId(prevId)}
+                title="Previous discovery ([)"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-slate-200 hover:bg-[#111822] disabled:opacity-35"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                <span>Prev</span>
+              </button>
+              <span className="border-x border-[#1C2633] px-2.5 py-1 tabular-nums text-slate-400">
+                {currentIndex >= 0 ? `${currentIndex + 1} / ${navOrder.length}` : `${navOrder.length} targets`}
+              </span>
+              <button
+                type="button"
+                disabled={nextId === null}
+                onClick={() => nextId !== null && onSelectCandidateId(nextId)}
+                title="Next discovery (])"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-slate-200 hover:bg-[#111822] disabled:opacity-35"
+              >
+                <span>Next</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {detail && (
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={`/?view=inspector&candidate=${detail.id}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open this target in a separate browser tab"
+                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#070B10] px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-emerald-500/60 hover:text-emerald-300"
+              >
+                <ExternalLink className="h-3 w-3" />
+                <span>New Tab</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleRemoveCurrent()}
+                className={`inline-flex items-center gap-1 border px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                  confirmRemove
+                    ? 'border-rose-500 bg-rose-600 font-semibold text-white'
+                    : 'border-[#1C2633] bg-[#070B10] text-slate-400 hover:border-rose-500/60 hover:text-rose-300'
+                }`}
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>{confirmRemove ? 'Click again to remove' : 'Remove Target'}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-3">
@@ -254,68 +408,111 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               )}
             </div>
 
-            {detail && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
-                <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
-                  {formatClassLabel(detail.primaryClass)}
-                </span>
-                {detail.detectedCategories
-                  .filter((cat) => cat !== detail.primaryClass)
-                  .map((cat) => (
-                    <React.Fragment key={cat}>
-                      <span aria-hidden="true">+</span>
-                      <span className={classToneText(cat)}>{formatClassLabel(cat)}</span>
-                    </React.Fragment>
-                  ))}
-                <span aria-hidden="true">·</span>
-                <span className={detail.multiplicityOrder >= 3 ? 'font-semibold text-amber-400' : 'text-slate-300'}>
-                  {detail.multiplicityLabel} ({detail.multiplicityOrder}★)
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className={detail.noveltyStatus === 'known_planet' ? 'text-emerald-300' : 'text-amber-300'}>
-                  {formatNoveltyLabel(detail.noveltyStatus)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  ICRS {detail.star.ra.toFixed(5)}°, {detail.star.dec.toFixed(5)}°
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>G = {fmt(detail.star.photGMeanMag, 2)} mag</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  d = {detail.distanceLy ? `${detail.distanceLy.toLocaleString()} ly` : '—'} (
-                  {fmt(detail.star.distancePc, 1, ' pc')})
-                </span>
-              </div>
-            )}
+            {detail && (() => {
+              const mkClass = deriveSpectralType(detail.star.teffK, detail.star.logg, detail.star.bpRp);
+              return (
+                <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
+                  <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
+                    {formatClassLabel(detail.primaryClass)}
+                  </span>
+                  {detail.detectedCategories
+                    .filter((cat) => cat !== detail.primaryClass)
+                    .map((cat) => (
+                      <React.Fragment key={cat}>
+                        <span aria-hidden="true">+</span>
+                        <span className={classToneText(cat)}>{formatClassLabel(cat)}</span>
+                      </React.Fragment>
+                    ))}
+                  {mkClass && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-amber-300" title={describeSpectralType(mkClass)}>
+                        {mkClass} ({describeSpectralType(mkClass)})
+                      </span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span className={detail.multiplicityOrder >= 3 ? 'font-semibold text-amber-400' : 'text-slate-300'}>
+                    {detail.multiplicityLabel} ({detail.multiplicityOrder}★)
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className={detail.noveltyStatus === 'known_planet' ? 'text-emerald-300' : 'text-amber-300'}>
+                    {formatNoveltyLabel(detail.noveltyStatus)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    ICRS {detail.star.ra.toFixed(5)}°, {detail.star.dec.toFixed(5)}°
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>G = {fmt(detail.star.photGMeanMag, 2)} mag</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    d = {detail.distanceLy ? `${detail.distanceLy.toLocaleString()} ly` : '—'} (
+                    {fmt(detail.star.distancePc, 1, ' pc')})
+                  </span>
+                  {(detail.detectionCount ?? 1) > 1 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        title={`Found across jobs: ${(detail.detectedJobIds ?? []).join(', ')}`}
+                        className="text-cyan-400"
+                      >
+                        Found {detail.detectionCount}× across jobs
+                      </span>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {detail && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 onClick={handleExportPdf}
                 disabled={exportingMode !== null}
-                className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Download A4 Observatory Target Dossier PDF with astrometry, ephemeris windows, follow-up feasibility, plots, and ADQL query"
+                className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <FileText className="h-3.5 w-3.5" />
-                <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Export PDF'}</span>
+                <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Target Dossier PDF'}</span>
               </button>
               <button
-                onClick={handleExportTwitterJpeg}
+                onClick={handleExportFigurePng}
                 disabled={exportingMode !== null}
-                className="inline-flex items-center gap-1.5 border border-amber-500/60 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Download 1800×1120 white-paper publication multi-panel figure sheet (PNG)"
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-500/60 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                <ImageIcon className="h-3.5 w-3.5" />
-                <span>{exportingMode === 'jpeg' ? 'Rendering Card...' : 'Twitter JPEG'}</span>
+                <ImageIcon className="h-3.5 w-3.5 text-slate-300" />
+                <span>{exportingMode === 'png' ? 'Rendering PNG...' : 'Figure PNG'}</span>
+              </button>
+              <button
+                onClick={handleExportVotable}
+                disabled={exportingMode !== null}
+                title="Download IVOA VOTable 1.4 XML (.vot) with standard UCDs for TOPCAT, Aladin, and Astropy"
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-500/60 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Database className="h-3.5 w-3.5 text-cyan-400" />
+                <span>VOTable (.vot)</span>
+              </button>
+              <button
+                onClick={handleExportEcsv}
+                disabled={exportingMode !== null}
+                title="Download Astropy ECSV 1.0 file with full YAML target metadata and raw epoch photometry / spectrum rows"
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-amber-500/60 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <TableIcon className="h-3.5 w-3.5 text-amber-400" />
+                <span>Astropy ECSV</span>
               </button>
               <button
                 onClick={handleExportGif}
                 disabled={exportingMode !== null}
-                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-500/60 disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Export 32-frame 3D orbital animation GIF"
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-slate-500 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
-                <Film className="h-3.5 w-3.5 text-emerald-400" />
+                <Film className="h-3.5 w-3.5 text-slate-400" />
                 <span>
-                  {exportingMode === 'gif' ? `Encoding GIF (${gifProgress}%)...` : 'System GIF'}
+                  {exportingMode === 'gif' ? `GIF (${gifProgress}%)...` : 'Orbit GIF'}
                 </span>
               </button>
             </div>
@@ -734,65 +931,185 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               />
 
               {(detail.dsp.spectralAnalysis.emissionLinesDetected.length > 0 ||
-                detail.dsp.spectralAnalysis.absorptionAnomalies.length > 0) && (
-                <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[#1C2633] pt-3 text-xs md:grid-cols-2">
-                  <div>
-                    <p className="font-medium text-amber-400">Emission Spikes</p>
-                    <ul className="mt-1 space-y-1 font-mono text-[11px] tabular-nums text-slate-300">
-                      {detail.dsp.spectralAnalysis.emissionLinesDetected.length === 0 ? (
-                        <li className="text-slate-500">None above 3.6σ</li>
-                      ) : (
-                        detail.dsp.spectralAnalysis.emissionLinesDetected.map((e, i) => (
-                          <li key={i}>
-                            {e.wavelengthNm} nm · +{e.sigma}σ · {e.likelySpecies}
-                          </li>
-                        ))
-                      )}
-                    </ul>
+                detail.dsp.spectralAnalysis.absorptionAnomalies.length > 0 ||
+                detail.dsp.spectralAnalysis.infraredExcessIndex > 0.2) && (() => {
+                const gal = icrsToGalactic(detail.star.ra, detail.star.dec);
+                const isXp = specMode === 'xp' || detail.star.rvsSpectrum.length === 0;
+                const emissions = detail.dsp.spectralAnalysis.emissionLinesDetected.map((e) =>
+                  explainSpectralFeature({
+                    wavelengthNm: e.wavelengthNm,
+                    sigma: e.sigma,
+                    polarity: 'emission',
+                    species: e.likelySpecies,
+                    teffK: detail.star.teffK,
+                    logg: detail.star.logg,
+                    galLatDeg: gal.bDeg,
+                    isXpSpectrum: isXp,
+                  })
+                );
+                const absorptions = detail.dsp.spectralAnalysis.absorptionAnomalies.map((a) =>
+                  explainSpectralFeature({
+                    wavelengthNm: a.wavelengthNm,
+                    sigma: a.sigma,
+                    polarity: 'absorption',
+                    species: a.likelySpecies,
+                    teffK: detail.star.teffK,
+                    logg: detail.star.logg,
+                    galLatDeg: gal.bDeg,
+                    isXpSpectrum: isXp,
+                  })
+                );
+
+                const verdictStyle = (verdict: 'expected_photospheric' | 'calibration_caution' | 'genuinely_unusual') => {
+                  if (verdict === 'expected_photospheric') {
+                    return {
+                      label: 'Expected photospheric',
+                      text: 'text-slate-400',
+                      border: 'border-[#1C2633]',
+                    };
+                  }
+                  if (verdict === 'calibration_caution') {
+                    return {
+                      label: 'Calibration caution',
+                      text: 'text-amber-300',
+                      border: 'border-amber-500/35',
+                    };
+                  }
+                  return {
+                    label: 'Genuinely unusual',
+                    text: 'text-emerald-300',
+                    border: 'border-emerald-500/40',
+                  };
+                };
+
+                return (
+                  <div className="mt-4 space-y-4 border-t border-[#1C2633] pt-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                        Spectral Feature Interpretation
+                      </h4>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        Teff {fmt(detail.star.teffK, 0, ' K')} · log g {fmt(detail.star.logg, 2)} · Gal b {gal.bDeg.toFixed(1)}°
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div>
+                        <p className="mb-2 font-mono text-[11px] font-semibold uppercase tracking-wider text-amber-400">
+                          Emission Features ({emissions.length})
+                        </p>
+                        {emissions.length === 0 ? (
+                          <p className="font-mono text-[11px] text-slate-500">No emission spikes above +3.6σ.</p>
+                        ) : (
+                          <div className="space-y-2">
+                            {emissions.map((item, i) => {
+                              const vs = verdictStyle(item.verdict);
+                              return (
+                                <div key={i} className={`border ${vs.border} bg-[#05070A] p-2.5`}>
+                                  <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] tabular-nums">
+                                    <span className="font-semibold text-amber-300">
+                                      {item.wavelengthNm.toFixed(1)} nm · +{item.sigma.toFixed(1)}σ · {item.species}
+                                    </span>
+                                    <span className={vs.text}>{vs.label}</span>
+                                  </div>
+                                  <p className="mt-1 font-medium text-slate-200">{item.shortLabel}</p>
+                                  <p className="mt-0.5 leading-relaxed text-slate-400">{item.explanation}</p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <p className="mb-2 font-mono text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                          Absorption Features ({absorptions.length})
+                        </p>
+                        {absorptions.length === 0 ? (
+                          <p className="font-mono text-[11px] text-slate-500">No absorption troughs below -3.8σ.</p>
+                        ) : (
+                          <div className="space-y-2">
+                            {absorptions.map((item, i) => {
+                              const vs = verdictStyle(item.verdict);
+                              return (
+                                <div key={i} className={`border ${vs.border} bg-[#05070A] p-2.5`}>
+                                  <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] tabular-nums">
+                                    <span className="font-semibold text-slate-200">
+                                      {item.wavelengthNm.toFixed(1)} nm · -{item.sigma.toFixed(1)}σ · {item.species}
+                                    </span>
+                                    <span className={vs.text}>{vs.label}</span>
+                                  </div>
+                                  <p className="mt-1 font-medium text-slate-200">{item.shortLabel}</p>
+                                  <p className="mt-0.5 leading-relaxed text-slate-400">{item.explanation}</p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {detail.dsp.spectralAnalysis.infraredExcessIndex > 0.2 && (
+                      <div className="border border-amber-500/35 bg-[#05070A] p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] tabular-nums">
+                          <span className="font-semibold text-amber-300">
+                            Red / Near-IR Continuum Slope · Index {detail.dsp.spectralAnalysis.infraredExcessIndex.toFixed(3)}
+                          </span>
+                          <span className="text-slate-400">
+                            {detail.star.teffK !== null && detail.star.teffK < 3900
+                              ? 'Expected cool M-dwarf slope'
+                              : 'Possible dust / reddening / red companion'}
+                          </span>
+                        </div>
+                        <p className="mt-1 leading-relaxed text-slate-400">
+                          {detail.star.teffK !== null && detail.star.teffK < 3900
+                            ? 'Very cool M-type photospheres naturally peak in the near-infrared; this red slope is expected and does not by itself require circumstellar dust.'
+                            : 'Rising flux toward 850–1000 nm in a warmer star can indicate warm circumstellar dust, interstellar extinction/reddening, or an unresolved cool K/M companion.'}
+                        </p>
+                      </div>
+                    )}
                   </div>
-                  <div>
-                    <p className="font-medium text-emerald-400">Absorption Anomalies</p>
-                    <ul className="mt-1 space-y-1 font-mono text-[11px] tabular-nums text-slate-300">
-                      {detail.dsp.spectralAnalysis.absorptionAnomalies.length === 0 ? (
-                        <li className="text-slate-500">None below -3.8σ</li>
-                      ) : (
-                        detail.dsp.spectralAnalysis.absorptionAnomalies.map((a, i) => (
-                          <li key={i}>
-                            {a.wavelengthNm} nm · -{a.sigma}σ · {a.likelySpecies}
-                          </li>
-                        ))
-                      )}
-                    </ul>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
             </section>
 
-            {/* Gemini AI Astrophysical Triage Dossier */}
+            {/* STOLAS Astrophysical Prognosis */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-5">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#1C2633] pb-3">
                 <div>
                   <h3 className="font-display text-base font-semibold text-slate-100">
-                    Gemini Astrophysical Triage Dossier
+                    STOLAS Astrophysical Prognosis
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    Multi-modal synthesis of light curve, orbit, companion hierarchy, spectral residuals, and NASA catalog context.
+                    Multi-modal synthesis of light curve, orbit, companion hierarchy, spectral diagnostics, and catalog context.
                   </p>
                 </div>
-                <button
-                  onClick={handleAiReview}
-                  disabled={aiLoading}
-                  className="inline-flex items-center gap-1.5 bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>
-                    {aiLoading
-                      ? 'Synthesizing Dossier...'
-                      : detail.geminiDossier
-                        ? 'Refresh Gemini Review'
-                        : 'Analyze with Gemini'}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handleAiReview}
+                    disabled={aiLoading}
+                    className="inline-flex items-center gap-1.5 bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>
+                      {aiLoading
+                        ? 'Consulting STOLAS...'
+                        : detail.geminiDossier
+                          ? 'Refresh STOLAS Prognosis'
+                          : 'Ask STOLAS for Prognosis'}
+                    </span>
+                  </button>
+                  {onTalkToStolas && (
+                    <button
+                      type="button"
+                      onClick={() => onTalkToStolas(detail.id)}
+                      className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/20 whitespace-nowrap shrink-0"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      <span>Talk to STOLAS</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {aiError && (
@@ -813,14 +1130,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
               {!detail.geminiDossier ? (
                 <p className="py-4 text-sm text-slate-400">
-                  Click <strong>Analyze with Gemini</strong> to generate a structured astrophysical assessment,
-                  false-positive binary evaluation, and recommended follow-up plan.
+                  Click <strong>Ask STOLAS for Prognosis</strong> for a structured astrophysical assessment, or{' '}
+                  <strong>Talk to STOLAS</strong> to open an interactive follow-up conversation saved in your STOLAS archive.
                 </p>
               ) : (
                 <div className="space-y-4 text-sm">
                   <div>
                     <div className="font-mono text-xs text-slate-400">
-                      Primary Hypothesis · Confidence:{' '}
+                      STOLAS Primary Hypothesis · Confidence:{' '}
                       <span className="text-emerald-400">{detail.geminiDossier.classificationConfidence}</span> ·{' '}
                       <span>{detail.geminiDossier.modelUsed}</span>
                     </div>
@@ -1123,10 +1440,10 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               )}
             </section>
 
-            {/* NASA Exoplanet Archive Cross-Match */}
+            {/* Multi-Catalogue Cross-Match (NASA + TESS TOI + Kepler KOI + SIMBAD) */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-4">
               <h3 className="mb-3 border-b border-[#1C2633] pb-2 font-display text-sm font-semibold text-slate-100">
-                NASA Exoplanet Archive Cross-Match
+                Multi-Catalogue Cross-Match
               </h3>
               {detail.nasaMatch.matched ? (
                 <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
@@ -1155,10 +1472,45 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </dl>
               ) : (
                 <p className="text-xs leading-relaxed text-amber-300">
-                  No match found in NASA Exoplanet Archive (<span className="font-mono">pscomppars</span>) by Gaia ID
-                  or 6&quot; angular cone — candidate is currently uncataloged in confirmed planets.
+                  No confirmed planet in NASA Exoplanet Archive (<span className="font-mono">pscomppars</span>) by Gaia
+                  ID or 6&quot; cone.
                 </p>
               )}
+
+              {(() => {
+                const otherHits = (detail.nasaMatch.catalogHits ?? []).filter(
+                  (h) => h.catalog !== 'NASA Confirmed'
+                );
+                if (otherHits.length === 0) {
+                  return (
+                    <p className="mt-2.5 border-t border-[#1C2633] pt-2.5 text-[11px] text-slate-400">
+                      Also checked TESS TOI, Kepler KOI, and SIMBAD feature catalogues — no additional external
+                      designation within 8&quot;.
+                    </p>
+                  );
+                }
+                return (
+                  <div className="mt-3 space-y-2 border-t border-[#1C2633] pt-3">
+                    <p className="font-mono text-[11px] font-semibold text-cyan-400">
+                      Feature Catalogue Hits (TESS / Kepler / SIMBAD)
+                    </p>
+                    {otherHits.map((hit, idx) => (
+                      <div key={idx} className="border border-[#161E29] bg-[#070B10] px-2.5 py-2 font-mono text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-100">
+                            {hit.catalog} · {hit.identifier}
+                          </span>
+                          {hit.separationArcsec !== null && hit.separationArcsec !== undefined && (
+                            <span className="text-[10px] text-slate-500">{hit.separationArcsec}&quot;</span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-slate-300">{hit.objectType}</div>
+                        {hit.details && <div className="mt-0.5 text-[10px] text-slate-400">{hit.details}</div>}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </section>
 
             {/* Analyst Notes */}

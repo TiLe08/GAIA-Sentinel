@@ -23,9 +23,13 @@ const ARI_GAIA_TAP_URL = 'https://gaia.ari.uni-heidelberg.de/tap/sync';
 const IRSA_TAP_URL = 'https://irsa.ipac.caltech.edu/TAP/sync';
 const GAIA_DATALINK_URL = 'https://gea.esac.esa.int/data-server/data';
 
-// Circuit breaker & transport telemetry so 503s on ESA DataLink immediately route to ESA's static CDN77 edge
+// Circuit breakers & transport telemetry so failing/slow ESA endpoints route directly to working mirrors for 60 min
+const CIRCUIT_OPEN_MS = 60 * 60 * 1000; // 60 minutes
 let dataLinkCircuitOpenUntil = 0;
 let lastDataLinkError: string | null = null;
+let esaTapCircuitOpenUntil = 0;
+let lastEsaTapError: string | null = null;
+
 const transportStats = {
   esaTapHits: 0,
   ariTapHits: 0,
@@ -39,6 +43,9 @@ export interface ArchiveTransportStatus {
   dataLinkBypassed: boolean;
   dataLinkBypassRemainingSec: number;
   lastDataLinkError: string | null;
+  esaTapBypassed: boolean;
+  esaTapBypassRemainingSec: number;
+  lastEsaTapError: string | null;
   mirrors: {
     esaTapHits: number;
     ariDr4TapHits: number;
@@ -49,12 +56,16 @@ export interface ArchiveTransportStatus {
 }
 
 export function getArchiveTransportStatus(): ArchiveTransportStatus {
-  const remainingMs = Math.max(0, dataLinkCircuitOpenUntil - Date.now());
+  const dlRemainingMs = Math.max(0, dataLinkCircuitOpenUntil - Date.now());
+  const tapRemainingMs = Math.max(0, esaTapCircuitOpenUntil - Date.now());
   return {
-    activePhotometrySource: remainingMs > 0 ? 'esa_cdn77_bulk' : 'esa_datalink',
-    dataLinkBypassed: remainingMs > 0,
-    dataLinkBypassRemainingSec: Math.ceil(remainingMs / 1000),
+    activePhotometrySource: dlRemainingMs > 0 ? 'esa_cdn77_bulk' : 'esa_datalink',
+    dataLinkBypassed: dlRemainingMs > 0,
+    dataLinkBypassRemainingSec: Math.ceil(dlRemainingMs / 1000),
     lastDataLinkError,
+    esaTapBypassed: tapRemainingMs > 0,
+    esaTapBypassRemainingSec: Math.ceil(tapRemainingMs / 1000),
+    lastEsaTapError,
     mirrors: {
       esaTapHits: transportStats.esaTapHits,
       ariDr4TapHits: transportStats.ariTapHits,
@@ -67,17 +78,39 @@ export function getArchiveTransportStatus(): ArchiveTransportStatus {
 
 function tripDataLinkCircuit(reason: string): void {
   const wasOpen = Date.now() < dataLinkCircuitOpenUntil;
-  dataLinkCircuitOpenUntil = Date.now() + 15 * 60 * 1000; // 15 minutes
+  dataLinkCircuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
   lastDataLinkError = reason;
   if (!wasOpen) {
     console.warn(
-      `[gaia-datalink] ESA DataLink unavailable (${reason}). Routing DR3 light curves & spectra through ESA CDN77 bulk edge (cdn.gea.esac.esa.int) for 15 min.`
+      `[gaia-datalink] ESA DataLink unavailable (${reason}). Pinning ESA CDN77 bulk edge (cdn.gea.esac.esa.int) for 60 min.`
     );
   }
 }
 
-function isDataLinkCircuitOpen(): boolean {
+export function isDataLinkCircuitOpen(): boolean {
   return Date.now() < dataLinkCircuitOpenUntil;
+}
+
+function tripEsaTapCircuit(reason: string): void {
+  const wasOpen = Date.now() < esaTapCircuitOpenUntil;
+  esaTapCircuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+  lastEsaTapError = reason;
+  if (!wasOpen) {
+    console.warn(
+      `[gaia-tap] ESA Gaia TAP unavailable (${reason}). Pinning ARI Heidelberg DR4 / NASA IRSA DR3 mirrors for 60 min.`
+    );
+  }
+}
+
+export function isEsaTapCircuitOpen(): boolean {
+  return Date.now() < esaTapCircuitOpenUntil;
+}
+
+export function getActiveTapMirrorLabel(release: GaiaRelease): string {
+  if (isEsaTapCircuitOpen()) {
+    return release === 'gaiadr4' ? 'ARI Heidelberg DR4 TAP' : 'NASA/Caltech IRSA DR3 TAP';
+  }
+  return `ESA ${release.toUpperCase()} TAP`;
 }
 
 export interface BenchmarkSpec {
@@ -238,19 +271,22 @@ async function fetchWithRetry(
 export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string, unknown>>> {
   const isDr4Query = /\bgaiadr4\./i.test(adql);
   const isMultiJoin = /\bJOIN\b/i.test(adql);
-  // ESA Gaia TAP has full B-tree indexes across all gaiadr4.* tables (1s multi-table joins).
-  // ARI Heidelberg is a fast German mirror for single-table DR4 queries & automatic failover if ESA spikes.
+  const esaBypassed = isEsaTapCircuitOpen();
+
+  // When ESA TAP circuit breaker is open, skip ESA entirely on DR4 queries so batches never stall re-probing ESA.
   const endpoints = isDr4Query
-    ? isMultiJoin
-      ? [
-          { url: GAIA_TAP_URL, label: 'ESA Gaia DR4 TAP', key: 'esa' as const, timeoutMs: 22000, retries: 1 },
-          { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 14000, retries: 0 },
-        ]
-      : [
-          { url: GAIA_TAP_URL, label: 'ESA Gaia DR4 TAP', key: 'esa' as const, timeoutMs: 14000, retries: 1 },
-          { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 14000, retries: 1 },
-        ]
-    : [{ url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const, timeoutMs: 25000, retries: 2 }];
+    ? esaBypassed
+      ? [{ url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 16000, retries: 1 }]
+      : isMultiJoin
+        ? [
+            { url: GAIA_TAP_URL, label: 'ESA Gaia DR4 TAP', key: 'esa' as const, timeoutMs: 14000, retries: 0 },
+            { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 14000, retries: 0 },
+          ]
+        : [
+            { url: GAIA_TAP_URL, label: 'ESA Gaia DR4 TAP', key: 'esa' as const, timeoutMs: 10000, retries: 0 },
+            { url: ARI_GAIA_TAP_URL, label: 'ARI Heidelberg DR4 TAP', key: 'ari' as const, timeoutMs: 16000, retries: 1 },
+          ]
+    : [{ url: GAIA_TAP_URL, label: 'ESA Gaia TAP', key: 'esa' as const, timeoutMs: 14000, retries: 1 }];
 
   let lastErr: unknown = null;
   for (const ep of endpoints) {
@@ -261,8 +297,12 @@ export async function runGaiaTapQuery(adql: string): Promise<Array<Record<string
       return rows;
     } catch (err) {
       lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (ep.key === 'esa') {
+        tripEsaTapCircuit(errMsg);
+      }
       if (endpoints.length > 1) {
-        console.warn(`[gaia-tap] ${ep.label} failed (${err instanceof Error ? err.message : String(err)}); failing over...`);
+        console.warn(`[gaia-tap] ${ep.label} failed (${errMsg}); failing over...`);
       }
     }
   }
@@ -912,27 +952,34 @@ export async function fetchCoMovingCompanions(
       AND gs.pmdec BETWEEN ${(star.pmDecMasYr - pmTol).toFixed(4)} AND ${(star.pmDecMasYr + pmTol).toFixed(4)}
   `;
 
+  const pmRa = star.pmRaMasYr;
+  const pmDec = star.pmDecMasYr;
+
   try {
     let rows: Array<Record<string, unknown>> = [];
-    try {
-      rows = await runGaiaTapQuery(adql);
-    } catch (esaErr) {
-      // If ESA TAP is overloaded on DR3, seamlessly fail over to NASA/Caltech IRSA's official gaia_dr3_source mirror
-      if (release === 'gaiadr3') {
-        const irsaAdql = `
-          SELECT TOP 12
-            source_id, ra, dec, parallax, parallax_error,
-            pmra, pmdec, phot_g_mean_mag, bp_rp, teff_gspphot, ruwe
-          FROM gaia_dr3_source
-          WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${ra}, ${dec}, ${maxRadiusDeg.toFixed(5)}))
-            AND source_id != ${safeId}
-            AND parallax BETWEEN ${(plx - plxTol).toFixed(4)} AND ${(plx + plxTol).toFixed(4)}
-            AND pmra BETWEEN ${(star.pmRaMasYr - pmTol).toFixed(4)} AND ${(star.pmRaMasYr + pmTol).toFixed(4)}
-            AND pmdec BETWEEN ${(star.pmDecMasYr - pmTol).toFixed(4)} AND ${(star.pmDecMasYr + pmTol).toFixed(4)}
-        `;
-        rows = await runIrsaTapQuery(irsaAdql);
-      } else {
-        throw esaErr;
+    const buildIrsaCompanionAdql = () => `
+      SELECT TOP 12
+        source_id, ra, dec, parallax, parallax_error,
+        pmra, pmdec, phot_g_mean_mag, bp_rp, teff_gspphot, ruwe
+      FROM gaia_dr3_source
+      WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ${ra}, ${dec}, ${maxRadiusDeg.toFixed(5)}))
+        AND source_id != ${safeId}
+        AND parallax BETWEEN ${(plx - plxTol).toFixed(4)} AND ${(plx + plxTol).toFixed(4)}
+        AND pmra BETWEEN ${(pmRa - pmTol).toFixed(4)} AND ${(pmRa + pmTol).toFixed(4)}
+        AND pmdec BETWEEN ${(pmDec - pmTol).toFixed(4)} AND ${(pmDec + pmTol).toFixed(4)}
+    `;
+    if (release === 'gaiadr3' && isEsaTapCircuitOpen()) {
+      rows = await runIrsaTapQuery(buildIrsaCompanionAdql());
+    } else {
+      try {
+        rows = await runGaiaTapQuery(adql);
+      } catch (esaErr) {
+        // If ESA TAP is overloaded on DR3, seamlessly fail over to NASA/Caltech IRSA's official gaia_dr3_source mirror
+        if (release === 'gaiadr3') {
+          rows = await runIrsaTapQuery(buildIrsaCompanionAdql());
+        } else {
+          throw esaErr;
+        }
       }
     }
     const companions: StellarCompanionComponent[] = [];
@@ -1096,7 +1143,7 @@ export async function prefetchDataLinkBatch(
           requests++;
 
           try {
-            const batchTimeout = 12_000;
+            const batchTimeout = 8_000;
             const resp = await withDataLinkSlot(() =>
               fetchWithRetry(url, { method: 'GET' }, batchTimeout, 0)
             );
@@ -1121,8 +1168,12 @@ export async function prefetchDataLinkBatch(
                 rowsById.set(id, list);
               }
             }
-            transportStats.dataLinkHits += rowsById.size;
-            for (const id of ids) markAttempted(type, release, id);
+            if (rowsById.size === 0 && ids.length >= 2) {
+              tripDataLinkCircuit('ESA DataLink returned empty product payload');
+            } else {
+              transportStats.dataLinkHits += rowsById.size;
+              for (const id of ids) markAttempted(type, release, id);
+            }
           } catch (err) {
             const msg = isAbortError(err) ? 'timed out' : err instanceof Error ? err.message : String(err);
             tripDataLinkCircuit(msg);
@@ -1519,46 +1570,157 @@ export async function fetchGaiaBatchMetadata(
     `;
   }
 
+  const runDr3IrsaFallback = async (): Promise<GaiaStarRecord[]> => {
+    const irsaCols = `
+      gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+      gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
+      gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+      gs.teff_gspphot, gs.logg_gspphot, gs.mh_gspphot, gs.radial_velocity,
+      gs.radial_velocity_error, gs.rv_amplitude_robust,
+      gs.has_epoch_photometry, gs.has_xp_sampled, gs.has_rvs,
+      ap.radius_flame, ap.radius_gspphot, ap.mass_flame, ap.lum_flame, ap.teff_gspspec
+    `;
+    let irsaWhere = `gs.source_id > ${cursorId} AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}`;
+    if (config.cohort === 'multi_sweep') {
+      irsaWhere += ` AND gs.parallax > 2.5 AND (gs.has_epoch_photometry = 'true' OR gs.has_xp_sampled = 'true')`;
+    } else if (config.cohort === 'spectral_survey') {
+      irsaWhere += ` AND gs.parallax > 2.0 AND gs.has_xp_sampled = 'true'`;
+    } else {
+      const raDeg = clampFinite(config.raDeg, 0, 360, 290.667);
+      const decDeg = clampFinite(config.decDeg, -90, 90, 44.5);
+      const radiusDeg = clampFinite(config.radiusDeg, 0.05, 5.0, 0.75);
+      irsaWhere = `1 = CONTAINS(POINT('ICRS', gs.ra, gs.dec), CIRCLE('ICRS', ${raDeg}, ${decDeg}, ${radiusDeg})) AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag} AND (gs.has_epoch_photometry = 'true' OR gs.has_xp_sampled = 'true') AND gs.source_id > ${cursorId}`;
+    }
+    const irsaAdql = `
+      SELECT TOP ${batchSize} ${irsaCols}
+      FROM gaia_dr3_source AS gs
+      LEFT JOIN gaia_dr3_astrophys_param AS ap ON gs.source_id = ap.source_id
+      WHERE ${irsaWhere}
+      ORDER BY gs.source_id ASC
+    `;
+    const irsaRows = await runIrsaTapQuery(irsaAdql);
+    return irsaRows.map((row) => mapTapRowToBaseStar(row, release));
+  };
+
+  const canUseIrsa =
+    config.cohort === 'multi_sweep' || config.cohort === 'sky_cone' || config.cohort === 'spectral_survey';
+
+  if (canUseIrsa && isEsaTapCircuitOpen()) {
+    return runDr3IrsaFallback();
+  }
+
   try {
     const rows = await runGaiaTapQuery(adql);
     return rows.map((row) => mapTapRowToBaseStar(row, release));
   } catch (esaErr) {
-    if (config.cohort === 'multi_sweep' || config.cohort === 'sky_cone' || config.cohort === 'spectral_survey') {
+    if (canUseIrsa) {
       console.warn(
         `[gaia-tap] ESA TAP failed for ${config.cohort}; failing over to NASA/Caltech IRSA gaia_dr3_source mirror.`
       );
-      const irsaCols = `
-        gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
-        gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
-        gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
-        gs.teff_gspphot, gs.logg_gspphot, gs.mh_gspphot, gs.radial_velocity,
-        gs.radial_velocity_error, gs.rv_amplitude_robust,
-        gs.has_epoch_photometry, gs.has_xp_sampled, gs.has_rvs,
-        ap.radius_flame, ap.radius_gspphot, ap.mass_flame, ap.lum_flame, ap.teff_gspspec
-      `;
-      let irsaWhere = `gs.source_id > ${cursorId} AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag}`;
-      if (config.cohort === 'multi_sweep') {
-        irsaWhere += ` AND gs.parallax > 2.5 AND (gs.has_epoch_photometry = 'true' OR gs.has_xp_sampled = 'true')`;
-      } else if (config.cohort === 'spectral_survey') {
-        irsaWhere += ` AND gs.parallax > 2.0 AND gs.has_xp_sampled = 'true'`;
-      } else {
-        const raDeg = clampFinite(config.raDeg, 0, 360, 290.667);
-        const decDeg = clampFinite(config.decDeg, -90, 90, 44.5);
-        const radiusDeg = clampFinite(config.radiusDeg, 0.05, 5.0, 0.75);
-        irsaWhere = `1 = CONTAINS(POINT('ICRS', gs.ra, gs.dec), CIRCLE('ICRS', ${raDeg}, ${decDeg}, ${radiusDeg})) AND gs.phot_g_mean_mag BETWEEN ${minMag} AND ${maxMag} AND (gs.has_epoch_photometry = 'true' OR gs.has_xp_sampled = 'true') AND gs.source_id > ${cursorId}`;
-      }
-      const irsaAdql = `
-        SELECT TOP ${batchSize} ${irsaCols}
-        FROM gaia_dr3_source AS gs
-        LEFT JOIN gaia_dr3_astrophys_param AS ap ON gs.source_id = ap.source_id
-        WHERE ${irsaWhere}
-        ORDER BY gs.source_id ASC
-      `;
-      const irsaRows = await runIrsaTapQuery(irsaAdql);
-      return irsaRows.map((row) => mapTapRowToBaseStar(row, release));
+      return runDr3IrsaFallback();
     }
     throw esaErr;
   }
+}
+
+// Fast parallel single-table DR4 hydration on ARI Heidelberg (avoids ARI's 6-table LEFT JOIN timeouts)
+async function hydrateDr4StarsViaAri(chunk: string[]): Promise<GaiaStarRecord[]> {
+  const idList = chunk.join(',');
+  const qSafe = async (adql: string): Promise<Array<Record<string, unknown>>> => {
+    try {
+      const rows = await runTapOnEndpoint(ARI_GAIA_TAP_URL, 'ARI Heidelberg DR4 TAP', adql, 14000, 1);
+      transportStats.ariTapHits++;
+      return rows;
+    } catch {
+      return [];
+    }
+  };
+
+  const [coreRows, nssRows, transitRows, massRows, multRows, compactRows] = await Promise.all([
+    qSafe(`
+      SELECT
+        source_id, ra, dec, parallax, parallax_error,
+        pmra, pmdec, pmra_error, pmdec_error,
+        phot_g_mean_mag, bp_rp, ruwe,
+        teff, logg, mh,
+        radial_velocity, radial_velocity_error,
+        phot_variable_best_class,
+        'True' AS has_epoch_photometry, 'True' AS has_xp_sampled, 'False' AS has_rvs
+      FROM gaiadr4.gaia_source
+      WHERE source_id IN (${idList})
+    `),
+    qSafe(`
+      SELECT
+        source_id, solution_type AS nss_solution_type,
+        period AS nss_period, period_error AS nss_period_error,
+        eccentricity AS nss_eccentricity, semi_amplitude_primary AS nss_semi_amplitude_primary,
+        a_thiele_innes, b_thiele_innes, f_thiele_innes, g_thiele_innes,
+        significance AS nss_significance
+      FROM gaiadr4.nss_two_body_orbit
+      WHERE source_id IN (${idList})
+    `),
+    qSafe(`
+      SELECT
+        source_id, transit_period, transit_reference_time,
+        transit_duration, transit_depth, num_in_transit
+      FROM gaiadr4.vari_planetary_transit
+      WHERE source_id IN (${idList})
+    `),
+    qSafe(`
+      SELECT
+        source_id, m1 AS dr4_m1, m2 AS dr4_m2, fluxratio AS dr4_fluxratio,
+        exoplanet_candidate_hrd_proba AS dr4_exoplanet_proba,
+        lowmass_candidate_hrd_proba AS dr4_lowmass_proba
+      FROM gaiadr4.nss_masses
+      WHERE source_id IN (${idList})
+    `),
+    qSafe(`
+      SELECT
+        source_id, number_of_pairs AS dr4_num_pairs, related_sources AS dr4_related_sources
+      FROM gaiadr4.nss_multiplicity
+      WHERE source_id IN (${idList})
+    `),
+    qSafe(`
+      SELECT
+        source_id, mod_min_mass_ratio AS dr4_compact_mass_ratio, period AS dr4_compact_period
+      FROM gaiadr4.vari_compact_companion
+      WHERE source_id IN (${idList})
+    `),
+  ]);
+
+  const indexBest = (rows: Array<Record<string, unknown>>, rankCol?: string) => {
+    const map = new Map<string, Record<string, unknown>>();
+    for (const r of rows) {
+      const id = String(r.source_id ?? '');
+      if (!id) continue;
+      const prev = map.get(id);
+      if (!prev) {
+        map.set(id, r);
+      } else if (rankCol && (toNum(r[rankCol]) ?? -Infinity) > (toNum(prev[rankCol]) ?? -Infinity)) {
+        map.set(id, r);
+      }
+    }
+    return map;
+  };
+
+  const nssById = indexBest(nssRows, 'nss_significance');
+  const transitById = indexBest(transitRows, 'num_in_transit');
+  const massById = indexBest(massRows, 'dr4_exoplanet_proba');
+  const multById = indexBest(multRows, 'dr4_num_pairs');
+  const compactById = indexBest(compactRows, 'dr4_compact_mass_ratio');
+
+  return coreRows.map((core) => {
+    const id = String(core.source_id ?? '');
+    const merged: Record<string, unknown> = {
+      ...core,
+      ...(nssById.get(id) ?? {}),
+      ...(transitById.get(id) ?? {}),
+      ...(massById.get(id) ?? {}),
+      ...(multById.get(id) ?? {}),
+      ...(compactById.get(id) ?? {}),
+    };
+    return mapTapRowToBaseStar(merged, 'gaiadr4');
+  });
 }
 
 let lastTapError: string | null = null;
@@ -1609,6 +1771,39 @@ export async function fetchStarsBySourceIds(
   // Chunk IN (...) clauses to 15 IDs so TAP returns reliably even under load
   for (let i = 0; i < uncachedIds.length; i += 15) {
     const chunk = uncachedIds.slice(i, i + 15);
+
+    // If ESA TAP circuit breaker is open, skip ESA immediately and hydrate on the pinned fast mirror!
+    if (isEsaTapCircuitOpen()) {
+      if (release === 'gaiadr4') {
+        const ariStars = await hydrateDr4StarsViaAri(chunk);
+        allStars.push(...ariStars);
+        continue;
+      }
+      try {
+        const irsaAdql = `
+          SELECT
+            gs.source_id, gs.ra, gs.dec, gs.parallax, gs.parallax_error,
+            gs.pmra, gs.pmdec, gs.pmra_error, gs.pmdec_error,
+            gs.phot_g_mean_mag, gs.bp_rp, gs.ruwe,
+            gs.teff_gspphot, gs.logg_gspphot, gs.mh_gspphot, gs.radial_velocity,
+            gs.radial_velocity_error, gs.rv_amplitude_robust,
+            gs.has_epoch_photometry, gs.has_xp_sampled, gs.has_rvs,
+            ap.radius_flame, ap.radius_gspphot, ap.mass_flame, ap.lum_flame, ap.teff_gspspec
+          FROM gaia_dr3_source AS gs
+          LEFT JOIN gaia_dr3_astrophys_param AS ap ON gs.source_id = ap.source_id
+          WHERE gs.source_id IN (${chunk.join(',')})
+        `;
+        const irsaRows = await runIrsaTapQuery(irsaAdql);
+        allStars.push(...irsaRows.map((row) => mapTapRowToBaseStar(row, release)));
+        continue;
+      } catch (irsaErr) {
+        console.warn(
+          `[gaia-tap] NASA IRSA DR3 lookup failed for ${chunk.length} source_id(s): ${irsaErr instanceof Error ? irsaErr.message : String(irsaErr)}`
+        );
+        continue;
+      }
+    }
+
     const adql = `
       SELECT
         ${coreCols},
@@ -1639,7 +1834,13 @@ export async function fetchStarsBySourceIds(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       lastTapError = msg;
-      if (release === 'gaiadr3') {
+      if (release === 'gaiadr4') {
+        const ariStars = await hydrateDr4StarsViaAri(chunk);
+        if (ariStars.length > 0) {
+          allStars.push(...ariStars);
+          continue;
+        }
+      } else {
         try {
           const irsaAdql = `
             SELECT
