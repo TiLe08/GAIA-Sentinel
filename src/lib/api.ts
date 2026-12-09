@@ -20,6 +20,7 @@ import type {
   StolasThreadDetail,
   StolasThreadSummary,
   LocalOllamaStatus,
+  ObservatoryCrossCheckResult,
   TriageStatus,
 } from '../shared/types.ts';
 
@@ -165,6 +166,26 @@ export const api = {
     requestJson<{ candidate: CandidateDetail }>(`/api/candidates/${id}/reanalyze`, {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+
+  refreshCandidateCatalogs: (id: number) =>
+    requestJson<{ candidate: CandidateDetail }>(`/api/candidates/${id}/refresh-catalogs`, {
+      method: 'POST',
+    }),
+
+  crossCheckObservatories: (id: number) =>
+    requestJson<{ crossCheck: ObservatoryCrossCheckResult }>(`/api/candidates/${id}/observatory-crosscheck`, {
+      method: 'POST',
+    }),
+
+  enrichCandidate: (id: number) =>
+    requestJson<{
+      candidate: CandidateDetail;
+      crossCheck: ObservatoryCrossCheckResult;
+      sourcesQueried: string[];
+      addedItems: string[];
+    }>(`/api/candidates/${id}/enrich`, {
+      method: 'POST',
     }),
 
   requestAiReview: (id: number) =>
@@ -426,7 +447,11 @@ export function classToneText(c: AnomalyClass): string {
 export function formatNoveltyLabel(n: NoveltyStatus): string {
   switch (n) {
     case 'known_planet':
-      return 'NASA Confirmed';
+      return 'Known Planet';
+    case 'known_compact':
+      return 'Known BH / Compact';
+    case 'known_candidate':
+      return 'Known Candidate';
     case 'known_binary':
       return 'Vetted Binary';
     default:

@@ -1422,47 +1422,99 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         });
       }
 
-      // 4. Circumstellar Dust / Debris Extinction Torus
-      let dustPoints: THREE.Points | null = null;
+      // 4. Circumstellar Dust / Debris Extinction Disk (physically scaled AU annulus + prograde Keplerian shear)
+      let dustGroup: THREE.Group | null = null;
+      let dustInnerPoints: THREE.Points | null = null;
+      let dustOuterPoints: THREE.Points | null = null;
+      let dustOuterSpanR = 0;
       if (isDust) {
-        const dustCount = isSoftwareGl ? 900 : 2200;
-        const dPos = new Float32Array(dustCount * 3);
-        const dCol = new Float32Array(dustCount * 3);
-        const warmDust = new THREE.Color(0xc27a3a);
-        const coolDust = new THREE.Color(0x645b54);
-        const dustInnerR = auToVisualRadius(Math.max(0.05, (physMeta.aAu ?? 0.2) * 0.8));
-        const dustWidth = Math.max(1.8, dustInnerR * 0.65);
+        const dustSublimationAu = Math.max(0.025, 0.07 * Math.sqrt(lum));
+        const dustAnchorAu =
+          physMeta.aAu && physMeta.aAu > 0
+            ? physMeta.aAu
+            : Math.max(dustSublimationAu * 1.45, hzInnerAu * 0.45);
+        const dustInnerAu = Math.max(dustSublimationAu, dustAnchorAu * 0.72);
+        const dustOuterAu = Math.max(dustInnerAu * 2.35, dustAnchorAu * 2.15);
 
-        for (let i = 0; i < dustCount; i++) {
-          const u = rand();
-          const angle =
-            u < 0.42
-              ? 0.6 + (rand() - 0.5) * 1.15
-              : rand() * Math.PI * 2;
-          const dist = dustInnerR + Math.pow(rand(), 0.85) * dustWidth;
-          const zGauss = (rand() + rand() + rand() - 1.5) * 0.28 * (dist / Math.max(4, dustInnerR));
-          dPos[i * 3] = Math.cos(angle) * dist;
-          dPos[i * 3 + 1] = zGauss;
-          dPos[i * 3 + 2] = Math.sin(angle) * dist;
+        const dustInnerR = Math.max(hostRadius * 1.75, auToVisualRadius(dustInnerAu));
+        const dustOuterR = Math.max(
+          dustInnerR + (isRealScale ? Math.max(hostRadius * 1.35, dustInnerR * 0.58) : 2.1),
+          auToVisualRadius(dustOuterAu)
+        );
+        const dustMidR = dustInnerR + (dustOuterR - dustInnerR) * 0.44;
+        const dustWidth = Math.max(0.4, dustOuterR - dustInnerR);
+        dustOuterSpanR = dustOuterR;
+        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, dustOuterR * 1.04);
 
-          const tempMix = Math.max(0, 1 - (dist - dustInnerR) / dustWidth);
-          tmpC.copy(coolDust).lerp(warmDust, tempMix * 0.75);
-          dCol[i * 3] = tmpC.r;
-          dCol[i * 3 + 1] = tmpC.g;
-          dCol[i * 3 + 2] = tmpC.b;
-        }
-        const dGeo = new THREE.BufferGeometry();
-        dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
-        dGeo.setAttribute('color', new THREE.BufferAttribute(dCol, 3));
-        const dMat = new THREE.PointsMaterial({
-          size: isRealScale ? 0.1 : 0.14,
-          vertexColors: true,
-          transparent: true,
-          opacity: 0.55,
-          depthWrite: false,
-        });
-        dustPoints = new THREE.Points(dGeo, dMat);
-        scene.add(dustPoints);
+        const warmDust = new THREE.Color(0xd98b43);
+        const midDust = new THREE.Color(0xa67349);
+        const coolDust = new THREE.Color(0x695f58);
+
+        const buildDustLayer = (
+          count: number,
+          rMin: number,
+          rMax: number,
+          clumpFrac: number,
+          clumpCenterAngle: number,
+          opacity: number,
+          sizeFactor: number
+        ): THREE.Points => {
+          const dPos = new Float32Array(count * 3);
+          const dCol = new Float32Array(count * 3);
+          const layerSpan = Math.max(0.25, rMax - rMin);
+
+          for (let i = 0; i < count; i++) {
+            const u = rand();
+            const angle =
+              u < clumpFrac
+                ? clumpCenterAngle + (rand() + rand() - 1) * 0.82
+                : rand() * Math.PI * 2;
+            const radialFrac = Math.pow(rand(), 0.88);
+            const dist = rMin + radialFrac * layerSpan;
+            // Physical flared disk scale height H(r) ~ 0.068 * r
+            const scaleHeight = dist * 0.068;
+            const yGauss = (rand() + rand() + rand() - 1.5) * scaleHeight;
+
+            dPos[i * 3] = Math.cos(angle) * dist;
+            dPos[i * 3 + 1] = yGauss;
+            dPos[i * 3 + 2] = Math.sin(angle) * dist;
+
+            const normR = Math.max(0, Math.min(1, (dist - dustInnerR) / dustWidth));
+            if (normR < 0.45) {
+              tmpC.copy(warmDust).lerp(midDust, normR / 0.45);
+            } else {
+              tmpC.copy(midDust).lerp(coolDust, (normR - 0.45) / 0.55);
+            }
+            const brightness = 0.78 + rand() * 0.28;
+            dCol[i * 3] = Math.min(1, tmpC.r * brightness);
+            dCol[i * 3 + 1] = Math.min(1, tmpC.g * brightness);
+            dCol[i * 3 + 2] = Math.min(1, tmpC.b * brightness);
+          }
+
+          const dGeo = new THREE.BufferGeometry();
+          dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
+          dGeo.setAttribute('color', new THREE.BufferAttribute(dCol, 3));
+          const ptSize = Math.max(0.055, Math.min(0.24, dustOuterR * sizeFactor));
+          const dMat = new THREE.PointsMaterial({
+            size: ptSize,
+            vertexColors: true,
+            transparent: true,
+            opacity,
+            depthWrite: false,
+          });
+          return new THREE.Points(dGeo, dMat);
+        };
+
+        dustGroup = new THREE.Group();
+        // Match orbital plane inclination convention from keplerPositionInPlane: y = +z*sin(i) => rotation.x = -inc
+        dustGroup.rotation.x = -primaryOrbitInc;
+
+        const innerCount = isSoftwareGl ? 520 : 1250;
+        const outerCount = isSoftwareGl ? 480 : 1150;
+        dustInnerPoints = buildDustLayer(innerCount, dustInnerR, dustMidR, 0.44, 0.65, 0.64, 0.0145);
+        dustOuterPoints = buildDustLayer(outerCount, dustMidR * 0.96, dustOuterR, 0.24, 2.1, 0.46, 0.0165);
+        dustGroup.add(dustInnerPoints, dustOuterPoints);
+        scene.add(dustGroup);
       }
 
       // 5. Hierarchical Multiple-Star System Companions (strictly non-crossing & ordered by semi-major axis)
@@ -1630,12 +1682,18 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       // --- Equatorial Astrometric Coordinate Grid & Vectors ---
       const maxOrbiterSpan = Math.max(
         8.5,
+        dustOuterSpanR > 0 ? dustOuterSpanR + 1.5 : 0,
         ...orbiters.map((o) => o.a * (1 + o.e) + 1.5)
       );
       const maxSystemSpan = isRealScale
-        ? Math.max(maxOrbiterSpan, Math.min(hzOuter + 1.5, primaryOrbitA * 3.8 + 4))
+        ? Math.max(maxOrbiterSpan, Math.min(hzOuter + 1.5, Math.max(primaryOrbitA, dustOuterSpanR) * 3.8 + 4))
         : Math.max(10.5, maxOrbiterSpan, hzOuter + 1.4);
-      const cameraMaxExtent = Math.max(maxSystemSpan, hzOuter + 4, ...orbiters.map((o) => o.a * (1 + o.e) + 4));
+      const cameraMaxExtent = Math.max(
+        maxSystemSpan,
+        hzOuter + 4,
+        dustOuterSpanR > 0 ? dustOuterSpanR + 4 : 0,
+        ...orbiters.map((o) => o.a * (1 + o.e) + 4)
+      );
 
       controls.minDistance = isRealScale ? Math.max(0.08, hostRadius * 2.2) : 3.5;
       controls.maxDistance = Math.max(95, cameraMaxExtent * 4.2);
@@ -1754,8 +1812,11 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           pMat.uniforms.uStarPos.value.set(hostX, hostY, hostZ);
         }
 
-        if (dustPoints) {
-          dustPoints.rotation.y = phaseRad * 0.28;
+        if (dustGroup) {
+          dustGroup.position.set(hostX, hostY, hostZ);
+          // Negative Y rotation in Three.js moves +X -> +Z -> -X -> -Z (prograde, matching keplerPositionInPlane)
+          if (dustInnerPoints) dustInnerPoints.rotation.y = -phaseRad * 0.52;
+          if (dustOuterPoints) dustOuterPoints.rotation.y = -phaseRad * 0.24;
         }
 
         // Direct DOM ephemeris update (every 4th frame, zero React re-renders)

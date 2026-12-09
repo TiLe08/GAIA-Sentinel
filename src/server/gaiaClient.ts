@@ -862,7 +862,7 @@ export function parseEpochPhotometryRows(rows: Array<Record<string, string>>): P
   return points;
 }
 
-function parseSpectrumRows(
+export function parseSpectrumRows(
   rows: Array<Record<string, string>>,
   kind: 'XP_SAMPLED' | 'RVS' = 'XP_SAMPLED'
 ): SpectrumPoint[] {

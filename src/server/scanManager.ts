@@ -32,7 +32,11 @@ import {
 import { generateAstrophysicalReview } from './geminiTriage.ts';
 import { predictWithActiveModel } from './mlEngine.ts';
 import { ensureStorageHeadroom } from './storage.ts';
-import { crossMatchNasaExoplanetArchive, fetchConfirmedPlanetGaiaIds } from './nasaClient.ts';
+import {
+  crossMatchNasaExoplanetArchive,
+  deriveNoveltyStatus,
+  fetchConfirmedPlanetGaiaIds,
+} from './nasaClient.ts';
 import type {
   BenchmarkRunRecord,
   BenchmarkTargetResult,
@@ -188,19 +192,14 @@ class ScanOrchestrator extends EventEmitter {
     });
     const mlScore = predictWithActiveModel(dsp.featureVector);
 
-    let noveltyStatus: CandidateSummary['noveltyStatus'] = 'novel';
-    const hasCatalogBinary = (nasaMatch.catalogHits ?? []).some((h) => h.category === 'binary_multiple');
-    if (nasaMatch.matched) {
-      noveltyStatus = 'known_planet';
-    } else if (dsp.primaryClass === 'eclipsing_binary' || hasCatalogBinary) {
-      noveltyStatus = 'known_binary';
-    }
+    const noveltyStatus = deriveNoveltyStatus(dsp.primaryClass, nasaMatch);
 
     const combinedScore =
       mlScore !== null ? Number((dsp.dspAnomalyScore * 0.6 + mlScore * 100 * 0.4).toFixed(2)) : dsp.dspAnomalyScore;
 
     const isInteresting =
       nasaMatch.matched ||
+      noveltyStatus === 'known_compact' ||
       dsp.multipleSystem.multiplicityOrder >= 3 ||
       (dsp.primaryClass !== 'quiet_star' &&
         (dsp.primaryClass !== 'eclipsing_binary' || combinedScore >= 55)) ||
