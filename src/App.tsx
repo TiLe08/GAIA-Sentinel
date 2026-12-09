@@ -6,21 +6,67 @@ import { GuideView } from './components/GuideView.tsx';
 import { InspectorView } from './components/InspectorView.tsx';
 import { MlTrainerView } from './components/MlTrainerView.tsx';
 import { ScannerView } from './components/ScannerView.tsx';
+import { StolasView } from './components/StolasView.tsx';
 import { api, type DashboardStats, type JobCheckpointRow } from './lib/api.ts';
 import type { ScanJobRecord, ScanStreamEvent } from './shared/types.ts';
 
-type WorkspaceTab = 'scanner' | 'discoveries' | 'inspector' | 'calibration' | 'guide';
+type WorkspaceTab = 'scanner' | 'discoveries' | 'inspector' | 'stolas' | 'calibration' | 'guide';
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'scanner', label: 'Scanner' },
   { id: 'discoveries', label: 'Discoveries' },
   { id: 'inspector', label: 'Inspector' },
+  { id: 'stolas', label: 'STOLAS' },
   { id: 'calibration', label: 'Calibration' },
-  { id: 'guide', label: 'Guide' },
+  { id: 'guide', label: 'Settings' },
 ];
 
+const VIEWED_STORAGE_KEY = 'gaia_sentinel_viewed_ids_v1';
+const LAST_INSPECTED_KEY = 'gaia_sentinel_last_inspected_v1';
+
+function readInitialRoute(): { tab: WorkspaceTab; candidateId: number | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawView = params.get('view');
+    const rawCand = params.get('candidate');
+    const parsedCand = rawCand && /^\d+$/.test(rawCand) ? Number(rawCand) : null;
+    const validTabs: WorkspaceTab[] = ['scanner', 'discoveries', 'inspector', 'stolas', 'calibration', 'guide'];
+    const tab: WorkspaceTab =
+      rawView && (validTabs as string[]).includes(rawView)
+        ? (rawView as WorkspaceTab)
+        : parsedCand
+          ? 'inspector'
+          : 'scanner';
+    return { tab, candidateId: parsedCand };
+  } catch {
+    return { tab: 'scanner', candidateId: null };
+  }
+}
+
+function loadViewedIds(): number[] {
+  try {
+    const raw = localStorage.getItem(VIEWED_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((n): n is number => typeof n === 'number' && Number.isInteger(n)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLastInspectedId(): number | null {
+  try {
+    const raw = localStorage.getItem(LAST_INSPECTED_KEY);
+    if (!raw || !/^\d+$/.test(raw)) return null;
+    return Number(raw);
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('scanner');
+  const initialRoute = readInitialRoute();
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialRoute.tab);
   const [calibrationSubTab, setCalibrationSubTab] = useState<'benchmark' | 'ml'>('benchmark');
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [jobs, setJobs] = useState<ScanJobRecord[]>([]);
@@ -28,7 +74,21 @@ export default function App() {
   const [activeJob, setActiveJob] = useState<ScanJobRecord | null>(null);
   const [checkpoints, setCheckpoints] = useState<JobCheckpointRow[]>([]);
   const [liveEvents, setLiveEvents] = useState<ScanStreamEvent[]>([]);
-  const [selectedCandidateId, setSelectedCandidateId] = useState<number | null>(null);
+  const [selectedCandidateId, setSelectedCandidateId] = useState<number | null>(
+    initialRoute.candidateId ?? loadLastInspectedId()
+  );
+  const [lastInspectedId, setLastInspectedId] = useState<number | null>(
+    initialRoute.candidateId ?? loadLastInspectedId()
+  );
+  const [viewedCandidateIds, setViewedCandidateIds] = useState<number[]>(() => {
+    const existing = loadViewedIds();
+    if (initialRoute.candidateId && !existing.includes(initialRoute.candidateId)) {
+      return [...existing, initialRoute.candidateId].slice(-300);
+    }
+    return existing;
+  });
+  const [discoveryQueueIds, setDiscoveryQueueIds] = useState<number[]>([]);
+  const [stolasCandidateId, setStolasCandidateId] = useState<number | null>(null);
   const [exportingReport, setExportingReport] = useState<'download' | 'copy' | null>(null);
   const [reportNotice, setReportNotice] = useState<string | null>(null);
   const [includeLiveProbe, setIncludeLiveProbe] = useState(true);
@@ -104,10 +164,10 @@ export default function App() {
       return;
     }
 
-    // No job exists yet: spin up a default live Gaia DR3 All-in-One Multi-Target Sweep
+    // No job exists yet: spin up a default live Gaia DR4 All-in-One Multi-Target Sweep
     const { job } = await api.createScan({
-      name: 'Gaia DR3 All-in-One Multi-Target Sweep',
-      release: 'gaiadr3',
+      name: 'Gaia DR4 All-in-One Multi-Target Sweep',
+      release: 'gaiadr4',
       cohort: 'multi_sweep',
       batchSize: 6,
       maxStars: 24,
@@ -126,9 +186,50 @@ export default function App() {
     await refreshGlobalState();
   };
 
+  const markCandidateViewed = useCallback((id: number) => {
+    setLastInspectedId(id);
+    try {
+      localStorage.setItem(LAST_INSPECTED_KEY, String(id));
+    } catch {
+      // ignore storage quota errors
+    }
+    setViewedCandidateIds((prev) => {
+      if (prev.includes(id)) return prev;
+      const next = [...prev, id].slice(-300);
+      try {
+        localStorage.setItem(VIEWED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Keep URL query params synced so refreshing or copying URL preserves active view & candidate
+  useEffect(() => {
+    try {
+      const qs = new URLSearchParams();
+      if (activeTab !== 'scanner') qs.set('view', activeTab);
+      if (activeTab === 'inspector' && selectedCandidateId) {
+        qs.set('candidate', String(selectedCandidateId));
+      }
+      const search = qs.toString();
+      const nextUrl = search ? `${window.location.pathname}?${search}` : window.location.pathname;
+      window.history.replaceState(null, '', nextUrl);
+    } catch {
+      // ignore in restricted iframe environments
+    }
+  }, [activeTab, selectedCandidateId]);
+
   const handleInspectCandidate = (id: number) => {
     setSelectedCandidateId(id);
+    markCandidateViewed(id);
     setActiveTab('inspector');
+  };
+
+  const handleTalkToStolas = (candidateId: number) => {
+    setStolasCandidateId(candidateId);
+    setActiveTab('stolas');
   };
 
   const handleExportCalibrationReport = async (mode: 'download' | 'copy') => {
@@ -239,7 +340,11 @@ export default function App() {
 
         {activeTab === 'discoveries' && (
           <DiscoveriesView
+            lastInspectedId={lastInspectedId}
+            viewedCandidateIds={viewedCandidateIds}
             onInspectCandidate={handleInspectCandidate}
+            onTalkToStolas={handleTalkToStolas}
+            onDiscoveryListChanged={setDiscoveryQueueIds}
             onStatsChanged={() => void refreshGlobalState()}
           />
         )}
@@ -247,9 +352,23 @@ export default function App() {
         {activeTab === 'inspector' && (
           <InspectorView
             candidateId={selectedCandidateId}
-            onSelectCandidateId={(id) => setSelectedCandidateId(id)}
+            discoveryQueueIds={discoveryQueueIds}
+            onSelectCandidateId={(id) => {
+              setSelectedCandidateId(id);
+              markCandidateViewed(id);
+            }}
             onNavigateDiscoveries={() => setActiveTab('discoveries')}
+            onNavigateGuide={() => setActiveTab('guide')}
+            onTalkToStolas={handleTalkToStolas}
             onStatsChanged={() => void refreshGlobalState()}
+          />
+        )}
+
+        {activeTab === 'stolas' && (
+          <StolasView
+            initialCandidateId={stolasCandidateId}
+            onConsumedInitialCandidate={() => setStolasCandidateId(null)}
+            onInspectCandidate={handleInspectCandidate}
           />
         )}
 
@@ -335,6 +454,8 @@ export default function App() {
 
         {activeTab === 'guide' && (
           <GuideView
+            geminiConfigured={Boolean(stats?.geminiConfigured)}
+            databasePath={stats?.databasePath}
             onNavigateScanner={() => setActiveTab('scanner')}
             onNavigateDiscoveries={() => setActiveTab('discoveries')}
             onNavigateCalibration={() => {

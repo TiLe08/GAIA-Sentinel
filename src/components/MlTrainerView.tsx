@@ -7,6 +7,7 @@ import {
   type GpuHardwareInfo,
 } from '../lib/webgpuTrainer.ts';
 import type {
+  GaiaRelease,
   MlModelRecord,
   MlPoolSummary,
   MlSeedProgress,
@@ -22,6 +23,7 @@ interface MlTrainerViewProps {
 type ComputeBackend = 'webgpu' | 'server_cpu';
 
 interface MlUiPreferences {
+  harvestRelease: GaiaRelease;
   harvestTarget: number;
   replaceSeeded: boolean;
   modelName: string;
@@ -36,12 +38,13 @@ interface MlUiPreferences {
   computeBackend: ComputeBackend | null;
 }
 
-const PREFS_STORAGE_KEY = 'gaia_sentinel_ml_prefs_v1';
+const PREFS_STORAGE_KEY = 'gaia_sentinel_ml_prefs_v2';
 
 const DEFAULT_PREFS: MlUiPreferences = {
+  harvestRelease: 'gaiadr4',
   harvestTarget: 500,
   replaceSeeded: false,
-  modelName: 'Gaia-Ensemble-MLP-v4',
+  modelName: 'Gaia-DR4-Ensemble-MLP',
   useAllSamples: true,
   customTrainCount: 500,
   continueTraining: false,
@@ -59,6 +62,7 @@ function loadSavedPrefs(): MlUiPreferences {
     if (!raw) return DEFAULT_PREFS;
     const parsed = JSON.parse(raw) as Partial<MlUiPreferences>;
     return {
+      harvestRelease: parsed.harvestRelease === 'gaiadr3' ? 'gaiadr3' : 'gaiadr4',
       harvestTarget:
         typeof parsed.harvestTarget === 'number' && Number.isFinite(parsed.harvestTarget)
           ? Math.min(25000, Math.max(24, Math.round(parsed.harvestTarget)))
@@ -132,7 +136,8 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
   );
   const userPickedBackendRef = useRef<boolean>(initialPrefs.computeBackend !== null);
 
-  // Step 1: Persistent Gaia DR3 dataset harvesting controls
+  // Step 1: Persistent Gaia DR4 / DR3 dataset harvesting controls
+  const [harvestRelease, setHarvestRelease] = useState<GaiaRelease>(initialPrefs.harvestRelease);
   const [harvestTarget, setHarvestTarget] = useState<number>(initialPrefs.harvestTarget);
   const [replaceSeeded, setReplaceSeeded] = useState<boolean>(initialPrefs.replaceSeeded);
   const [seedProgress, setSeedProgress] = useState<MlSeedProgress | null>(null);
@@ -161,6 +166,7 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
   useEffect(() => {
     try {
       const toSave: MlUiPreferences = {
+        harvestRelease,
         harvestTarget,
         replaceSeeded,
         modelName,
@@ -179,6 +185,7 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
       // ignore quota errors
     }
   }, [
+    harvestRelease,
     harvestTarget,
     replaceSeeded,
     modelName,
@@ -285,7 +292,7 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
             const b = s.breakdown;
             const stoppedNote = s.stoppedEarly ? ' (stopped early — saved all harvested stars)' : '';
             setNotice(
-              `Harvested ${s.addedCount.toLocaleString()} live Gaia DR3 + NASA stars${stoppedNote} (${b.confirmedPlanets} planets · ${b.compactBinaries} BH · ${b.eclipsingBinaries} EB · ${b.variableDecoys} variables · ${b.ordinaryBinaries} SB1 · ${b.quietControls} quiet). Pool now holds ${res.poolSummary.total.toLocaleString()} stars.`
+              `Harvested ${s.addedCount.toLocaleString()} live Gaia ${harvestRelease === 'gaiadr4' ? 'DR4' : 'DR3'} + NASA stars${stoppedNote} (${b.confirmedPlanets} planets · ${b.compactBinaries} BH · ${b.eclipsingBinaries} EB · ${b.variableDecoys} variables · ${b.ordinaryBinaries} SB1 · ${b.quietControls} quiet). Pool now holds ${res.poolSummary.total.toLocaleString()} stars.`
             );
           }
           void loadStatus();
@@ -389,6 +396,7 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
         mode,
         targetCount: harvestTarget,
         replaceSeeded,
+        release: harvestRelease,
       });
       setSeedProgress(res.progress);
       prevSeedActiveRef.current = res.progress.active;
@@ -540,7 +548,7 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
             Neural Ensemble Lab
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-slate-400">
-            Adaptive MLP ensemble (scales automatically from 24→12→6 up to 24→64→32→1 at 4,000+ stars)
+            Adaptive MLP ensemble (scales automatically from 32→12→6 up to 32→64→32→1 at 4,000+ stars)
             with SGDR multi-round training, WebGPU local GPU compute, and zero-bloat feature storage.
           </p>
         </div>
@@ -561,8 +569,39 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
             {poolSummary.manualLabels > 0 ? ` · ${poolSummary.manualLabels} manual` : ''}
           </div>
 
-          {/* Preset & Custom Harvest Count up to 25,000 */}
+          {/* Release, Preset & Custom Harvest Count up to 25,000 */}
           <div className="space-y-2 border border-[#1C2633] bg-[#070B10] p-2.5">
+            <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
+              <button
+                type="button"
+                disabled={isSeeding}
+                onClick={() => setHarvestRelease('gaiadr4')}
+                className={`border px-2 py-1 text-center transition-colors disabled:opacity-50 ${
+                  harvestRelease === 'gaiadr4'
+                    ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-300 font-semibold'
+                    : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
+                }`}
+              >
+                Confirmed → DR4
+              </button>
+              <button
+                type="button"
+                disabled={isSeeding}
+                onClick={() => setHarvestRelease('gaiadr3')}
+                className={`border px-2 py-1 text-center transition-colors disabled:opacity-50 ${
+                  harvestRelease === 'gaiadr3'
+                    ? 'border-amber-500/70 bg-amber-500/15 text-amber-300 font-semibold'
+                    : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
+                }`}
+              >
+                Confirmed → DR3
+              </button>
+            </div>
+            <p className="text-[11px] leading-snug text-slate-500">
+              {harvestRelease === 'gaiadr4'
+                ? 'Ground-truth labels from NASA Exoplanet Archive, Gaia BH1–BH3 & vetted DR3 planets, measured in Gaia DR4 (5.5-yr) features to prevent domain shift.'
+                : 'Ground-truth labels from NASA Exoplanet Archive & vetted Gaia DR3 catalogs measured in DR3 (34-mo) features.'}
+            </p>
             <div className="flex items-center justify-between font-mono text-[11px] text-slate-300">
               <span>Harvest Target (Multi-Wave)</span>
               <span className="tabular-nums text-emerald-400">{harvestTarget.toLocaleString()} stars</span>
@@ -650,8 +689,8 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
               <Database className="h-3.5 w-3.5" />
               <span>
                 {replaceSeeded
-                  ? `Rebuild Pool (${harvestTarget.toLocaleString()} Gaia DR3 Stars)`
-                  : `Harvest +${harvestTarget.toLocaleString()} Gaia DR3 Stars`}
+                  ? `Rebuild Pool (${harvestTarget.toLocaleString()} Gaia ${harvestRelease === 'gaiadr4' ? 'DR4' : 'DR3'} Stars)`
+                  : `Harvest +${harvestTarget.toLocaleString()} Gaia ${harvestRelease === 'gaiadr4' ? 'DR4' : 'DR3'} Stars`}
               </span>
             </button>
           ) : (

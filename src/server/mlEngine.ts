@@ -220,13 +220,15 @@ function predictFromWeights(featureVector: number[], weights: AnySavedWeights): 
   prob: number;
   uncertainty: number;
 } | null {
-  if (featureVector.length !== weights.inputDim) return null;
+  if (featureVector.length < weights.inputDim) return null;
+  const aligned =
+    featureVector.length === weights.inputDim ? featureVector : featureVector.slice(0, weights.inputDim);
 
   if (isEnsembleWeights(weights)) {
     if (weights.members.length === 0) return null;
     const probs: number[] = [];
     for (const member of weights.members) {
-      const xNorm = normalizeFeatures(featureVector, member.mean, member.std);
+      const xNorm = normalizeFeatures(aligned, member.mean, member.std);
       const { prob } = forwardSingle(xNorm, member, weights.inputDim, weights.h1Dim, weights.h2Dim);
       probs.push(prob);
     }
@@ -237,7 +239,7 @@ function predictFromWeights(featureVector: number[], weights: AnySavedWeights): 
     return { prob: calibratedProb, uncertainty: Math.sqrt(variance) };
   }
 
-  const xNorm = normalizeFeatures(featureVector, weights.mean, weights.std);
+  const xNorm = normalizeFeatures(aligned, weights.mean, weights.std);
   const { prob } = forwardSingle(xNorm, weights, weights.inputDim, weights.h1Dim, weights.h2Dim);
   return { prob, uncertainty: 0 };
 }
@@ -719,7 +721,7 @@ function calibrateDecisionThreshold(scores: Array<{ prob: number; y: number }>):
   let bestObjective = -1;
   let bestCounts = { tp: 0, fp: 0, tn: 0, fn: 0, accuracy: 0, precision: 0, recall: 0, f1: 0 };
 
-  for (let step = 34; step <= 66; step += 2) {
+  for (let step = 22; step <= 78; step += 2) {
     const t = step / 100;
     let tp = 0;
     let fp = 0;
@@ -855,25 +857,22 @@ function buildStratifiedFolds(
 ): MlTrainingSampleRecord[][] {
   const folds: MlTrainingSampleRecord[][] = Array.from({ length: kFolds }, () => []);
 
-  // Deterministic fold assignment by Gaia source_id hash guarantees that when a user
-  // harvests more stars and clicks "Continue Training", fold k's parent weights never
-  // previously trained on fold k's validation stars.
+  // Truly stratified deterministic fold assignment by (label, subCategory) ordered by
+  // Gaia source_id hash so every fold has balanced positives/negatives and astronomical classes
+  const buckets = new Map<string, MlTrainingSampleRecord[]>();
   for (const s of samples) {
-    const foldIdx = hashSourceId32(s.sourceId) % kFolds;
-    folds[foldIdx].push(s);
+    const key = `${s.label}:${s.subCategory}`;
+    const list = buckets.get(key) ?? [];
+    list.push(s);
+    buckets.set(key, list);
   }
-
-  // Safety guard for tiny pools: ensure every fold has at least 1 star
-  for (let f = 0; f < kFolds; f++) {
-    if (folds[f].length === 0) {
-      let largestIdx = 0;
-      for (let g = 1; g < kFolds; g++) {
-        if (folds[g].length > folds[largestIdx].length) largestIdx = g;
-      }
-      if (folds[largestIdx].length > 1) {
-        const moved = folds[largestIdx].pop();
-        if (moved) folds[f].push(moved);
-      }
+  let cursor = 0;
+  for (const key of Array.from(buckets.keys()).sort()) {
+    const bucket = buckets.get(key)!;
+    bucket.sort((a, b) => hashSourceId32(a.sourceId) - hashSourceId32(b.sourceId));
+    for (const s of bucket) {
+      folds[cursor % kFolds].push(s);
+      cursor++;
     }
   }
   return folds;

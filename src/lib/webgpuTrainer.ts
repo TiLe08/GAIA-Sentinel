@@ -41,8 +41,16 @@ interface WebGpuCommandEncoder {
 
 interface WebGpuDevice {
   createShaderModule: (desc: { code: string }) => unknown;
+  createBindGroupLayout: (desc: {
+    entries: Array<{
+      binding: number;
+      visibility: number;
+      buffer: { type: 'uniform' | 'storage' | 'read-only-storage' };
+    }>;
+  }) => unknown;
+  createPipelineLayout: (desc: { bindGroupLayouts: unknown[] }) => unknown;
   createComputePipeline: (desc: {
-    layout: 'auto';
+    layout: unknown;
     compute: { module: unknown; entryPoint: string };
   }) => { getBindGroupLayout: (idx: number) => unknown };
   createBuffer: (desc: { size: number; usage: number; mappedAtCreation?: boolean }) => WebGpuBuffer;
@@ -51,6 +59,8 @@ interface WebGpuDevice {
     entries: Array<{ binding: number; resource: { buffer: WebGpuBuffer } }>;
   }) => unknown;
   createCommandEncoder: () => WebGpuCommandEncoder;
+  pushErrorScope?: (filter: 'validation' | 'out-of-memory' | 'internal') => void;
+  popErrorScope?: () => Promise<{ message?: string } | null>;
   queue: {
     writeBuffer: (buf: WebGpuBuffer, offset: number, data: ArrayBufferView) => void;
     submit: (cmds: unknown[]) => void;
@@ -73,6 +83,7 @@ const GPUBufferUsage = {
   STORAGE: 0x0080,
 };
 const GPUMapMode = { READ: 0x0001 };
+const GPUShaderStage = { COMPUTE: 0x0004 };
 
 export interface GpuHardwareInfo {
   available: boolean;
@@ -169,12 +180,7 @@ struct TrainParams {
 @group(0) @binding(4) var<storage, read_write> W: array<f32>;
 @group(0) @binding(5) var<storage, read_write> M_buf: array<f32>;
 @group(0) @binding(6) var<storage, read_write> V_buf: array<f32>;
-@group(0) @binding(7) var<storage, read_write> BatchX: array<f32>;
-@group(0) @binding(8) var<storage, read_write> BatchA1: array<f32>;
-@group(0) @binding(9) var<storage, read_write> BatchA2: array<f32>;
-@group(0) @binding(10) var<storage, read_write> BatchDZ1: array<f32>;
-@group(0) @binding(11) var<storage, read_write> BatchDZ2: array<f32>;
-@group(0) @binding(12) var<storage, read_write> BatchDLogit: array<f32>;
+@group(0) @binding(7) var<storage, read_write> Scratch: array<f32>;
 
 fn pcg_hash(input: u32) -> u32 {
   var state = input * 747796405u + 2891336453u;
@@ -200,7 +206,8 @@ fn sigmoid_safe(x: f32) -> f32 {
 @compute @workgroup_size(64)
 fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
   let b = gid.x;
-  if (b >= P.batchLen) { return; }
+  let B = P.batchLen;
+  if (b >= B) { return; }
 
   let inDim = P.inputDim;
   let h1 = P.h1Dim;
@@ -212,17 +219,27 @@ fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
   let offW3 = offB2 + h2;
   let offB3 = offW3 + h2;
 
+  // Packed Scratch layout: [BatchX | BatchA1 | BatchA2 | BatchDZ1 | BatchDZ2 | BatchDLogit]
+  let offBX = 0u;
+  let offBA1 = offBX + B * inDim;
+  let offBA2 = offBA1 + B * h1;
+  let offBDZ1 = offBA2 + B * h2;
+  let offBDZ2 = offBDZ1 + B * h1;
+  let offBDLogit = offBDZ2 + B * h2;
+
   let sampleIdx = OrderBuf[P.batchOffset + b];
   let xBase = sampleIdx * inDim;
-  let bxBase = b * inDim;
-  let a1Base = b * h1;
-  let a2Base = b * h2;
+  let bxBase = offBX + b * inDim;
+  let a1Base = offBA1 + b * h1;
+  let a2Base = offBA2 + b * h2;
+  let dz1Base = offBDZ1 + b * h1;
+  let dz2Base = offBDZ2 + b * h2;
   let baseSeed = P.rngSeed ^ (b * 2654435761u);
 
-  // Copy augmented features into batch scratch
+  // Copy augmented features into packed scratch
   for (var i: u32 = 0u; i < inDim; i = i + 1u) {
     let jitter = rand_approx_normal(baseSeed + i * 17u) * P.jitterSigma;
-    BatchX[bxBase + i] = X_train[xBase + i] + jitter;
+    Scratch[bxBase + i] = X_train[xBase + i] + jitter;
   }
 
   let keep1 = max(0.05, 1.0 - P.dropout1);
@@ -230,12 +247,12 @@ fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
   let keep2 = max(0.05, 1.0 - P.dropout2);
   let invKeep2 = 1.0 / keep2;
 
-  // Layer 1 forward (storing mask*deriv in BatchDZ1 temporarily)
+  // Layer 1 forward (storing mask*deriv in DZ1 slice temporarily)
   for (var j: u32 = 0u; j < h1; j = j + 1u) {
     var sum = W[offB1 + j];
     let wRow = j * inDim;
     for (var i: u32 = 0u; i < inDim; i = i + 1u) {
-      sum = sum + W[wRow + i] * BatchX[bxBase + i];
+      sum = sum + W[wRow + i] * Scratch[bxBase + i];
     }
     var deriv: f32 = 0.02;
     var act: f32 = sum * 0.02;
@@ -253,8 +270,8 @@ fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
         deriv = deriv * invKeep1;
       }
     }
-    BatchA1[a1Base + j] = act;
-    BatchDZ1[a1Base + j] = deriv;
+    Scratch[a1Base + j] = act;
+    Scratch[dz1Base + j] = deriv;
   }
 
   // Layer 2 forward
@@ -263,7 +280,7 @@ fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum = W[offB2 + k];
     let wRow = offW2 + k * h1;
     for (var j: u32 = 0u; j < h1; j = j + 1u) {
-      sum = sum + W[wRow + j] * BatchA1[a1Base + j];
+      sum = sum + W[wRow + j] * Scratch[a1Base + j];
     }
     var deriv: f32 = 0.02;
     var act: f32 = sum * 0.02;
@@ -281,8 +298,8 @@ fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
         deriv = deriv * invKeep2;
       }
     }
-    BatchA2[a2Base + k] = act;
-    BatchDZ2[a2Base + k] = deriv;
+    Scratch[a2Base + k] = act;
+    Scratch[dz2Base + k] = deriv;
     logit = logit + W[offW3 + k] * act;
   }
 
@@ -295,22 +312,22 @@ fn forward_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     sWeight = P.posWeight;
   }
   let dLogit = (prob - ySmooth) * sWeight;
-  BatchDLogit[b] = dLogit;
+  Scratch[offBDLogit + b] = dLogit;
 
   // Layer 2 backward
   for (var k: u32 = 0u; k < h2; k = k + 1u) {
-    let deriv2 = BatchDZ2[a2Base + k];
-    BatchDZ2[a2Base + k] = dLogit * W[offW3 + k] * deriv2;
+    let deriv2 = Scratch[dz2Base + k];
+    Scratch[dz2Base + k] = dLogit * W[offW3 + k] * deriv2;
   }
 
   // Layer 1 backward
   for (var j: u32 = 0u; j < h1; j = j + 1u) {
     var dA1: f32 = 0.0;
     for (var k: u32 = 0u; k < h2; k = k + 1u) {
-      dA1 = dA1 + BatchDZ2[a2Base + k] * W[offW2 + k * h1 + j];
+      dA1 = dA1 + Scratch[dz2Base + k] * W[offW2 + k * h1 + j];
     }
-    let deriv1 = BatchDZ1[a1Base + j];
-    BatchDZ1[a1Base + j] = dA1 * deriv1;
+    let deriv1 = Scratch[dz1Base + j];
+    Scratch[dz1Base + j] = dA1 * deriv1;
   }
 }
 
@@ -319,6 +336,7 @@ fn reduce_and_adamw(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p = gid.x;
   if (p >= P.totalParams) { return; }
 
+  let B = P.batchLen;
   let inDim = P.inputDim;
   let h1 = P.h1Dim;
   let h2 = P.h2Dim;
@@ -328,6 +346,13 @@ fn reduce_and_adamw(@builtin(global_invocation_id) gid: vec3<u32>) {
   let offW3 = offB2 + h2;
   let offB3 = offW3 + h2;
 
+  let offBX = 0u;
+  let offBA1 = offBX + B * inDim;
+  let offBA2 = offBA1 + B * h1;
+  let offBDZ1 = offBA2 + B * h2;
+  let offBDZ2 = offBDZ1 + B * h1;
+  let offBDLogit = offBDZ2 + B * h2;
+
   var grad: f32 = 0.0;
   var applyDecay: bool = false;
 
@@ -335,46 +360,46 @@ fn reduce_and_adamw(@builtin(global_invocation_id) gid: vec3<u32>) {
     // W1[j, i]
     let j = p / inDim;
     let i = p - j * inDim;
-    for (var b: u32 = 0u; b < P.batchLen; b = b + 1u) {
-      grad = grad + BatchDZ1[b * h1 + j] * BatchX[b * inDim + i];
+    for (var b: u32 = 0u; b < B; b = b + 1u) {
+      grad = grad + Scratch[offBDZ1 + b * h1 + j] * Scratch[offBX + b * inDim + i];
     }
     applyDecay = true;
   } else if (p < offW2) {
     // b1[j]
     let j = p - offB1;
-    for (var b: u32 = 0u; b < P.batchLen; b = b + 1u) {
-      grad = grad + BatchDZ1[b * h1 + j];
+    for (var b: u32 = 0u; b < B; b = b + 1u) {
+      grad = grad + Scratch[offBDZ1 + b * h1 + j];
     }
   } else if (p < offB2) {
     // W2[k, j]
     let rel = p - offW2;
     let k = rel / h1;
     let j = rel - k * h1;
-    for (var b: u32 = 0u; b < P.batchLen; b = b + 1u) {
-      grad = grad + BatchDZ2[b * h2 + k] * BatchA1[b * h1 + j];
+    for (var b: u32 = 0u; b < B; b = b + 1u) {
+      grad = grad + Scratch[offBDZ2 + b * h2 + k] * Scratch[offBA1 + b * h1 + j];
     }
     applyDecay = true;
   } else if (p < offW3) {
     // b2[k]
     let k = p - offB2;
-    for (var b: u32 = 0u; b < P.batchLen; b = b + 1u) {
-      grad = grad + BatchDZ2[b * h2 + k];
+    for (var b: u32 = 0u; b < B; b = b + 1u) {
+      grad = grad + Scratch[offBDZ2 + b * h2 + k];
     }
   } else if (p < offB3) {
     // W3[k]
     let k = p - offW3;
-    for (var b: u32 = 0u; b < P.batchLen; b = b + 1u) {
-      grad = grad + BatchDLogit[b] * BatchA2[b * h2 + k];
+    for (var b: u32 = 0u; b < B; b = b + 1u) {
+      grad = grad + Scratch[offBDLogit + b] * Scratch[offBA2 + b * h2 + k];
     }
     applyDecay = true;
   } else {
     // b3
-    for (var b: u32 = 0u; b < P.batchLen; b = b + 1u) {
-      grad = grad + BatchDLogit[b];
+    for (var b: u32 = 0u; b < B; b = b + 1u) {
+      grad = grad + Scratch[offBDLogit + b];
     }
   }
 
-  let g = clamp(grad / f32(max(1u, P.batchLen)), -5.0, 5.0);
+  let g = clamp(grad / f32(max(1u, B)), -5.0, 5.0);
   let beta1: f32 = 0.9;
   let beta2: f32 = 0.999;
   let eps: f32 = 1e-8;
@@ -645,7 +670,7 @@ function calibrateThreshold(scores: Array<{ prob: number; y: number }>) {
   let bestThreshold = 0.5;
   let bestObj = -1;
   let best = { tp: 0, fp: 0, tn: 0, fn: 0, accuracy: 0, precision: 0, recall: 0, f1: 0 };
-  for (let step = 34; step <= 66; step += 2) {
+  for (let step = 22; step <= 78; step += 2) {
     const t = step / 100;
     let tp = 0;
     let fp = 0;
@@ -824,7 +849,9 @@ class WebGpuTrainingController {
 
       const inputDim = featureNames.length;
       const parentWeights =
-        req.continueFromActiveModel && datasetRes.activeWeights?.version === 2
+        req.continueFromActiveModel &&
+        datasetRes.activeWeights?.version === 2 &&
+        datasetRes.activeWeights.inputDim === inputDim
           ? datasetRes.activeWeights
           : null;
       const generation = parentWeights ? (parentWeights.generation ?? 1) + 1 : 1;
@@ -864,30 +891,62 @@ class WebGpuTrainingController {
       this.progress.totalRounds = totalRounds;
       this.progress.maxEpochs = epochs;
 
-      // Deterministic K-fold split matching server engine
+      // Truly stratified deterministic K-fold split (balanced by label + subCategory)
       const folds: MlTrainingSampleRecord[][] = Array.from({ length: kFolds }, () => []);
+      const stratBuckets = new Map<string, MlTrainingSampleRecord[]>();
       for (const s of samples) {
-        folds[hashSourceId32(s.sourceId) % kFolds].push(s);
+        const key = `${s.label}:${s.subCategory}`;
+        const list = stratBuckets.get(key) ?? [];
+        list.push(s);
+        stratBuckets.set(key, list);
+      }
+      let rrFold = 0;
+      for (const key of Array.from(stratBuckets.keys()).sort()) {
+        const bucket = stratBuckets.get(key)!;
+        bucket.sort((a, b) => hashSourceId32(a.sourceId) - hashSourceId32(b.sourceId));
+        for (const s of bucket) {
+          folds[rrFold % kFolds].push(s);
+          rrFold++;
+        }
       }
 
-      // Compile WGSL compute pipelines once
+      // Explicit shared bind-group layout with 1 uniform + 7 storage buffers (<= universal WebGPU limit of 8!)
+      device.pushErrorScope?.('validation');
+      const bindGroupLayout = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+
       const shaderMod = device.createShaderModule({ code: WGSL_MLP_SHADERS });
       const fbPipeline = device.createComputePipeline({
-        layout: 'auto',
+        layout: pipelineLayout,
         compute: { module: shaderMod, entryPoint: 'forward_backward' },
       });
       const optPipeline = device.createComputePipeline({
-        layout: 'auto',
+        layout: pipelineLayout,
         compute: { module: shaderMod, entryPoint: 'reduce_and_adamw' },
       });
+      const pipelineErr = await device.popErrorScope?.();
+      if (pipelineErr) {
+        throw new Error(`WebGPU pipeline validation failed: ${pipelineErr.message ?? 'unknown GPU error'}`);
+      }
 
       const totalParams = h1Dim * inputDim + h1Dim + h2Dim * h1Dim + h2Dim + h2Dim + 1;
       const batchSize =
         samples.length >= 4000 ? 256 : samples.length >= 1200 ? 128 : samples.length >= 300 ? 64 : 24;
-      const evalInterval = Math.max(1, Math.min(12, Math.floor(epochs / 18)));
+      const evalInterval = Math.max(1, Math.min(8, Math.floor(epochs / 24)));
       const largePool = samples.length >= 1200;
-      const labelSmooth = largePool ? 0.015 : samples.length >= 350 ? 0.03 : 0.05;
-      const jitterSigma = largePool ? 0.02 : 0.045;
+      const labelSmooth = largePool ? 0.015 : samples.length >= 350 ? 0.03 : 0.04;
+      const jitterSigma = largePool ? 0.02 : 0.04;
 
       // Allocate persistent GPU scratch & weight buffers reused across folds/rounds
       const paramsBuf = device.createBuffer({
@@ -910,12 +969,11 @@ class WebGpuTrainingController {
         size: totalParams * 4,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
-      const batchXBuf = device.createBuffer({ size: batchSize * inputDim * 4, usage: GPUBufferUsage.STORAGE });
-      const batchA1Buf = device.createBuffer({ size: batchSize * h1Dim * 4, usage: GPUBufferUsage.STORAGE });
-      const batchA2Buf = device.createBuffer({ size: batchSize * h2Dim * 4, usage: GPUBufferUsage.STORAGE });
-      const batchDZ1Buf = device.createBuffer({ size: batchSize * h1Dim * 4, usage: GPUBufferUsage.STORAGE });
-      const batchDZ2Buf = device.createBuffer({ size: batchSize * h2Dim * 4, usage: GPUBufferUsage.STORAGE });
-      const batchDLogitBuf = device.createBuffer({ size: batchSize * 4, usage: GPUBufferUsage.STORAGE });
+      const scratchFloats = batchSize * (inputDim + 2 * h1Dim + 2 * h2Dim + 1);
+      const scratchBuf = device.createBuffer({
+        size: Math.max(4, scratchFloats * 4),
+        usage: GPUBufferUsage.STORAGE,
+      });
 
       const zerosParams = new Float32Array(totalParams);
       const u32Params = new Uint32Array(16);
@@ -933,6 +991,7 @@ class WebGpuTrainingController {
 
       let bestSnap: GpuRoundSnap | null = null;
       let initMembers: MemberWeights[] | null = parentWeights ? (parentWeights.members as MemberWeights[]) : null;
+      let gpuVerifiedWorking = false;
 
       try {
         for (let round = 1; round <= totalRounds; round++) {
@@ -991,28 +1050,18 @@ class WebGpuTrainingController {
             device.queue.writeBuffer(mBuf, 0, zerosParams);
             device.queue.writeBuffer(vBuf, 0, zerosParams);
 
-            const bgEntries = [
-              { binding: 0, resource: { buffer: paramsBuf } },
-              { binding: 1, resource: { buffer: xTrainBuf } },
-              { binding: 2, resource: { buffer: yTrainBuf } },
-              { binding: 3, resource: { buffer: orderBuf } },
-              { binding: 4, resource: { buffer: wBuf } },
-              { binding: 5, resource: { buffer: mBuf } },
-              { binding: 6, resource: { buffer: vBuf } },
-              { binding: 7, resource: { buffer: batchXBuf } },
-              { binding: 8, resource: { buffer: batchA1Buf } },
-              { binding: 9, resource: { buffer: batchA2Buf } },
-              { binding: 10, resource: { buffer: batchDZ1Buf } },
-              { binding: 11, resource: { buffer: batchDZ2Buf } },
-              { binding: 12, resource: { buffer: batchDLogitBuf } },
-            ];
-            const fbBindGroup = device.createBindGroup({
-              layout: fbPipeline.getBindGroupLayout(0),
-              entries: bgEntries,
-            });
-            const optBindGroup = device.createBindGroup({
-              layout: optPipeline.getBindGroupLayout(0),
-              entries: bgEntries,
+            const sharedBindGroup = device.createBindGroup({
+              layout: bindGroupLayout,
+              entries: [
+                { binding: 0, resource: { buffer: paramsBuf } },
+                { binding: 1, resource: { buffer: xTrainBuf } },
+                { binding: 2, resource: { buffer: yTrainBuf } },
+                { binding: 3, resource: { buffer: orderBuf } },
+                { binding: 4, resource: { buffer: wBuf } },
+                { binding: 5, resource: { buffer: mBuf } },
+                { binding: 6, resource: { buffer: vBuf } },
+                { binding: 7, resource: { buffer: scratchBuf } },
+              ],
             });
 
             const orderArr = new Uint32Array(nTrain);
@@ -1045,7 +1094,10 @@ class WebGpuTrainingController {
                 }
                 device.queue.writeBuffer(orderBuf, 0, orderArr);
 
-                // Dispatch all mini-batches in this epoch on the RTX 3080
+                const checkScope = !gpuVerifiedWorking && epoch === 1;
+                if (checkScope) device.pushErrorScope?.('validation');
+
+                // Dispatch all mini-batches in this epoch on the GPU
                 for (let start = 0; start < nTrain; start += batchSize) {
                   const curLen = Math.min(batchSize, nTrain - start);
                   step++;
@@ -1070,16 +1122,23 @@ class WebGpuTrainingController {
                   const enc = device.createCommandEncoder();
                   const pass = enc.beginComputePass();
                   pass.setPipeline(fbPipeline);
-                  pass.setBindGroup(0, fbBindGroup);
+                  pass.setBindGroup(0, sharedBindGroup);
                   pass.dispatchWorkgroups(Math.ceil(curLen / 64));
                   pass.setPipeline(optPipeline);
-                  pass.setBindGroup(0, optBindGroup);
+                  pass.setBindGroup(0, sharedBindGroup);
                   pass.dispatchWorkgroups(wgParams);
                   pass.end();
                   device.queue.submit([enc.finish()]);
                 }
 
-                // Read back compact weights (~15 KB) only at validation checkpoints so GPU stays saturated
+                if (checkScope) {
+                  const dispatchErr = await device.popErrorScope?.();
+                  if (dispatchErr) {
+                    throw new Error(`WebGPU compute dispatch failed: ${dispatchErr.message ?? 'validation error'}`);
+                  }
+                }
+
+                // Read back compact weights (~20 KB) at validation checkpoints so GPU stays saturated
                 if (epoch === 1 || epoch === epochs || epoch % evalInterval === 0) {
                   const enc = device.createCommandEncoder();
                   enc.copyBufferToBuffer(wBuf, 0, readbackW, 0, totalParams * 4);
@@ -1087,6 +1146,20 @@ class WebGpuTrainingController {
                   await readbackW.mapAsync(GPUMapMode.READ);
                   const curW = new Float32Array(readbackW.getMappedRange().slice(0));
                   readbackW.unmap();
+
+                  if (!gpuVerifiedWorking) {
+                    let maxDelta = 0;
+                    for (let p = 0; p < curW.length; p++) {
+                      const d = Math.abs(curW[p] - startFlatW[p]);
+                      if (d > maxDelta) maxDelta = d;
+                    }
+                    if (!(maxDelta > 1e-7) || !Number.isFinite(maxDelta)) {
+                      throw new Error(
+                        'WebGPU shader executed without updating weights (driver drop). Switch Compute Backend to Server CPU or update GPU drivers.'
+                      );
+                    }
+                    gpuVerifiedWorking = true;
+                  }
 
                   const valEval = evalDatasetCpu(valFlat.X, valFlat.Y, nVal, curW, inputDim, h1Dim, h2Dim);
                   const trainSliceN = Math.min(nTrain, 1000);
@@ -1116,7 +1189,7 @@ class WebGpuTrainingController {
                   }
 
                   this.progress.currentEpoch = epoch;
-                  this.progress.detail = `GPU Round ${round}/${totalRounds} · Fold ${foldIdx + 1}/${kFolds} · Epoch ${epoch}/${epochs}${
+                  this.progress.detail = `GPU Round ${round}/${totalRounds} · Fold ${foldIdx + 1}/${kFolds} · Epoch ${epoch}/${epochs} · Val Loss ${valEval.loss.toFixed(3)}${
                     this.progress.bestAccuracy !== null
                       ? ` · Peak OOF ${(this.progress.bestAccuracy * 100).toFixed(2)}% (AUC ${this.progress.bestRocAuc?.toFixed(3)})`
                       : ''
@@ -1176,12 +1249,7 @@ class WebGpuTrainingController {
         mBuf.destroy();
         vBuf.destroy();
         readbackW.destroy();
-        batchXBuf.destroy();
-        batchA1Buf.destroy();
-        batchA2Buf.destroy();
-        batchDZ1Buf.destroy();
-        batchDZ2Buf.destroy();
-        batchDLogitBuf.destroy();
+        scratchBuf.destroy();
       }
 
       if (!bestSnap) {

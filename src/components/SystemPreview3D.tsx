@@ -21,6 +21,7 @@ import {
   Compass,
 } from 'lucide-react';
 import type { CandidateDetail } from '../shared/types.ts';
+import { deriveSpectralType, describeSpectralType } from '../shared/astro.ts';
 import { fmt, formatClassLabel } from '../lib/api.ts';
 
 export interface SystemPreview3DHandle {
@@ -87,16 +88,15 @@ function getLimbDarkeningCoeffs(teffK: number | null): [number, number] {
   return [0.46, 0.26];
 }
 
-// Spectral class label from Teff
-function spectralTypeFromTeff(teffK: number | null): string {
-  if (!teffK) return 'G2V (est)';
-  if (teffK >= 28000) return 'O-type';
-  if (teffK >= 10000) return 'B-type';
-  if (teffK >= 7500) return 'A-type';
-  if (teffK >= 6000) return 'F-type';
-  if (teffK >= 5200) return 'G-type';
-  if (teffK >= 3700) return 'K-type';
-  return 'M-dwarf';
+// Full MK spectral + luminosity classification from Gaia Teff, log g, and BP-RP
+function spectralTypeFromStar(
+  teffK: number | null,
+  logg: number | null,
+  bpRp: number | null
+): { mk: string; desc: string } {
+  const mk = deriveSpectralType(teffK, logg, bpRp);
+  if (!mk) return { mk: 'G2V (est)', desc: 'Estimated Solar-Type Dwarf' };
+  return { mk, desc: describeSpectralType(mk) };
 }
 
 // Solve Kepler's Equation M = E - e sin(E) via Newton-Raphson (5 iterations -> <1e-12 precision)
@@ -553,6 +553,68 @@ function buildCompactRemnant(isBlackHole: boolean): {
   return { group, billboard: ringPlane };
 }
 
+// Build Substellar Brown Dwarf (13–80 M_Jup: deep crimson-mahogany thermal bands + subtle IR glow)
+function buildBrownDwarf(radius: number, seed: number): THREE.Group {
+  const group = new THREE.Group();
+  const bdMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uSeed: { value: (seed % 1000) * 0.13 },
+    },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vLocal;
+      varying vec3 vViewDir;
+      void main() {
+        vLocal = normalize(position);
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        vViewDir = normalize(cameraPosition - worldPos.xyz);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uSeed;
+      varying vec3 vNormal;
+      varying vec3 vLocal;
+      varying vec3 vViewDir;
+      void main() {
+        float lat = vLocal.y;
+        float band = 0.5 + 0.5 * sin(lat * 22.0 + sin(vLocal.x * 7.0 + uSeed) * 1.4);
+        float storm = 0.5 + 0.5 * sin(vLocal.x * 11.0 + vLocal.z * 9.0 + uSeed);
+        vec3 darkCloud = vec3(0.24, 0.06, 0.04);
+        vec3 warmGlow = vec3(0.86, 0.28, 0.09);
+        vec3 col = mix(darkCloud, warmGlow, band * 0.65 + storm * 0.25);
+        float mu = clamp(dot(normalize(vNormal), normalize(vViewDir)), 0.0, 1.0);
+        float limb = 0.35 + 0.65 * pow(mu, 0.55);
+        gl_FragColor = vec4(col * limb, 1.0);
+      }
+    `,
+  });
+  const body = new THREE.Mesh(new THREE.SphereGeometry(radius, 36, 28), bdMat);
+  group.add(body);
+
+  const haloMat = createCoronaHaloMaterial(new THREE.Color(0xc2410c));
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(radius * 1.18, 24, 20), haloMat);
+  group.add(halo);
+  return group;
+}
+
+// Subtle view-aligned reticle ring so true-scale sub-pixel planets/stars stay locatable when zoomed out
+function buildLocatorReticle(colorHex: number, radius: number): THREE.Mesh {
+  const mesh = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.82, radius, 40),
+    new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.68,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+  );
+  mesh.name = 'scale_locator_reticle';
+  return mesh;
+}
+
 // Build Keplerian Orbit Curve (solid or dashed) + optional Periastron/Apastron ticks
 function buildKeplerOrbitGeometry(
   a: number,
@@ -787,6 +849,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
     const [showGrid, setShowGrid] = useState(true);
     const [showVectors, setShowVectors] = useState(true);
     const [showHz, setShowHz] = useState(true);
+    const [scaleMode, setScaleMode] = useState<'log' | 'real'>('log');
     const [cameraPreset, setCameraPreset] = useState<CameraPreset>('oblique');
     const [expanded, setExpanded] = useState(false);
     const [dockOpen, setDockOpen] = useState(true);
@@ -820,12 +883,20 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         (detail.dsp.physicalEstimates.massMaxEarth
           ? (detail.dsp.physicalEstimates.massMaxEarth / 332946)
           : 0.001);
-      // Estimate semi-amplitude K (km/s) from NSS or Keplerian mass function
+      // Exact eccentric Keplerian RV semi-amplitude K (km/s) = (2*pi*a*sin(i)) / (P*sqrt(1-e^2)) * (m2 / (m1 + m2))
+      const isTransitLike =
+        detail.primaryClass === 'transit_planet' ||
+        detail.primaryClass === 'eclipsing_binary' ||
+        detail.detectedCategories.includes('transit_planet');
+      const sinIModel = isTransitLike ? Math.cos(0.025) : Math.cos(0.14);
       const rvK =
         detail.star.nssOrbit?.semiAmplitudeKmS ??
         (periodDays && aAu
-          ? ((2 * Math.PI * aAu * 1.496e8) / (periodDays * 86400)) * (m2 / (m1 + m2))
+          ? ((2 * Math.PI * aAu * 1.4959787e8 * sinIModel) /
+              (periodDays * 86400 * Math.sqrt(Math.max(0.05, 1 - e * e)))) *
+            (m2 / (m1 + m2))
           : null);
+      const sp = spectralTypeFromStar(detail.star.teffK, detail.star.logg, detail.star.bpRp);
       return {
         e,
         periodDays,
@@ -833,7 +904,8 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         m1,
         m2,
         rvK,
-        spectralType: spectralTypeFromTeff(detail.star.teffK),
+        spectralType: sp.mk,
+        spectralDesc: sp.desc,
       };
     }, [detail]);
 
@@ -973,18 +1045,16 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
       scene.environment = envTex;
 
-      const camera = new THREE.PerspectiveCamera(36, initW / initH, 0.1, 300);
+      const camera = new THREE.PerspectiveCamera(36, initW / initH, 0.02, 2600);
       const controls = new OrbitControls(camera, renderer.domElement);
       controls.enableDamping = true;
       controls.dampingFactor = 0.06;
-      controls.minDistance = 4.0;
-      controls.maxDistance = 85;
 
       const primaryColor = teffToBlackbodyColor(detail.star.teffK, detail.star.bpRp);
 
       // Restrained observatory lighting (primary star illumination + minimal ambient fill)
-      const ambient = new THREE.AmbientLight(0x16202e, 0.32);
-      const starLight = new THREE.PointLight(primaryColor, 3.0, 120, 0.5);
+      const ambient = new THREE.AmbientLight(0x16202e, 0.34);
+      const starLight = new THREE.PointLight(primaryColor, 3.0, 400, 0.35);
       scene.add(ambient, starLight);
 
       const shaderMaterials: THREE.ShaderMaterial[] = [];
@@ -998,7 +1068,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         return (seed - 1) / 2147483646;
       };
 
-      // Subtle deep-field astrometric background stars (pinpoint, restrained opacity)
+      // Subtle deep-field astrometric background stars (far enough outside Real Scale orbits)
       const sfCount = isSoftwareGl ? 450 : 950;
       const sfPos = new Float32Array(sfCount * 3);
       const sfCol = new Float32Array(sfCount * 3);
@@ -1006,7 +1076,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       for (let i = 0; i < sfCount; i++) {
         const theta = rand() * Math.PI * 2;
         const phi = Math.acos(2 * rand() - 1);
-        const dist = 100 + rand() * 80;
+        const dist = 420 + rand() * 380;
         sfPos[i * 3] = dist * Math.sin(phi) * Math.cos(theta);
         sfPos[i * 3 + 1] = dist * Math.cos(phi);
         sfPos[i * 3 + 2] = dist * Math.sin(phi) * Math.sin(theta);
@@ -1021,18 +1091,54 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       sfGeo.setAttribute('position', new THREE.BufferAttribute(sfPos, 3));
       sfGeo.setAttribute('color', new THREE.BufferAttribute(sfCol, 3));
       const sfMat = new THREE.PointsMaterial({
-        size: 0.28,
+        size: 0.75,
         vertexColors: true,
         transparent: true,
-        opacity: 0.58,
+        opacity: 0.55,
       });
       scene.add(new THREE.Points(sfGeo, sfMat));
 
-      // --- Host Star Assembly ---
-      const hostRadius = Math.min(
-        1.75,
-        Math.max(0.85, Math.pow(detail.star.radiusSolar ?? 1.0, 0.30) * 1.15)
+      // --- Unified Physical AU Scale (Log-AU vs True Linear Real Scale) ---
+      const isRealScale = scaleMode === 'real';
+      const SOLAR_RADIUS_AU = 0.00465047;
+      const EARTH_RADIUS_AU = 0.000042635;
+
+      const estHostRadiusSolar =
+        detail.star.radiusSolar && detail.star.radiusSolar > 0
+          ? detail.star.radiusSolar
+          : Math.pow(Math.max(0.15, detail.star.massSolar ?? 1.0), 0.8);
+      const teffForLum = detail.star.teffK ?? 5778;
+      const lum = Math.max(
+        0.005,
+        detail.star.luminositySolar && detail.star.luminositySolar > 0
+          ? detail.star.luminositySolar
+          : estHostRadiusSolar * estHostRadiusSolar * Math.pow(teffForLum / 5778, 4)
       );
+
+      // Kopparapu et al. conservative Habitable Zone bounds in AU
+      const hzInnerAu = Math.max(0.02, 0.95 * Math.sqrt(lum));
+      const hzOuterAu = Math.max(hzInnerAu * 1.45, 1.67 * Math.sqrt(lum));
+
+      // Anchor Real Scale so the primary orbit (or HZ inner edge if single star) spans 8.0 scene units
+      const refAu = Math.max(0.015, physMeta.aAu ?? hzInnerAu);
+      const realUnitsPerAu = 8.0 / refAu;
+
+      const hostRadius = isRealScale
+        ? Math.min(2.4, Math.max(0.03, estHostRadiusSolar * SOLAR_RADIUS_AU * realUnitsPerAu))
+        : Math.min(1.65, Math.max(0.85, Math.pow(estHostRadiusSolar, 0.3) * 1.12));
+
+      // Single monotonic AU -> scene radius mapper used by ALL bodies AND the Habitable Zone!
+      const auToVisualRadius = (au: number): number => {
+        const clampedAu = Math.max(0.005, au);
+        if (isRealScale) {
+          return Math.min(260, Math.max(hostRadius * 1.35, clampedAu * realUnitsPerAu));
+        }
+        // Smooth monotonic Log-AU curve: 0.01 AU -> ~2.6, 0.08 AU -> ~4.4, 1.0 AU -> ~8.2, 10 AU -> ~12.4, 1000 AU -> ~20.8
+        const logScaled = 8.2 + Math.log10(clampedAu) * 3.8;
+        return Math.min(26, Math.max(hostRadius + 1.45, logScaled));
+      };
+
+      // --- Host Star Assembly ---
       const primaryStarGroup = buildScientificStar(
         hostRadius,
         primaryColor,
@@ -1040,6 +1146,11 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         seed + 11,
         shaderMaterials
       );
+      if (isRealScale && hostRadius < 0.24) {
+        const reticle = buildLocatorReticle(primaryColor.getHex(), 0.26);
+        billboards.push(reticle);
+        primaryStarGroup.add(reticle);
+      }
       scene.add(primaryStarGroup);
 
       // --- Classification Flags ---
@@ -1047,12 +1158,17 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         detail.primaryClass === 'compact_binary' ||
         detail.dsp.binaryVetting.compactObjectCandidate ||
         detail.detectedCategories.includes('compact_binary');
+      const isBrownDwarf =
+        !isCompact &&
+        (detail.primaryClass === 'brown_dwarf' ||
+          detail.detectedCategories.includes('brown_dwarf'));
       const isPlanet =
-        detail.primaryClass === 'transit_planet' ||
-        detail.primaryClass === 'rv_astrometric_planet' ||
-        detail.detectedCategories.includes('transit_planet') ||
-        detail.detectedCategories.includes('rv_astrometric_planet') ||
-        detail.nasaMatch.matched;
+        !isBrownDwarf &&
+        (detail.primaryClass === 'transit_planet' ||
+          detail.primaryClass === 'rv_astrometric_planet' ||
+          detail.detectedCategories.includes('transit_planet') ||
+          detail.detectedCategories.includes('rv_astrometric_planet') ||
+          detail.nasaMatch.matched);
       const isTransit =
         detail.primaryClass === 'transit_planet' ||
         detail.primaryClass === 'eclipsing_binary' ||
@@ -1085,8 +1201,9 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       vectorGroup.visible = showVectorsRef.current;
       scene.add(vectorGroup);
 
-      let primaryOrbitA = 5.4;
+      let primaryOrbitA = auToVisualRadius(physMeta.aAu ?? 0.15);
       let primaryOrbitInc = isTransit ? 0.025 : 0.14;
+      let occupiedOuterVisualR = hostRadius * 1.4;
 
       // Helper to attach dynamic radius vector + vertical inclination drop-line
       const createDynamicLines = (colorHex: number): { radiusVec: THREE.Line; drop: THREE.Line } => {
@@ -1112,18 +1229,26 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           detail.dsp.binaryVetting.compactObjectClass === 'black_hole_candidate' ||
           (detail.dsp.physicalEstimates.companionMinMassSolar ?? 0) >= 3.0;
         const { group: remnant, billboard } = buildCompactRemnant(isBh);
+        if (isRealScale) {
+          remnant.scale.setScalar(0.28);
+          const reticle = buildLocatorReticle(0xd9a05b, 0.85);
+          billboards.push(reticle);
+          remnant.add(reticle);
+        }
         billboards.push(billboard);
 
         const m1 = Math.max(0.2, detail.star.massSolar ?? 1.0);
         const m2 = Math.max(1.4, detail.dsp.physicalEstimates.companionMinMassSolar ?? (isBh ? 8.0 : 1.6));
-        const totalSepVisual = 7.4;
-        // True barycentric reflex split: a1 / a2 = m2 / m1 (clamped so both orbits remain legible)
-        const hostFrac = Math.min(0.74, Math.max(0.22, m2 / (m1 + m2)));
+        const totalSepVisual = auToVisualRadius(physMeta.aAu ?? 1.2);
+        const hostFrac = isRealScale
+          ? Math.min(0.92, Math.max(0.08, m2 / (m1 + m2)))
+          : Math.min(0.74, Math.max(0.22, m2 / (m1 + m2)));
         const hostReflexA = totalSepVisual * hostFrac;
         const remnantA = totalSepVisual * (1 - hostFrac);
 
         primaryOrbitA = Math.max(hostReflexA, remnantA);
         primaryOrbitInc = 0.18;
+        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, totalSepVisual * (1 + ecc));
 
         const remOrbit = buildKeplerOrbitGeometry(
           remnantA,
@@ -1163,7 +1288,45 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         });
       }
 
-      // 2. Exoplanet Candidate (Transiting or RV/Astrometric)
+      // 2. Substellar Brown Dwarf Companion (13–80 M_Jup)
+      if (isBrownDwarf) {
+        const bdAu = physMeta.aAu ?? 0.35;
+        const bdOrbitA = auToVisualRadius(bdAu);
+        const bdVisualR = isRealScale
+          ? Math.max(0.018, 0.1 * SOLAR_RADIUS_AU * realUnitsPerAu)
+          : 0.44;
+        const bdInc = 0.12;
+
+        primaryOrbitA = bdOrbitA;
+        primaryOrbitInc = bdInc;
+        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, bdOrbitA * (1 + ecc));
+
+        const bdGroup = buildBrownDwarf(bdVisualR, seed + 53);
+        if (isRealScale && bdVisualR < 0.22) {
+          const reticle = buildLocatorReticle(0xf97316, 0.24);
+          billboards.push(reticle);
+          bdGroup.add(reticle);
+        }
+        const bdOrbitLine = buildKeplerOrbitGeometry(bdOrbitA, ecc, argPeri, bdInc, 0xf97316, 0.68, false);
+        scene.add(bdGroup, bdOrbitLine);
+
+        const { radiusVec, drop } = createDynamicLines(0xf97316);
+        orbiters.push({
+          group: bdGroup,
+          a: bdOrbitA,
+          e: ecc,
+          argPeri,
+          inc: bdInc,
+          speedMult: 1.0,
+          phaseOffset: 0.3,
+          selfSpin: 0.85,
+          isPrimaryCompanion: true,
+          radiusVectorLine: radiusVec,
+          dropLine: drop,
+        });
+      }
+
+      // 3. Exoplanet Candidate (Transiting or RV/Astrometric, < 13 M_Jup)
       if (isPlanet) {
         const rpEarth =
           detail.dsp.physicalEstimates.planetRadiusEarth ??
@@ -1173,19 +1336,28 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           detail.dsp.physicalEstimates.equilibriumTempK ??
           detail.nasaMatch.equilibriumTempK ??
           780;
-        const pVisualR = Math.min(0.56, Math.max(0.18, 0.14 + Math.pow(rpEarth, 0.38) * 0.11));
-        const aAu = detail.dsp.physicalEstimates.semiMajorAxisAu ?? 0.08;
-        const orbitA = Math.min(9.8, Math.max(3.4, 3.2 + Math.log10(Math.max(0.02, aAu) * 50) * 3.1));
+        const pVisualR = isRealScale
+          ? Math.max(0.012, rpEarth * EARTH_RADIUS_AU * realUnitsPerAu)
+          : Math.min(0.54, Math.max(0.18, 0.14 + Math.pow(rpEarth, 0.38) * 0.11));
+        const aAu = physMeta.aAu ?? 0.08;
+        const orbitA = auToVisualRadius(aAu);
 
         if (!isCompact) {
           primaryOrbitA = orbitA;
           primaryOrbitInc = isTransit ? 0.02 : 0.14;
         }
+        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, orbitA * (1 + ecc));
 
         const planetGroup = new THREE.Group();
         const pMat = createExoplanetMaterial(rpEarth, eqTemp, primaryColor, seed + 77);
         planetMaterials.push(pMat);
         planetGroup.add(new THREE.Mesh(new THREE.SphereGeometry(pVisualR, 36, 28), pMat));
+
+        if (isRealScale && pVisualR < 0.22) {
+          const reticle = buildLocatorReticle(0x10b981, 0.24);
+          billboards.push(reticle);
+          planetGroup.add(reticle);
+        }
 
         // Subtle optical-depth rings only for cool giant planets
         if (rpEarth > 5.0 && eqTemp < 520) {
@@ -1250,7 +1422,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         });
       }
 
-      // 3. Circumstellar Dust / Debris Extinction Torus (Optical Particle Field — zero cartoon rocks)
+      // 4. Circumstellar Dust / Debris Extinction Torus
       let dustPoints: THREE.Points | null = null;
       if (isDust) {
         const dustCount = isSoftwareGl ? 900 : 2200;
@@ -1258,22 +1430,22 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         const dCol = new Float32Array(dustCount * 3);
         const warmDust = new THREE.Color(0xc27a3a);
         const coolDust = new THREE.Color(0x645b54);
+        const dustInnerR = auToVisualRadius(Math.max(0.05, (physMeta.aAu ?? 0.2) * 0.8));
+        const dustWidth = Math.max(1.8, dustInnerR * 0.65);
 
         for (let i = 0; i < dustCount; i++) {
-          // Asymmetric overdensity arc modeling exocometary / dipper occultation clump
           const u = rand();
           const angle =
             u < 0.42
-              ? 0.6 + (rand() - 0.5) * 1.15 // concentrated occulting clump
+              ? 0.6 + (rand() - 0.5) * 1.15
               : rand() * Math.PI * 2;
-          const dist = 3.9 + Math.pow(rand(), 0.85) * 3.8;
-          // Gaussian vertical scale height H/R ~ 0.06
-          const zGauss = (rand() + rand() + rand() - 1.5) * 0.32 * (dist / 5.0);
+          const dist = dustInnerR + Math.pow(rand(), 0.85) * dustWidth;
+          const zGauss = (rand() + rand() + rand() - 1.5) * 0.28 * (dist / Math.max(4, dustInnerR));
           dPos[i * 3] = Math.cos(angle) * dist;
           dPos[i * 3 + 1] = zGauss;
           dPos[i * 3 + 2] = Math.sin(angle) * dist;
 
-          const tempMix = Math.max(0, 1 - (dist - 3.9) / 3.8);
+          const tempMix = Math.max(0, 1 - (dist - dustInnerR) / dustWidth);
           tmpC.copy(coolDust).lerp(warmDust, tempMix * 0.75);
           dCol[i * 3] = tmpC.r;
           dCol[i * 3 + 1] = tmpC.g;
@@ -1283,7 +1455,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         dGeo.setAttribute('position', new THREE.BufferAttribute(dPos, 3));
         dGeo.setAttribute('color', new THREE.BufferAttribute(dCol, 3));
         const dMat = new THREE.PointsMaterial({
-          size: 0.14,
+          size: isRealScale ? 0.1 : 0.14,
           vertexColors: true,
           transparent: true,
           opacity: 0.55,
@@ -1293,12 +1465,23 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         scene.add(dustPoints);
       }
 
-      // 4. Hierarchical Multiple-Star System Companions
+      // 5. Hierarchical Multiple-Star System Companions (strictly non-crossing & ordered by semi-major axis)
       const companions = detail.dsp.multipleSystem?.resolvedCompanions ?? [];
-      const nonCompactCompanions = companions.filter((c) => c.componentType !== 'compact_remnant');
+      const nonCompactCompanions = companions
+        .filter((c) => c.componentType !== 'compact_remnant')
+        .sort((a, b) => (a.projectedSepAu || 999) - (b.projectedSepAu || 999));
+
+      let prevCompApastronR = occupiedOuterVisualR;
+      let prevCompAu = physMeta.aAu ?? 0;
+
       nonCompactCompanions.slice(0, 10).forEach((comp, idx) => {
         const compColor = teffToBlackbodyColor(comp.teffK, comp.bpRp);
-        const compR = Math.min(1.1, Math.max(0.42, Math.pow(comp.massSolar ?? 0.65, 0.34) * 0.78));
+        const compMass = Math.max(0.08, comp.massSolar ?? 0.65);
+        const estCompRadiusSolar = Math.pow(compMass, 0.8);
+        const compR = isRealScale
+          ? Math.min(2.0, Math.max(0.025, estCompRadiusSolar * SOLAR_RADIUS_AU * realUnitsPerAu))
+          : Math.min(1.05, Math.max(0.42, Math.pow(compMass, 0.34) * 0.76));
+
         const compStar = buildScientificStar(
           compR,
           compColor,
@@ -1306,54 +1489,122 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           seed + 100 + idx * 37,
           shaderMaterials
         );
+        if (isRealScale && compR < 0.22) {
+          const reticle = buildLocatorReticle(compColor.getHex(), 0.25);
+          billboards.push(reticle);
+          compStar.add(reticle);
+        }
 
         const isInner = comp.componentType !== 'resolved_comoving';
-        const compA = isInner ? 4.3 : Math.min(24, 7.6 + idx * 2.45);
-        const compEcc = isInner ? Math.max(ecc, 0.12) : 0.18 + (idx % 3) * 0.08;
-        const compInc = (idx % 2 === 0 ? 1 : -1) * (0.06 + (idx % 4) * 0.07);
-        const compArgP = idx * 1.15;
+        const isFirstAndNoPrimary = !isCompact && !isBrownDwarf && !isPlanet && idx === 0;
+
+        // Use true measured separation AU for primary inner binary, and enforce dynamically stable hierarchical ratio (>= 3.5x) for outer stars
+        let compAu =
+          isFirstAndNoPrimary && physMeta.aAu && physMeta.aAu > 0
+            ? physMeta.aAu
+            : comp.projectedSepAu && comp.projectedSepAu > 0
+              ? comp.projectedSepAu
+              : isInner
+                ? Math.max(0.08, prevCompAu > 0 ? prevCompAu * 4.2 : 0.12)
+                : Math.max(5.0, prevCompAu > 0 ? prevCompAu * 4.5 : 8.0 * Math.pow(3, idx));
+
+        if (!isFirstAndNoPrimary && prevCompAu > 0 && compAu < prevCompAu * 3.2) {
+          compAu = prevCompAu * 3.8;
+        }
+
+        // True eccentricity for primary inner companion; realistic moderate eccentricity for outer hierarchical stars
+        const compEcc = isFirstAndNoPrimary
+          ? ecc
+          : isInner
+            ? Math.min(0.45, 0.14 + (idx % 3) * 0.08)
+            : 0.18 + (idx % 3) * 0.09;
+
+        let compA = auToVisualRadius(compAu);
+        // Guarantee non-crossing visual orbits: periastron a*(1-e) must strictly clear previous orbit's apastron!
+        const minClearPeriastron = prevCompApastronR + (isRealScale ? Math.max(0.6, compR * 3.0) : 2.15);
+        if (!isFirstAndNoPrimary && compA * (1 - compEcc) < minClearPeriastron) {
+          compA = minClearPeriastron / Math.max(0.25, 1 - compEcc);
+        }
+
+        const compInc = isFirstAndNoPrimary
+          ? isTransit
+            ? 0.025
+            : 0.09
+          : (idx % 2 === 0 ? 1 : -1) * (0.08 + (idx % 4) * 0.07);
+        const compArgP = isFirstAndNoPrimary ? argPeri : argPeri + idx * 1.25;
+
+        // Apply true two-body barycentric reflex motion for inner stellar binaries (M2 >= 0.08 M_sun)
+        let hostReflexA: number | undefined;
+        let renderCompA = compA;
+        if (isFirstAndNoPrimary && compMass >= 0.08) {
+          const m1 = Math.max(0.15, detail.star.massSolar ?? 1.0);
+          const hostFrac = isRealScale
+            ? Math.min(0.85, Math.max(0.06, compMass / (m1 + compMass)))
+            : Math.min(0.55, Math.max(0.15, compMass / (m1 + compMass)));
+          hostReflexA = compA * hostFrac;
+          renderCompA = compA * (1 - hostFrac);
+          const hostOrbitLine = buildKeplerOrbitGeometry(
+            hostReflexA,
+            compEcc,
+            compArgP + Math.PI,
+            compInc,
+            primaryColor.getHex(),
+            0.48,
+            false
+          );
+          scene.add(hostOrbitLine);
+        }
 
         const compOrbitLine = buildKeplerOrbitGeometry(
-          compA,
+          renderCompA,
           compEcc,
           compArgP,
           compInc,
           isInner ? 0xd9a05b : 0x64748b,
-          isInner ? 0.55 : 0.38,
+          isInner ? 0.58 : 0.38,
           !isInner
         );
         scene.add(compStar, compOrbitLine);
 
-        const isFirstAndNoPrimary = !isCompact && !isPlanet && idx === 0;
         if (isFirstAndNoPrimary) {
-          primaryOrbitA = compA;
+          primaryOrbitA = Math.max(renderCompA, hostReflexA ?? 0);
           primaryOrbitInc = compInc;
         }
+
+        // Keplerian speed ordering: outer stars ALWAYS orbit slower than inner stars (~ a^-1.5 compressed smoothly)
+        const baseRefAu = Math.max(0.02, physMeta.aAu ?? compAu);
+        const speedMult = isFirstAndNoPrimary
+          ? 1.0
+          : Math.max(0.12, Math.min(0.85, Math.pow(baseRefAu / Math.max(baseRefAu, compAu), 0.45)));
 
         const dynLines = idx < 3 ? createDynamicLines(isInner ? 0xd9a05b : 0x64748b) : null;
 
         orbiters.push({
           group: compStar,
-          a: compA,
+          a: renderCompA,
           e: compEcc,
           argPeri: compArgP,
           inc: compInc,
-          speedMult: isInner ? 1.35 : Math.max(0.18, 0.72 - idx * 0.07),
-          phaseOffset: (idx * Math.PI * 2) / Math.max(3, nonCompactCompanions.length) + 0.6,
+          speedMult,
+          phaseOffset: (idx * Math.PI * 2) / Math.max(3, nonCompactCompanions.length) + 0.55,
           selfSpin: 0.45,
           isPrimaryCompanion: isFirstAndNoPrimary,
+          hostReflexA,
           radiusVectorLine: dynLines?.radiusVec,
           dropLine: dynLines?.drop,
         });
+
+        prevCompApastronR = Math.max(prevCompApastronR, Math.max(renderCompA, hostReflexA ?? 0) * (1 + compEcc));
+        prevCompAu = Math.max(prevCompAu, compAu);
       });
 
-      // --- Conservative & Optimistic Habitable Zone Boundaries (Kopparapu scaling) ---
-      const lum = Math.max(
-        0.04,
-        detail.star.luminositySolar ?? Math.pow((detail.star.teffK ?? 5778) / 5778, 4)
-      );
-      const hzInner = Math.min(13.5, Math.max(3.6, 4.5 * Math.pow(lum, 0.18)));
-      const hzOuter = hzInner * 1.46;
+      // --- Conservative Kopparapu Habitable Zone mapped through the EXACT SAME AU scale ---
+      const hzInner = isRealScale
+        ? Math.min(280, Math.max(hostRadius * 1.5, hzInnerAu * realUnitsPerAu))
+        : auToVisualRadius(hzInnerAu);
+      const hzOuter = isRealScale
+        ? Math.min(340, Math.max(hzInner * 1.35, hzOuterAu * realUnitsPerAu))
+        : Math.max(hzInner + 0.9, auToVisualRadius(hzOuterAu));
 
       const hzGroup = new THREE.Group();
       hzGroup.visible = showHzRef.current;
@@ -1363,7 +1614,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         new THREE.MeshBasicMaterial({
           color: 0x10b981,
           transparent: true,
-          opacity: 0.042,
+          opacity: 0.045,
           side: THREE.DoubleSide,
           depthWrite: false,
         })
@@ -1377,11 +1628,17 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       scene.add(hzGroup);
 
       // --- Equatorial Astrometric Coordinate Grid & Vectors ---
-      const maxSystemSpan = Math.max(
-        10.5,
-        ...orbiters.map((o) => o.a * (1 + o.e) + 1.8),
-        hzOuter + 1.4
+      const maxOrbiterSpan = Math.max(
+        8.5,
+        ...orbiters.map((o) => o.a * (1 + o.e) + 1.5)
       );
+      const maxSystemSpan = isRealScale
+        ? Math.max(maxOrbiterSpan, Math.min(hzOuter + 1.5, primaryOrbitA * 3.8 + 4))
+        : Math.max(10.5, maxOrbiterSpan, hzOuter + 1.4);
+      const cameraMaxExtent = Math.max(maxSystemSpan, hzOuter + 4, ...orbiters.map((o) => o.a * (1 + o.e) + 4));
+
+      controls.minDistance = isRealScale ? Math.max(0.08, hostRadius * 2.2) : 3.5;
+      controls.maxDistance = Math.max(95, cameraMaxExtent * 4.2);
 
       const gridGroup = buildPolarCoordinateGrid(maxSystemSpan);
       gridGroup.visible = showGridRef.current;
@@ -1393,18 +1650,19 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         primaryOrbitA,
         argPeri,
         primaryOrbitInc,
-        isTransit || isPlanet || isDust
+        isTransit || isPlanet || isDust || isBrownDwarf
       );
       vectorGroup.add(staticVectors);
 
       // --- Camera Projection Presets ---
       const applyPreset = (preset: CameraPreset) => {
+        const frameSpan = isRealScale ? Math.max(9.5, Math.min(maxSystemSpan, primaryOrbitA * 2.2 + 3.5)) : maxSystemSpan;
         if (preset === 'transit') {
-          _camPos.set(0, maxSystemSpan * 0.08, maxSystemSpan * 1.88);
+          _camPos.set(0, frameSpan * 0.08, frameSpan * 1.88);
         } else if (preset === 'polar') {
-          _camPos.set(0, maxSystemSpan * 2.35, 0.02);
+          _camPos.set(0, frameSpan * 2.35, 0.02);
         } else {
-          _camPos.set(maxSystemSpan * 1.18, maxSystemSpan * 0.88, maxSystemSpan * 1.48);
+          _camPos.set(frameSpan * 1.18, frameSpan * 0.88, frameSpan * 1.48);
         }
         camera.position.copy(_camPos);
         _targetVec.set(0, 0, 0);
@@ -1603,7 +1861,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         renderer.dispose();
         engineRef.current = null;
       };
-    }, [detail, physMeta]);
+    }, [detail, physMeta, scaleMode]);
 
     const mult = detail.dsp.multipleSystem;
 
@@ -1622,7 +1880,9 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
                 {formatClassLabel(detail.primaryClass)}
               </span>
               <span className="font-mono text-[11px] text-slate-600">·</span>
-              <span className="font-mono text-xs text-slate-300">{physMeta.spectralType}</span>
+              <span className="font-mono text-xs text-slate-200" title={physMeta.spectralDesc}>
+                {physMeta.spectralType} ({physMeta.spectralDesc})
+              </span>
               {mult && mult.multiplicityOrder >= 2 && (
                 <>
                   <span className="font-mono text-[11px] text-slate-600">·</span>
@@ -1751,6 +2011,32 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
                     </div>
 
                     <span className="text-slate-700">|</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => setScaleMode('log')}
+                        className={`px-2 py-0.5 font-mono text-[11px] ${
+                          scaleMode === 'log'
+                            ? 'bg-emerald-600 font-semibold text-slate-950'
+                            : 'bg-[#111822] text-slate-400 hover:text-slate-200'
+                        }`}
+                        title="Logarithmic AU spacing with legible body radii"
+                      >
+                        Log-AU
+                      </button>
+                      <button
+                        onClick={() => setScaleMode('real')}
+                        className={`px-2 py-0.5 font-mono text-[11px] ${
+                          scaleMode === 'real'
+                            ? 'bg-amber-500 font-semibold text-slate-950'
+                            : 'bg-[#111822] text-slate-400 hover:text-slate-200'
+                        }`}
+                        title="True linear AU distances and proportional physical radii (zoom in to inspect bodies)"
+                      >
+                        Real Scale
+                      </button>
+                    </div>
+
+                    <span className="text-slate-700">|</span>
                     <button
                       onClick={() => setShowGrid((v) => !v)}
                       className={`px-1.5 py-0.5 font-mono text-[11px] ${
@@ -1789,7 +2075,9 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
             </div>
 
             <div className="hidden border border-[#1C2633] bg-[#0B1016] px-2.5 py-1.5 font-mono text-[10px] text-slate-500 lg:block">
-              Log-AU spacing · Radii scaled for legibility · Claret limb-darkening
+              {scaleMode === 'real'
+                ? 'True Linear Scale (exact AU & body radii proportions · scroll to zoom)'
+                : 'Unified Log-AU spacing · Kopparapu HZ · Claret limb-darkening'}
             </div>
           </div>
         </div>
