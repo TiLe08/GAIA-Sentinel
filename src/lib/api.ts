@@ -37,6 +37,12 @@ export interface DashboardStats {
   databasePath: string;
   geminiConfigured?: boolean;
   storage?: DatabaseDiskStats;
+  storageLimits?: {
+    maxDbBytes: number;
+    freeDiskBytes: number | null;
+    minFreeDiskBytes: number;
+    blockedReason: string | null;
+  };
   archiveTransport?: {
     activePhotometrySource: 'esa_cdn77_bulk' | 'esa_datalink';
     dataLinkBypassed: boolean;

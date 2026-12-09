@@ -64,3 +64,24 @@ Click **Inspect** on any discovery to open the **Inspector**:
 Open **Calibration** to:
 1. Run the **Ground-Truth Benchmark** against real confirmed targets (WASP-19 b, TrES-1 b, HD 189733 b, HD 81040 b, Gaia BH1 + live eclipsing binary decoys) to prove the pipeline recovers real worlds and rejects ordinary binaries.
 2. **Seed & Train the 24-Feature Neural MLP**: Fetches real Gaia DR3 telemetry for confirmed exoplanets, Gaia BH1, eclipsing binaries, and quiet control stars (plus any stars you label manually in the Inspector) and trains a neural probability scorer that blends with the DSP score.
+
+---
+
+## 7. Leaving It Running Overnight (Disk Usage)
+
+Everything Gaia Sentinel saves goes into one file: `.\data\gaia-sentinel.db`. Scans already skip saving quiet stars ("Store only interesting results", on by default), and **Prune Quiet Stars & Compact DB** in the Scanner tab cleans up by hand. On top of that, the app guards your drive automatically while it runs (every 10 minutes and before every batch):
+
+- Downloaded star data that no saved result uses any more is removed, and old checkpoints, benchmark runs and ML models are trimmed.
+- **Size limit**: if the database goes over **5 GB**, the weakest results you haven't touched are dropped first (quiet stars and ordinary eclipsing binaries, then lowest score) until it's back under the limit.
+- **Never deleted automatically**: anything you triaged, wrote notes on or sent to Gemini, known-planet matches, and the benchmark calibration set.
+- **Drive guard**: if your drive gets below **2 GB** free (or only protected results are left above the limit), scanning **pauses** with a message instead of filling the disk. Free space or raise the limit, then press Resume.
+- The database file actually shrinks after cleanup. The storage panel shows the limit and free space.
+
+To change the limits, add these lines to your `.env` file (next to `start-windows.bat`) and restart:
+
+```
+GAIA_MAX_DB_MB=5120
+GAIA_MIN_FREE_DISK_MB=2048
+```
+
+The first start after this update compacts the database file once (it can take a minute if the file is already big).

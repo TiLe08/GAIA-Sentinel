@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "check:detector": "tsx scripts/check-detector.ts"
+    "check:detector": "tsx scripts/check-detector.ts",
+    "check:storage": "tsx scripts/check-storage.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

@@ -56,6 +56,7 @@ import { runObservatoryCrossCheck } from './src/server/observatoryCrossCheck.ts'
 import { enrichCandidateFromAllSources } from './src/server/deepEnrich.ts';
 import { buildCalibrationReport } from './src/server/calibrationReport.ts';
 import { runGaiaSelfTest } from './src/server/selfTest.ts';
+import { getStorageReport, startStorageJanitor } from './src/server/storage.ts';
 import {
   SOLAR_TO_JUPITER_MASS,
   buildExternalArchiveUrls,
@@ -189,9 +190,16 @@ async function startServer() {
   });
 
   app.get('/api/stats', (_req, res) => {
+    const limits = getStorageReport();
     res.json({
       ...getDashboardStats(),
       archiveTransport: getArchiveTransportStatus(),
+      storageLimits: {
+        maxDbBytes: limits.maxDbBytes,
+        freeDiskBytes: limits.freeDiskBytes,
+        minFreeDiskBytes: limits.minFreeDiskBytes,
+        blockedReason: limits.blockedReason,
+      },
     });
   });
 
@@ -1259,6 +1267,9 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // Keep the database from growing without limit while scans run unattended (see src/server/storage.ts)
+  await startStorageJanitor();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Gaia Sentinel server running at http://0.0.0.0:${PORT}`);

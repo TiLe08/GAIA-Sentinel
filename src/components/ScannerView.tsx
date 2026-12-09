@@ -946,6 +946,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               <div className="mt-1 text-sm font-semibold text-emerald-400">
                 {stats?.storage ? formatBytes(stats.storage.totalSizeBytes) : '—'}
               </div>
+              {stats?.storageLimits && (
+                <div className="mt-0.5 text-[10px] text-slate-500" title="Set GAIA_MAX_DB_MB / GAIA_MIN_FREE_DISK_MB in .env to change">
+                  limit {formatBytes(stats.storageLimits.maxDbBytes)}
+                  {stats.storageLimits.freeDiskBytes !== null ? ` · ${formatBytes(stats.storageLimits.freeDiskBytes)} free` : ''}
+                </div>
+              )}
             </div>
             <div className="border border-[#161E29] bg-[#070B10] p-2.5">
               <div className="text-[10px] text-slate-500">Stored Raw Stars</div>
@@ -971,6 +977,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </div>
             </div>
           </div>
+
+          {stats?.storageLimits?.blockedReason && (
+            <div className="mt-3 border border-amber-500/40 bg-amber-950/30 p-2.5 font-mono text-[11px] text-amber-300">
+              {stats.storageLimits.blockedReason}
+            </div>
+          )}
 
           {pruneNotice && (
             <div className="mt-3 border border-emerald-500/40 bg-emerald-950/30 p-2.5 font-mono text-[11px] text-emerald-300">
