@@ -7,6 +7,7 @@ import { InspectorView } from './components/InspectorView.tsx';
 import { MlTrainerView } from './components/MlTrainerView.tsx';
 import { ScannerView } from './components/ScannerView.tsx';
 import { StolasView } from './components/StolasView.tsx';
+import { SettingTip } from './components/InfoTooltip.tsx';
 import { api, type DashboardStats, type JobCheckpointRow } from './lib/api.ts';
 import type { ScanJobRecord, ScanStreamEvent } from './shared/types.ts';
 
@@ -399,15 +400,20 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <label className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-slate-400">
-                  <input
-                    type="checkbox"
-                    checked={includeLiveProbe}
-                    onChange={(e) => setIncludeLiveProbe(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-emerald-500"
-                  />
-                  <span>Include live archive probe</span>
-                </label>
+                <SettingTip
+                  title="Live ESA Gaia & Mirror Self-Test"
+                  tip="When checked, exporting or copying the calibration report also pings live ESA/ARI/IRSA Gaia mirrors and runs a real-star DSP sanity check (~5–10 seconds)."
+                >
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-slate-400">
+                    <input
+                      type="checkbox"
+                      checked={includeLiveProbe}
+                      onChange={(e) => setIncludeLiveProbe(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-emerald-500"
+                    />
+                    <span>Include live archive probe</span>
+                  </label>
+                </SettingTip>
 
                 <button
                   onClick={() => void handleExportCalibrationReport('copy')}

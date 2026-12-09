@@ -49,6 +49,7 @@ import {
   SpectrumPlot,
 } from './ScientificPlots.tsx';
 import { SystemPreview3D, type SystemPreview3DHandle } from './SystemPreview3D.tsx';
+import { FieldLabel, SettingTip } from './InfoTooltip.tsx';
 
 interface InspectorViewProps {
   candidateId: number | null;
@@ -652,50 +653,64 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
 
           {detail && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                onClick={() => void handleFetchMoreData()}
-                disabled={enriching}
-                title="Query Gaia DR4/DR3 TAP & DataLink, co-moving companions, MAST TIC v8/TESS, IRSA AllWISE, NASA Exoplanet Archive, and SIMBAD to pull missing data and re-run full DSP & ML analysis"
-                className="inline-flex items-center gap-1.5 border border-amber-500/60 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+              <SettingTip
+                title="Deep Multi-Archive Data Fetch"
+                tip="Queries Gaia DR4 & DR3 TAP/DataLink, co-moving companions, MAST TESS/TIC v8, IRSA AllWISE, NASA Exoplanet Archive, and SIMBAD to pull missing telemetry and re-run DSP + ML analysis."
               >
-                <Download className={`h-3.5 w-3.5 ${enriching ? 'animate-bounce' : ''}`} />
-                <span>{enriching ? 'Fetching Multi-Archive Data...' : 'Fetch More Data'}</span>
-              </button>
-              <button
-                onClick={() => handleObservatoryCrossCheck(true)}
-                disabled={obsChecking}
-                title="Live cross-check against TESS (MAST TESSCut & TIC v8), IRSA AllWISE Mid-IR, Kepler/K2, and SIMBAD X-ray/UV/Spectroscopy archives"
-                className="inline-flex items-center gap-1.5 border border-cyan-500/60 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <Satellite className={`h-3.5 w-3.5 ${obsChecking ? 'animate-pulse' : ''}`} />
-                <span>{obsChecking ? 'Querying TESS / MAST...' : 'Cross-Check Observatories'}</span>
-              </button>
-              <div className="inline-flex items-stretch border border-emerald-500/60 bg-emerald-500/10 shrink-0">
                 <button
-                  onClick={handleExportPdf}
-                  disabled={exportingMode !== null}
-                  title="Download A4 Observatory Target Dossier PDF with white top-down schematic, astrometry, ephemeris windows, follow-up feasibility, plots, and ADQL query"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap"
+                  onClick={() => void handleFetchMoreData()}
+                  disabled={enriching}
+                  className="inline-flex items-center gap-1.5 border border-amber-500/60 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <FileText className="h-3.5 w-3.5" />
-                  <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Target Dossier PDF'}</span>
+                  <Download className={`h-3.5 w-3.5 ${enriching ? 'animate-bounce' : ''}`} />
+                  <span>{enriching ? 'Fetching Multi-Archive Data...' : 'Fetch More Data'}</span>
                 </button>
-                <label
-                  title={
-                    detail.geminiDossier
-                      ? 'Toggle whether to include the saved STOLAS astrophysical evaluation in the exported PDF'
-                      : 'Toggle to include STOLAS evaluation in PDF once generated'
-                  }
-                  className="inline-flex cursor-pointer items-center gap-1.5 border-l border-emerald-500/40 bg-[#071110] px-2 py-1.5 font-mono text-[10px] text-slate-300 hover:text-emerald-200 whitespace-nowrap select-none"
+              </SettingTip>
+              <SettingTip
+                title="External Observatory Cross-Check"
+                tip="Checks live TESS observing sectors, TIC v8 crowding contamination, AllWISE mid-infrared dust excess, Kepler/K2 alerts, and SIMBAD X-ray/UV/radio counterparts."
+              >
+                <button
+                  onClick={() => handleObservatoryCrossCheck(true)}
+                  disabled={obsChecking}
+                  className="inline-flex items-center gap-1.5 border border-cyan-500/60 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <input
-                    type="checkbox"
-                    checked={includeStolasInPdf}
-                    onChange={(e) => toggleIncludeStolasInPdf(e.target.checked)}
-                    className="h-3 w-3 accent-emerald-500"
-                  />
-                  <span>+ STOLAS</span>
-                </label>
+                  <Satellite className={`h-3.5 w-3.5 ${obsChecking ? 'animate-pulse' : ''}`} />
+                  <span>{obsChecking ? 'Querying TESS / MAST...' : 'Cross-Check Observatories'}</span>
+                </button>
+              </SettingTip>
+              <div className="inline-flex items-stretch border border-emerald-500/60 bg-emerald-500/10 shrink-0">
+                <SettingTip
+                  title="Export Observatory Target Dossier PDF"
+                  tip="Generates a print-ready A4 PDF report with a top-down orbital schematic on a white background, astrometry, transit windows, follow-up feasibility, plots, and ADQL query."
+                >
+                  <button
+                    onClick={handleExportPdf}
+                    disabled={exportingMode !== null}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    <span>{exportingMode === 'pdf' ? 'Building PDF...' : 'Target Dossier PDF'}</span>
+                  </button>
+                </SettingTip>
+                <SettingTip
+                  title="Include STOLAS Evaluation in PDF"
+                  tip={
+                    detail.geminiDossier
+                      ? 'Toggle whether to append the saved STOLAS astrophysical evaluation section to the exported PDF dossier.'
+                      : 'Toggle to include STOLAS evaluation in the PDF once generated below.'
+                  }
+                >
+                  <label className="inline-flex h-full cursor-pointer items-center gap-1.5 border-l border-emerald-500/40 bg-[#071110] px-2 py-1.5 font-mono text-[10px] text-slate-300 hover:text-emerald-200 whitespace-nowrap select-none">
+                    <input
+                      type="checkbox"
+                      checked={includeStolasInPdf}
+                      onChange={(e) => toggleIncludeStolasInPdf(e.target.checked)}
+                      className="h-3 w-3 accent-emerald-500"
+                    />
+                    <span>+ STOLAS</span>
+                  </label>
+                </SettingTip>
               </div>
               <button
                 onClick={handleExportFigurePng}
@@ -1127,7 +1142,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   {hasEpochPhot && (
                     <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-[#1C2633] pt-4">
                       <div>
-                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Clip Sigma</label>
+                        <div className="mb-1">
+                          <FieldLabel
+                            compact
+                            label="Clip Sigma"
+                            title="Outlier Clipping Threshold (σ)"
+                            tip="Removes bright flare/cosmic-ray outliers above this many standard deviations from the median baseline before running BLS."
+                            hint="Lower = stricter noise rejection; 3.5σ = default."
+                          />
+                        </div>
                         <input
                           type="number"
                           step="0.5"
@@ -1139,7 +1162,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Window (d)</label>
+                        <div className="mb-1">
+                          <FieldLabel
+                            compact
+                            label="Window (d)"
+                            title="Sliding Median Detrending Window (Days)"
+                            tip="Time window in days used to subtract slow stellar rotation or instrument drift while preserving sharp transit dips."
+                          />
+                        </div>
                         <input
                           type="number"
                           min={5}
@@ -1150,7 +1180,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Min P (d)</label>
+                        <div className="mb-1">
+                          <FieldLabel
+                            compact
+                            label="Min P (d)"
+                            title="Minimum BLS Search Period (Days)"
+                            tip="Shortest orbital period in days to test when re-folding this star's light curve."
+                          />
+                        </div>
                         <input
                           type="number"
                           step="0.1"
@@ -1162,7 +1199,14 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="mb-1 block font-mono text-[11px] text-slate-400">Max P (d)</label>
+                        <div className="mb-1">
+                          <FieldLabel
+                            compact
+                            label="Max P (d)"
+                            title="Maximum BLS Search Period (Days)"
+                            tip="Longest orbital period in days to test when re-folding this star's light curve."
+                          />
+                        </div>
                         <input
                           type="number"
                           step="1"
@@ -1173,14 +1217,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           className="w-20 border border-[#1C2633] bg-[#05070A] px-2 py-1.5 font-mono text-xs tabular-nums text-slate-100"
                         />
                       </div>
-                      <button
-                        onClick={handleReanalyze}
-                        disabled={reanalyzing}
-                        className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                      <SettingTip
+                        title="Re-Run Local Light-Curve DSP"
+                        tip="Recomputes detrending, BLS periodogram, phase-folding, and binary vetting immediately on the cached photometry using your custom parameters above."
                       >
-                        <RefreshCw className={`h-3.5 w-3.5 ${reanalyzing ? 'animate-spin' : ''}`} />
-                        <span>{reanalyzing ? 'Re-running DSP...' : 'Re-Detrend & Re-Fold'}</span>
-                      </button>
+                        <button
+                          onClick={handleReanalyze}
+                          disabled={reanalyzing}
+                          className="inline-flex items-center gap-1.5 border border-emerald-500/60 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${reanalyzing ? 'animate-spin' : ''}`} />
+                          <span>{reanalyzing ? 'Re-running DSP...' : 'Re-Detrend & Re-Fold'}</span>
+                        </button>
+                      </SettingTip>
                     </div>
                   )}
                 </section>
@@ -1202,22 +1251,32 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1 border border-[#1C2633] bg-[#05070A] p-1">
-                  <button
-                    onClick={() => setSpecMode('xp')}
-                    className={`px-2.5 py-1 text-xs font-medium ${
-                      specMode === 'xp' ? 'bg-emerald-600 text-slate-950 font-semibold' : 'text-slate-400'
-                    }`}
+                  <SettingTip
+                    title="Gaia BP/RP XP Spectrum (336–1020 nm)"
+                    tip="Broadband optical-to-near-IR low-resolution spectrum from Gaia's Blue and Red Photometers—great for spotting overall temperature slope, molecular bands, and warm dust excess."
                   >
-                    XP Sampled ({detail.star.xpSpectrum.length})
-                  </button>
-                  <button
-                    onClick={() => setSpecMode('rvs')}
-                    className={`px-2.5 py-1 text-xs font-medium ${
-                      specMode === 'rvs' ? 'bg-emerald-600 text-slate-950 font-semibold' : 'text-slate-400'
-                    }`}
+                    <button
+                      onClick={() => setSpecMode('xp')}
+                      className={`px-2.5 py-1 text-xs font-medium ${
+                        specMode === 'xp' ? 'bg-emerald-600 text-slate-950 font-semibold' : 'text-slate-400'
+                      }`}
+                    >
+                      XP Sampled ({detail.star.xpSpectrum.length})
+                    </button>
+                  </SettingTip>
+                  <SettingTip
+                    title="Gaia RVS Spectrum (846–870 nm)"
+                    tip="High-resolution Radial Velocity Spectrometer window centered on the Calcium II infrared triplet—ideal for measuring Doppler shifts, chromospheric activity, and stellar rotation."
                   >
-                    RVS ({detail.star.rvsSpectrum.length})
-                  </button>
+                    <button
+                      onClick={() => setSpecMode('rvs')}
+                      className={`px-2.5 py-1 text-xs font-medium ${
+                        specMode === 'rvs' ? 'bg-emerald-600 text-slate-950 font-semibold' : 'text-slate-400'
+                      }`}
+                    >
+                      RVS ({detail.star.rvsSpectrum.length})
+                    </button>
+                  </SettingTip>
                 </div>
               </div>
 

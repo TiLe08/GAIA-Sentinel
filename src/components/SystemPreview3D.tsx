@@ -23,6 +23,7 @@ import {
 import type { CandidateDetail } from '../shared/types.ts';
 import { deriveSpectralType, describeSpectralType } from '../shared/astro.ts';
 import { fmt, formatClassLabel } from '../lib/api.ts';
+import { SettingTip } from './InfoTooltip.tsx';
 
 export interface SystemPreview3DHandle {
   capturePngDataUrl: (width?: number, height?: number) => string | null;
@@ -2024,112 +2025,165 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
                 {dockOpen && (
                   <>
                     <span className="text-slate-700">|</span>
-                    <button
-                      onClick={() => setPlaying((p) => !p)}
-                      className="inline-flex items-center gap-1 bg-[#111822] px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:text-emerald-400"
+                    <SettingTip
+                      title={playing ? 'Pause Orbital Animation' : 'Resume Orbital Animation'}
+                      tip="Pauses or resumes the live Keplerian orbital solver."
                     >
-                      {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                      <span>{playing ? 'Pause' : 'Step'}</span>
-                    </button>
+                      <button
+                        onClick={() => setPlaying((p) => !p)}
+                        className="inline-flex items-center gap-1 bg-[#111822] px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:text-emerald-400"
+                      >
+                        {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                        <span>{playing ? 'Pause' : 'Step'}</span>
+                      </button>
+                    </SettingTip>
 
-                    <div className="flex items-center gap-1">
-                      {[0.25, 1, 3].map((s) => (
-                        <button
-                          key={s}
-                          onClick={() => setSpeed(s)}
-                          className={`px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
-                            speed === s
-                              ? 'bg-emerald-600 font-semibold text-slate-950'
-                              : 'bg-[#111822] text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {s}×
-                        </button>
-                      ))}
-                    </div>
+                    <SettingTip
+                      title="Orbital Playback Speed"
+                      tip="Scales how fast orbital phase advances in the 3D simulator (0.25× slow inspection, 1× standard, 3× fast sweep)."
+                    >
+                      <div className="flex items-center gap-1">
+                        {[0.25, 1, 3].map((s) => (
+                          <button
+                            key={s}
+                            onClick={() => setSpeed(s)}
+                            className={`px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
+                              speed === s
+                                ? 'bg-emerald-600 font-semibold text-slate-950'
+                                : 'bg-[#111822] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {s}×
+                          </button>
+                        ))}
+                      </div>
+                    </SettingTip>
 
                     <span className="text-slate-700">|</span>
                     <div className="flex items-center gap-1">
                       {(
                         [
-                          ['oblique', 'Oblique 3/4'],
-                          ['transit', 'Transit LOS'],
-                          ['polar', 'Polar XY'],
+                          [
+                            'oblique',
+                            'Oblique 3/4',
+                            'Angled 3D Observatory View',
+                            'Default 3/4 perspective showing orbital inclination, vertical drop-lines, and dust-disk flare.',
+                          ],
+                          [
+                            'transit',
+                            'Transit LOS',
+                            'Edge-On Line-of-Sight View',
+                            'Positions the camera along Earth/Gaia’s line of sight so you can watch transiting bodies cross in front of the host star.',
+                          ],
+                          [
+                            'polar',
+                            'Polar XY',
+                            'Top-Down Orbital Plane View',
+                            'Looks straight down from above the orbital north pole to inspect orbit eccentricity, apastron/periastron, and Habitable Zone alignment.',
+                          ],
                         ] as const
-                      ).map(([id, label]) => (
-                        <button
-                          key={id}
-                          onClick={() => setCameraPreset(id)}
-                          className={`px-2 py-0.5 font-mono text-[11px] ${
-                            cameraPreset === id
-                              ? 'bg-emerald-600 font-semibold text-slate-950'
-                              : 'bg-[#111822] text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {label}
-                        </button>
+                      ).map(([id, label, tipTitle, tipText]) => (
+                        <SettingTip key={id} title={tipTitle} tip={tipText}>
+                          <button
+                            onClick={() => setCameraPreset(id)}
+                            className={`px-2 py-0.5 font-mono text-[11px] ${
+                              cameraPreset === id
+                                ? 'bg-emerald-600 font-semibold text-slate-950'
+                                : 'bg-[#111822] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        </SettingTip>
                       ))}
                     </div>
 
                     <span className="text-slate-700">|</span>
                     <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => setScaleMode('log')}
-                        className={`px-2 py-0.5 font-mono text-[11px] ${
-                          scaleMode === 'log'
-                            ? 'bg-emerald-600 font-semibold text-slate-950'
-                            : 'bg-[#111822] text-slate-400 hover:text-slate-200'
-                        }`}
-                        title="Logarithmic AU spacing with legible body radii"
+                      <SettingTip
+                        title="Logarithmic AU Spacing"
+                        tip="Compresses huge orbital distances logarithmically and enlarges bodies slightly so inner planets, dust clouds, and wide outer stars are all visible together."
                       >
-                        Log-AU
-                      </button>
-                      <button
-                        onClick={() => setScaleMode('real')}
-                        className={`px-2 py-0.5 font-mono text-[11px] ${
-                          scaleMode === 'real'
-                            ? 'bg-amber-500 font-semibold text-slate-950'
-                            : 'bg-[#111822] text-slate-400 hover:text-slate-200'
-                        }`}
-                        title="True linear AU distances and proportional physical radii (zoom in to inspect bodies)"
+                        <button
+                          onClick={() => setScaleMode('log')}
+                          className={`px-2 py-0.5 font-mono text-[11px] ${
+                            scaleMode === 'log'
+                              ? 'bg-emerald-600 font-semibold text-slate-950'
+                              : 'bg-[#111822] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Log-AU
+                        </button>
+                      </SettingTip>
+                      <SettingTip
+                        title="True Linear Physical Scale"
+                        tip="Renders exact linear AU distances and proportional star/planet radii. Planets look tiny at true scale—scroll to zoom in or follow the locator reticles."
                       >
-                        Real Scale
-                      </button>
+                        <button
+                          onClick={() => setScaleMode('real')}
+                          className={`px-2 py-0.5 font-mono text-[11px] ${
+                            scaleMode === 'real'
+                              ? 'bg-amber-500 font-semibold text-slate-950'
+                              : 'bg-[#111822] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Real Scale
+                        </button>
+                      </SettingTip>
                     </div>
 
                     <span className="text-slate-700">|</span>
-                    <button
-                      onClick={() => setShowGrid((v) => !v)}
-                      className={`px-1.5 py-0.5 font-mono text-[11px] ${
-                        showGrid ? 'text-emerald-400' : 'text-slate-500'
-                      }`}
+                    <SettingTip
+                      title="Equatorial Polar Coordinate Grid"
+                      tip="Toggles the reference ecliptic plane circles and cardinal axes centered on the system barycenter."
                     >
-                      Grid: {showGrid ? 'ON' : 'OFF'}
-                    </button>
-                    <button
-                      onClick={() => setShowVectors((v) => !v)}
-                      className={`px-1.5 py-0.5 font-mono text-[11px] ${
-                        showVectors ? 'text-emerald-400' : 'text-slate-500'
-                      }`}
+                      <button
+                        onClick={() => setShowGrid((v) => !v)}
+                        className={`px-1.5 py-0.5 font-mono text-[11px] ${
+                          showGrid ? 'text-emerald-400' : 'text-slate-500'
+                        }`}
+                      >
+                        Grid: {showGrid ? 'ON' : 'OFF'}
+                      </button>
+                    </SettingTip>
+                    <SettingTip
+                      title="Astrometric Vectors & Drop-Lines"
+                      tip="Toggles live barycenter radius vectors, vertical orbital inclination drop-lines, and the sky Observer Line-of-Sight arrow."
                     >
-                      Vectors: {showVectors ? 'ON' : 'OFF'}
-                    </button>
-                    <button
-                      onClick={() => setShowHz((v) => !v)}
-                      className={`px-1.5 py-0.5 font-mono text-[11px] ${
-                        showHz ? 'text-emerald-400' : 'text-slate-500'
-                      }`}
+                      <button
+                        onClick={() => setShowVectors((v) => !v)}
+                        className={`px-1.5 py-0.5 font-mono text-[11px] ${
+                          showVectors ? 'text-emerald-400' : 'text-slate-500'
+                        }`}
+                      >
+                        Vectors: {showVectors ? 'ON' : 'OFF'}
+                      </button>
+                    </SettingTip>
+                    <SettingTip
+                      title="Kopparapu Conservative Habitable Zone"
+                      tip="Toggles the green ring showing where a rocky planet around this host star could sustain liquid surface water based on the star's luminosity."
                     >
-                      HZ: {showHz ? 'ON' : 'OFF'}
-                    </button>
+                      <button
+                        onClick={() => setShowHz((v) => !v)}
+                        className={`px-1.5 py-0.5 font-mono text-[11px] ${
+                          showHz ? 'text-emerald-400' : 'text-slate-500'
+                        }`}
+                      >
+                        HZ: {showHz ? 'ON' : 'OFF'}
+                      </button>
+                    </SettingTip>
 
-                    <button
-                      onClick={() => engineRef.current?.applyPreset(cameraPreset)}
-                      className="inline-flex items-center gap-1 bg-[#111822] px-1.5 py-0.5 font-mono text-[11px] text-slate-400 hover:text-slate-100"
-                      title="Reset camera framing"
+                    <SettingTip
+                      title="Reset Camera Framing"
+                      tip="Snaps the 3D camera back to the default framing for the currently selected view preset."
                     >
-                      <RotateCcw className="h-3 w-3" />
-                    </button>
+                      <button
+                        onClick={() => engineRef.current?.applyPreset(cameraPreset)}
+                        className="inline-flex items-center gap-1 bg-[#111822] px-1.5 py-0.5 font-mono text-[11px] text-slate-400 hover:text-slate-100"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                      </button>
+                    </SettingTip>
                   </>
                 )}
               </div>

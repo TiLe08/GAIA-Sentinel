@@ -3,6 +3,7 @@ import { Play, Pause, RotateCcw, Database, ArrowRight, HardDrive, Trash2 } from 
 import type { DashboardStats, JobCheckpointRow } from '../lib/api.ts';
 import { api } from '../lib/api.ts';
 import type { GaiaRelease, ScanCohort, ScanConfig, ScanJobRecord, ScanStreamEvent } from '../shared/types.ts';
+import { FieldLabel, SettingTip } from './InfoTooltip.tsx';
 
 interface ScannerViewProps {
   stats: DashboardStats | null;
@@ -243,7 +244,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
         <form onSubmit={handleLaunchNewJob} className="space-y-4">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-400">Job Name</label>
+            <div className="mb-1.5">
+              <FieldLabel
+                label="Job Name"
+                title="Scan Job Identifier"
+                tip="A custom label saved with this scan's checkpoints and discoveries so you can tell runs apart later."
+              />
+            </div>
             <input
               type="text"
               value={config.name}
@@ -255,7 +262,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-400">Gaia Release</label>
+              <div className="mb-1.5">
+                <FieldLabel
+                  label="Gaia Release"
+                  title="ESA Gaia Data Release"
+                  tip="Choose which ESA Gaia catalogue release to query. DR4 covers 5.5 years of observations (much higher precision for long-period planets and dormant black holes); DR3 is the legacy 34-month release."
+                  hint="Recommended: Gaia DR4 for maximum orbital sensitivity."
+                />
+              </div>
               <select
                 value={config.release}
                 onChange={(e) => setConfig({ ...config, release: e.target.value as GaiaRelease })}
@@ -266,7 +280,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </select>
             </div>
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-400">Batch Size</label>
+              <div className="mb-1.5">
+                <FieldLabel
+                  label="Batch Size"
+                  title="Stars Per Checkpoint Batch (1–25)"
+                  tip="How many stars are downloaded and analyzed before saving a resumable SQLite checkpoint. Smaller batches save progress more frequently; larger batches reduce round-trip queries."
+                  hint="Typical: 6–12 stars per batch."
+                />
+              </div>
               <input
                 type="number"
                 min={1}
@@ -279,7 +300,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-400">Target Cohort</label>
+            <div className="mb-1.5">
+              <FieldLabel
+                label="Target Cohort"
+                title="Star Selection Strategy"
+                tip="Controls which Gaia catalogue tables are queried: All-in-One blends planets, binaries, spectra, and compact objects; Planetary Transits focuses on dipping stars; NSS Orbits hunts wobbling stars and dormant black holes; Sky Cone searches a specific patch of sky."
+              />
+            </div>
             <select
               value={config.cohort}
               onChange={(e) => handleCohortChange(e.target.value as ScanCohort)}
@@ -297,7 +324,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           {config.cohort === 'sky_cone' && (
             <div className="grid grid-cols-3 gap-2 border border-[#1C2633] bg-[#070B10] p-3">
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">RA (°)</label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label="RA (°)"
+                    title="Right Ascension (ICRS Degrees)"
+                    tip="Celestial longitude on the sky from 0° to 360° (East-West position, like longitude on Earth)."
+                  />
+                </div>
                 <input
                   type="number"
                   step="0.01"
@@ -307,7 +341,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">Dec (°)</label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label="Dec (°)"
+                    title="Declination (ICRS Degrees)"
+                    tip="Celestial latitude on the sky from −90° (South Pole) to +90° (North Pole), with 0° at the celestial equator."
+                  />
+                </div>
                 <input
                   type="number"
                   step="0.01"
@@ -317,7 +358,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">Rad (°)</label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label="Rad (°)"
+                    title="Cone Search Radius (Degrees)"
+                    tip="Angular radius around (RA, Dec) to search for stars. For reference, the Full Moon is ~0.5° wide."
+                    hint="Range: 0.05° (tight cluster) to 5° (wide field)."
+                  />
+                </div>
                 <input
                   type="number"
                   step="0.05"
@@ -333,9 +382,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           {config.cohort === 'custom_ids' && (
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-400">
-                Gaia Source IDs (one per line)
-              </label>
+              <div className="mb-1.5">
+                <FieldLabel
+                  label="Gaia Source IDs (one per line)"
+                  title="Exact Gaia Catalogue IDs"
+                  tip="Paste specific 18–19 digit Gaia numeric source_id values (one per line or comma-separated) to inspect exact targets directly."
+                />
+              </div>
               <textarea
                 rows={4}
                 value={customIdsText}
@@ -347,7 +400,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           <div className="grid grid-cols-3 gap-2">
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">Max Stars</label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label="Max Stars"
+                  title="Maximum Stars to Scan"
+                  tip="Total number of stars this scan job will process before automatically completing. You can pause and resume at any time."
+                />
+              </div>
               <input
                 type="number"
                 min={1}
@@ -358,7 +418,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">Min G Mag</label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label="Min G Mag"
+                  title="Brightest Magnitude Limit (Inverted Scale)"
+                  tip="Brightest Gaia G-band apparent magnitude included in the scan. In astronomy, LOWER numbers mean BRIGHTER stars (e.g. 5 = naked-eye star, 12 = faint telescope star)."
+                  hint="Tip: Keep ≥ 5 to avoid saturated ultra-bright stars."
+                />
+              </div>
               <input
                 type="number"
                 step="0.5"
@@ -368,7 +436,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               />
             </div>
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">Max G Mag</label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label="Max G Mag"
+                  title="Faintest Magnitude Limit (Inverted Scale)"
+                  tip="Faintest Gaia G-band apparent magnitude included in the scan. HIGHER numbers include fainter, more distant stars (e.g. 16 = good photometry, 19+ = noisy faint stars)."
+                  hint="Tip: 14–16 gives crisp light curves and cleaner follow-up."
+                />
+              </div>
               <input
                 type="number"
                 step="0.5"
@@ -382,7 +458,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           {config.cohort !== 'custom_ids' && (
             <div className="space-y-2 border border-[#1C2633] bg-[#070B10] p-3">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-300">Catalogue Cursor Position</span>
+                <FieldLabel
+                  label="Catalogue Cursor Position"
+                  title="Resumable Sky-Order Bookmark"
+                  tip="Gaia source_ids are ordered by sky patch (HEALPix). Tracking the cursor lets successive scan jobs march cleanly into brand-new parts of the galaxy without re-scanning old stars."
+                />
                 <span className="font-mono text-[10px] tabular-nums text-slate-500">
                   {cohortCursor.totalJobs > 0
                     ? `${cohortCursor.scannedStars.toLocaleString()} scanned (${cohortCursor.totalJobs} job${cohortCursor.totalJobs === 1 ? '' : 's'})`
@@ -390,28 +470,37 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 </span>
               </div>
 
-              <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={config.continueFromLastCursor !== false}
-                  onChange={(e) => setConfig({ ...config, continueFromLastCursor: e.target.checked })}
-                  className="mt-0.5 accent-emerald-500"
-                />
-                <span>
-                  Skip previously scanned stars{' '}
-                  <span className="text-slate-500">
-                    ({cohortCursor.lastSourceId !== '0'
-                      ? `resume after ${cohortCursor.lastSourceId}`
-                      : 'auto-advance across jobs'})
+              <SettingTip
+                block
+                title="Auto-Advance Across Scans"
+                tip="When enabled, new jobs automatically start strictly after the highest Gaia source_id scanned by previous jobs in this cohort so you never waste time scanning duplicates."
+              >
+                <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={config.continueFromLastCursor !== false}
+                    onChange={(e) => setConfig({ ...config, continueFromLastCursor: e.target.checked })}
+                    className="mt-0.5 accent-emerald-500"
+                  />
+                  <span>
+                    Skip previously scanned stars{' '}
+                    <span className="text-slate-500">
+                      ({cohortCursor.lastSourceId !== '0'
+                        ? `resume after ${cohortCursor.lastSourceId}`
+                        : 'auto-advance across jobs'})
+                    </span>
                   </span>
-                </span>
-              </label>
+                </label>
+              </SettingTip>
 
               <div>
                 <div className="mb-1 flex items-center justify-between">
-                  <label className="font-mono text-[11px] text-slate-400">
-                    Manual Starting source_id (optional)
-                  </label>
+                  <FieldLabel
+                    compact
+                    label="Manual Starting source_id (optional)"
+                    title="Jump to a Specific Catalogue Offset"
+                    tip="Override the starting Gaia source_id manually to jump to a different region of the catalogue. Leave blank to auto-resume from your latest cursor."
+                  />
                   <div className="flex items-center gap-2 font-mono text-[10px]">
                     {cohortCursor.lastSourceId !== '0' && (
                       <button
@@ -451,80 +540,123 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
           {/* Multi-Modal Channel Matrix */}
           <div className="border-t border-[#1C2633] pt-3">
-            <p className="mb-2 text-xs font-medium text-slate-300">Active Detection Channels</p>
+            <div className="mb-2">
+              <FieldLabel
+                label="Active Detection Channels"
+                title="Multi-Modal Science Pipelines"
+                tip="Enable or disable individual astrophysical detectors. Turning off channels you don't need can speed up scans by skipping extra ESA DataLink downloads."
+              />
+            </div>
             <div className="grid grid-cols-2 gap-2 text-xs text-slate-300">
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={config.channels.photometry}
-                  onChange={(e) =>
-                    setConfig({ ...config, channels: { ...config.channels, photometry: e.target.checked } })
-                  }
-                  className="accent-emerald-500"
-                />
-                <span>Transits & Dust Dips</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={config.channels.rvAndOrbits}
-                  onChange={(e) =>
-                    setConfig({ ...config, channels: { ...config.channels, rvAndOrbits: e.target.checked } })
-                  }
-                  className="accent-emerald-500"
-                />
-                <span>RV & NSS Orbits</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={config.channels.spectra}
-                  onChange={(e) =>
-                    setConfig({ ...config, channels: { ...config.channels, spectra: e.target.checked } })
-                  }
-                  className="accent-emerald-500"
-                />
-                <span>XP / RVS Spectra</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={config.channels.compactBinaries}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      channels: { ...config.channels, compactBinaries: e.target.checked },
-                    })
-                  }
-                  className="accent-emerald-500"
-                />
-                <span>Compact Binaries</span>
-              </label>
-              <label className="col-span-2 flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={config.channels.multipleSystems}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      channels: { ...config.channels, multipleSystems: e.target.checked },
-                    })
-                  }
-                  className="accent-amber-500"
-                />
-                <span>Multiple Systems (Triple → Octuple+ Co-Moving Finder)</span>
-              </label>
+              <SettingTip
+                title="Photometric Transits & Dust Dippers"
+                tip="Downloads Gaia epoch light curves and runs Box Least Squares (BLS) to detect periodic planetary transits plus asymmetric dips caused by circumstellar dust clouds or disintegrating bodies."
+              >
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={config.channels.photometry}
+                    onChange={(e) =>
+                      setConfig({ ...config, channels: { ...config.channels, photometry: e.target.checked } })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span>Transits & Dust Dips</span>
+                </label>
+              </SettingTip>
+              <SettingTip
+                title="Radial Velocity & Astrometric Orbits"
+                tip="Analyzes Gaia Non-Single-Star (NSS) spectroscopic and astrometric orbital solutions to find giant exoplanets, brown dwarfs, and binary companions from stellar wobble."
+              >
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={config.channels.rvAndOrbits}
+                    onChange={(e) =>
+                      setConfig({ ...config, channels: { ...config.channels, rvAndOrbits: e.target.checked } })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span>RV & NSS Orbits</span>
+                </label>
+              </SettingTip>
+              <SettingTip
+                title="BP/RP XP & RVS Spectral Diagnostics"
+                tip="Downloads Gaia low-resolution XP and high-resolution RVS spectra to search for unusual emission/absorption lines, H-alpha activity, and infrared dust excess."
+              >
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={config.channels.spectra}
+                    onChange={(e) =>
+                      setConfig({ ...config, channels: { ...config.channels, spectra: e.target.checked } })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span>XP / RVS Spectra</span>
+                </label>
+              </SettingTip>
+              <SettingTip
+                title="Dormant Black Hole & Neutron Star Vetting"
+                tip="Computes Keplerian mass functions from orbital wobble and checks for optical flux excess to flag dark, massive companions (≥ 1.4 M☉) such as dormant black holes or neutron stars."
+              >
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={config.channels.compactBinaries}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        channels: { ...config.channels, compactBinaries: e.target.checked },
+                      })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span>Compact Binaries</span>
+                </label>
+              </SettingTip>
+              <SettingTip
+                block
+                className="col-span-2"
+                title="Hierarchical Multiple-Star Finder"
+                tip="Searches nearby sky positions in Gaia for stars sharing the same distance (parallax) and 3D space velocity (proper motion) to uncover wide binaries, triples, quadruples, up to octuple+ systems."
+              >
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={config.channels.multipleSystems}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        channels: { ...config.channels, multipleSystems: e.target.checked },
+                      })
+                    }
+                    className="accent-amber-500"
+                  />
+                  <span>Multiple Systems (Triple → Octuple+ Co-Moving Finder)</span>
+                </label>
+              </SettingTip>
             </div>
           </div>
 
           {/* DSP Detrending & BLS Bounds */}
           <div className="space-y-2.5 border-t border-[#1C2633] pt-3">
-            <p className="text-xs font-medium text-slate-300">Post-Processing & BLS Bounds</p>
+            <FieldLabel
+              label="Post-Processing & BLS Bounds"
+              title="Light-Curve Detrending & Period Search"
+              tip="Controls how raw brightness measurements are cleaned before searching for repeating transit dips via the Box Least Squares (BLS) algorithm."
+            />
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">
-                  Clip Sigma ({config.detrendSigma}σ)
-                </label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label={`Clip Sigma (${config.detrendSigma}σ)`}
+                    title="Outlier Sigma-Clipping Threshold"
+                    tip="Rejects sudden upward brightness spikes (cosmic rays or stellar flares) above this many standard deviations before detrending, while preserving downward transit dips."
+                    hint="Lower (2–2.5σ) = aggressive; 3.5σ = balanced default."
+                  />
+                </div>
                 <input
                   type="range"
                   min={2}
@@ -536,9 +668,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">
-                  Median Win ({config.detrendWindow} d)
-                </label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label={`Median Win (${config.detrendWindow} d)`}
+                    title="Sliding Median Detrending Window (Days)"
+                    tip="Width of the moving-median filter (in days) used to flatten slow starspot cycles or drift out of the light curve without erasing short planetary transits."
+                    hint="Use shorter windows for rapidly rotating active stars."
+                  />
+                </div>
                 <input
                   type="range"
                   min={10}
@@ -552,7 +690,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">BLS Min P (d)</label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label="BLS Min P (d)"
+                    title="Minimum Transit Orbital Period (Days)"
+                    tip="Shortest repeating orbital period (in days) that the BLS transit detector will test. Ultra-short-period hot planets orbit in ~0.3–1 day."
+                  />
+                </div>
                 <input
                   type="number"
                   step="0.1"
@@ -564,7 +709,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 />
               </div>
               <div>
-                <label className="mb-1 block font-mono text-[11px] text-slate-400">BLS Max P (d)</label>
+                <div className="mb-1">
+                  <FieldLabel
+                    compact
+                    label="BLS Max P (d)"
+                    title="Maximum Transit Orbital Period (Days)"
+                    tip="Longest repeating orbital period (in days) tested by BLS. Larger bounds find wider orbits but take slightly more compute time per star."
+                  />
+                </div>
                 <input
                   type="number"
                   step="1"
@@ -576,27 +728,39 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 />
               </div>
             </div>
-            <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={config.autoGeminiTopScore}
-                onChange={(e) => setConfig({ ...config, autoGeminiTopScore: e.target.checked })}
-                className="accent-amber-500"
-              />
-              <span>Auto-run Gemini review on high-score anomalies (≥78)</span>
-            </label>
-            <label className="flex cursor-pointer items-start gap-2 pt-1 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={config.storeOnlyInteresting !== false}
-                onChange={(e) => setConfig({ ...config, storeOnlyInteresting: e.target.checked })}
-                className="mt-0.5 accent-emerald-500"
-              />
-              <span>
-                Only store interesting discoveries{' '}
-                <span className="text-slate-500">(discard quiet stars in RAM to prevent drive bloat)</span>
-              </span>
-            </label>
+            <SettingTip
+              block
+              title="Automatic STOLAS AI Triage"
+              tip="Automatically generates a full Gemini astrophysical prognosis dossier whenever a scanned star reaches a combined anomaly score of 78 or higher. Requires a configured Gemini API key."
+            >
+              <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={config.autoGeminiTopScore}
+                  onChange={(e) => setConfig({ ...config, autoGeminiTopScore: e.target.checked })}
+                  className="accent-amber-500"
+                />
+                <span>Auto-run Gemini review on high-score anomalies (≥78)</span>
+              </label>
+            </SettingTip>
+            <SettingTip
+              block
+              title="Zero-Bloat Discovery Filtering"
+              tip="Keeps only anomalous stars (planets, binaries, multiples, compact objects, dust/spectral outliers) in SQLite while discarding quiet normal stars in memory so massive scans don't fill your hard drive."
+            >
+              <label className="flex cursor-pointer items-start gap-2 pt-1 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={config.storeOnlyInteresting !== false}
+                  onChange={(e) => setConfig({ ...config, storeOnlyInteresting: e.target.checked })}
+                  className="mt-0.5 accent-emerald-500"
+                />
+                <span>
+                  Only store interesting discoveries{' '}
+                  <span className="text-slate-500">(discard quiet stars in RAM to prevent drive bloat)</span>
+                </span>
+              </label>
+            </SettingTip>
           </div>
 
           {errorMsg && (
@@ -929,15 +1093,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 Local Storage Hygiene &amp; Footprint
               </h3>
             </div>
-            <button
-              type="button"
-              onClick={handlePruneStorage}
-              disabled={pruning}
-              className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
+            <SettingTip
+              title="Prune & VACUUM SQLite"
+              tip="Deletes quiet non-anomalous stars and unreferenced raw light curves, then runs SQLite VACUUM to reclaim disk space while preserving all discoveries, STOLAS chats, and trained ML models."
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>{pruning ? 'Compacting SQLite (VACUUM)...' : 'Prune Quiet Stars & Compact DB'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={handlePruneStorage}
+                disabled={pruning}
+                className="inline-flex items-center gap-1.5 border border-[#1C2633] bg-[#111822] px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{pruning ? 'Compacting SQLite (VACUUM)...' : 'Prune Quiet Stars & Compact DB'}</span>
+              </button>
+            </SettingTip>
           </div>
 
           <div className="grid grid-cols-2 gap-3 font-mono text-xs tabular-nums sm:grid-cols-4">

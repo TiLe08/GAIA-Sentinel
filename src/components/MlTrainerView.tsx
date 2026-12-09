@@ -15,6 +15,7 @@ import type {
   MlTrainingSampleRecord,
 } from '../shared/types.ts';
 import { LossCurvePlot } from './ScientificPlots.tsx';
+import { FieldLabel, SettingTip } from './InfoTooltip.tsx';
 
 interface MlTrainerViewProps {
   onModelsUpdated: () => void;
@@ -572,30 +573,42 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
           {/* Release, Preset & Custom Harvest Count up to 25,000 */}
           <div className="space-y-2 border border-[#1C2633] bg-[#070B10] p-2.5">
             <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
-              <button
-                type="button"
-                disabled={isSeeding}
-                onClick={() => setHarvestRelease('gaiadr4')}
-                className={`border px-2 py-1 text-center transition-colors disabled:opacity-50 ${
-                  harvestRelease === 'gaiadr4'
-                    ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-300 font-semibold'
-                    : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
-                }`}
+              <SettingTip
+                block
+                title="Train on Gaia DR4 Feature Distributions"
+                tip="Measures confirmed NASA planets, Gaia BH1–BH3, and vetted decoys using Gaia DR4 (5.5-yr) data so your neural model matches live DR4 scans without domain shift."
               >
-                Confirmed → DR4
-              </button>
-              <button
-                type="button"
-                disabled={isSeeding}
-                onClick={() => setHarvestRelease('gaiadr3')}
-                className={`border px-2 py-1 text-center transition-colors disabled:opacity-50 ${
-                  harvestRelease === 'gaiadr3'
-                    ? 'border-amber-500/70 bg-amber-500/15 text-amber-300 font-semibold'
-                    : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
-                }`}
+                <button
+                  type="button"
+                  disabled={isSeeding}
+                  onClick={() => setHarvestRelease('gaiadr4')}
+                  className={`w-full border px-2 py-1 text-center transition-colors disabled:opacity-50 ${
+                    harvestRelease === 'gaiadr4'
+                      ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-300 font-semibold'
+                      : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
+                  }`}
+                >
+                  Confirmed → DR4
+                </button>
+              </SettingTip>
+              <SettingTip
+                block
+                title="Train on Gaia DR3 Feature Distributions"
+                tip="Measures ground-truth stars using legacy Gaia DR3 (34-month) telemetry. Choose this only if you primarily run Gaia DR3 scans."
               >
-                Confirmed → DR3
-              </button>
+                <button
+                  type="button"
+                  disabled={isSeeding}
+                  onClick={() => setHarvestRelease('gaiadr3')}
+                  className={`w-full border px-2 py-1 text-center transition-colors disabled:opacity-50 ${
+                    harvestRelease === 'gaiadr3'
+                      ? 'border-amber-500/70 bg-amber-500/15 text-amber-300 font-semibold'
+                      : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
+                  }`}
+                >
+                  Confirmed → DR3
+                </button>
+              </SettingTip>
             </div>
             <p className="text-[11px] leading-snug text-slate-500">
               {harvestRelease === 'gaiadr4'
@@ -603,7 +616,13 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
                 : 'Ground-truth labels from NASA Exoplanet Archive & vetted Gaia DR3 catalogs measured in DR3 (34-mo) features.'}
             </p>
             <div className="flex items-center justify-between font-mono text-[11px] text-slate-300">
-              <span>Harvest Target (Multi-Wave)</span>
+              <FieldLabel
+                compact
+                label="Harvest Target (Multi-Wave)"
+                title="Training Pool Sample Count"
+                tip="How many real labeled stars (planets, black holes, eclipsing binaries, variables, and quiet controls) to download and convert into 24-feature vectors for neural training."
+                hint="More stars = higher accuracy and unlocks deeper network layers."
+              />
               <span className="tabular-nums text-emerald-400">{harvestTarget.toLocaleString()} stars</span>
             </div>
             <div className="grid grid-cols-4 gap-1.5 font-mono text-[11px]">
@@ -651,28 +670,40 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
             </div>
 
             <div className="grid grid-cols-2 gap-1.5 pt-1 font-mono text-[11px]">
-              <button
-                type="button"
-                onClick={() => setReplaceSeeded(false)}
-                className={`border px-2 py-1 text-center transition-colors ${
-                  !replaceSeeded
-                    ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-300'
-                    : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
-                }`}
+              <SettingTip
+                block
+                title="Append New Unseen Stars"
+                tip="Keeps all stars already in your training pool and adds newly harvested stars on top, skipping duplicates automatically."
               >
-                Append Unseen
-              </button>
-              <button
-                type="button"
-                onClick={() => setReplaceSeeded(true)}
-                className={`border px-2 py-1 text-center transition-colors ${
-                  replaceSeeded
-                    ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
-                    : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
-                }`}
+                <button
+                  type="button"
+                  onClick={() => setReplaceSeeded(false)}
+                  className={`w-full border px-2 py-1 text-center transition-colors ${
+                    !replaceSeeded
+                      ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-300'
+                      : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
+                  }`}
+                >
+                  Append Unseen
+                </button>
+              </SettingTip>
+              <SettingTip
+                block
+                title="Wipe & Rebuild Seeded Pool"
+                tip="Clears previously auto-harvested stars and downloads a clean balanced dataset from scratch (your manual labels from the Inspector are preserved)."
               >
-                Fresh Rebuild
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setReplaceSeeded(true)}
+                  className={`w-full border px-2 py-1 text-center transition-colors ${
+                    replaceSeeded
+                      ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
+                      : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-slate-500'
+                  }`}
+                >
+                  Fresh Rebuild
+                </button>
+              </SettingTip>
             </div>
             <p className="text-[10px] leading-relaxed text-slate-500">
               Stores only compact 24-feature ML vectors (~2.5 MB per 10,000 stars) — raw light curves are
@@ -752,7 +783,12 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
           {/* Compute Accelerator Selector (RTX 3080 WebGPU vs Server CPU) */}
           <div className="space-y-2 border border-[#1C2633] bg-[#070B10] p-2.5">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium text-slate-300">Compute Accelerator</span>
+              <FieldLabel
+                compact
+                label="Compute Accelerator"
+                title="Where Neural Net Math Runs"
+                tip="Local GPU uses your browser's WebGPU graphics card for much faster multi-round training. Server CPU runs asynchronously on the Node.js backend if WebGPU isn't available."
+              />
               <span
                 className={`font-mono text-[10px] ${
                   computeBackend === 'webgpu' && gpuInfo?.available ? 'text-emerald-400' : 'text-slate-400'
@@ -796,33 +832,44 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
 
           {/* Continue Training (Warm-Start) Toggle */}
           <div className="space-y-1.5 border border-[#1C2633] bg-[#070B10] p-2.5">
-            <label
-              className={`flex items-start gap-2.5 text-xs ${
-                activeModel ? 'cursor-pointer text-slate-200' : 'cursor-not-allowed text-slate-500'
-              }`}
+            <SettingTip
+              block
+              title="Iterative Fine-Tuning (Warm-Start)"
+              tip="Instead of starting with random weights, loads the current active neural network and refines it on new data at a gentler learning rate—ideal after adding fresh stars or manual labels."
             >
-              <input
-                type="checkbox"
-                checked={continueTraining && Boolean(activeModel)}
-                disabled={!activeModel}
-                onChange={(e) => handleToggleContinue(e.target.checked)}
-                className="mt-0.5 accent-amber-400"
-              />
-              <div>
-                <div className="font-medium">Continue training active model (Warm-Start)</div>
-                <p className="mt-0.5 text-[10px] leading-relaxed text-slate-400">
-                  {activeModel
-                    ? `Starts from "${activeModel.name}" (Gen #${activeModel.metrics.generation ?? 1}), aligns feature scales analytically, and fine-tunes.`
-                    : 'Train an initial model first to unlock iterative fine-tuning.'}
-                </p>
-              </div>
-            </label>
+              <label
+                className={`flex items-start gap-2.5 text-xs ${
+                  activeModel ? 'cursor-pointer text-slate-200' : 'cursor-not-allowed text-slate-500'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={continueTraining && Boolean(activeModel)}
+                  disabled={!activeModel}
+                  onChange={(e) => handleToggleContinue(e.target.checked)}
+                  className="mt-0.5 accent-amber-400"
+                />
+                <div>
+                  <div className="font-medium">Continue training active model (Warm-Start)</div>
+                  <p className="mt-0.5 text-[10px] leading-relaxed text-slate-400">
+                    {activeModel
+                      ? `Starts from "${activeModel.name}" (Gen #${activeModel.metrics.generation ?? 1}), aligns feature scales analytically, and fine-tunes.`
+                      : 'Train an initial model first to unlock iterative fine-tuning.'}
+                  </p>
+                </div>
+              </label>
+            </SettingTip>
           </div>
 
           {/* Controllable Training Subset Fed Into Neural Net */}
           <div className="space-y-2 border border-[#1C2633] bg-[#070B10] p-2.5">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-slate-300">Training Data Fed to Network</span>
+              <FieldLabel
+                compact
+                label="Training Data Fed to Network"
+                title="Dataset Size Used in This Run"
+                tip="Choose whether to train on every star in your pool or cap training to a smaller stratified subset for faster experimentation."
+              />
               <span className="font-mono text-[11px] tabular-nums text-emerald-400">
                 {effectiveTrainSamples.toLocaleString()} / {poolSummary.total.toLocaleString()} stars
               </span>
@@ -888,7 +935,13 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">Model Identifier</label>
+            <div className="mb-1">
+              <FieldLabel
+                label="Model Identifier"
+                title="Saved Neural Checkpoint Name"
+                tip="Name stored in SQLite for this trained ensemble so you can compare generations and accuracy history."
+              />
+            </div>
             <input
               type="text"
               value={modelName}
@@ -901,7 +954,13 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
           {/* Multi-Round SGDR Selector */}
           <div className="space-y-1.5 border border-[#1C2633] bg-[#070B10] p-2.5">
             <div className="flex items-center justify-between font-mono text-[11px] text-slate-300">
-              <span>Training Rounds (SGDR Best-Keep)</span>
+              <FieldLabel
+                compact
+                label="Training Rounds (SGDR Best-Keep)"
+                title="Cosine Warm-Restart Rounds"
+                tip="Runs multiple complete training cycles with fresh cosine learning-rate restarts and automatically keeps whichever round achieved the highest out-of-fold validation score."
+                hint="More rounds help escape local minima; 3–10 is great for everyday training."
+              />
               <span className="tabular-nums text-emerald-400">{trainingRounds} rounds</span>
             </div>
             <div className="grid grid-cols-5 gap-1.5 font-mono text-[11px]">
@@ -937,9 +996,14 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">
-                Ensemble ({ensembleSize} MLPs)
-              </label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label={`Ensemble (${ensembleSize} MLPs)`}
+                  title="K-Fold Cross-Validation Ensemble Size"
+                  tip="Number of independent neural networks trained on different splits of your stars and averaged together. Larger ensembles give steadier predictions and honest out-of-fold accuracy."
+                />
+              </div>
               <select
                 value={ensembleSize}
                 onChange={(e) => setEnsembleSize(Number(e.target.value))}
@@ -951,9 +1015,14 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
               </select>
             </div>
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">
-                Dropout ({Math.round(dropoutRate * 100)}%)
-              </label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label={`Dropout (${Math.round(dropoutRate * 100)}%)`}
+                  title="Neuron Dropout Regularization"
+                  tip="Randomly disables this fraction of neurons on each training step to stop the model from memorizing noise (overfitting). 0.15–0.25 (15–25%) works best on real Gaia data."
+                />
+              </div>
               <input
                 type="number"
                 step="0.05"
@@ -965,9 +1034,14 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
               />
             </div>
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">
-                Epochs / Round
-              </label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label="Epochs / Round"
+                  title="Training Passes Per Round"
+                  tip="How many full passes through the star dataset each model performs per round. Early stopping automatically saves the best validation checkpoint so extra epochs won't ruin accuracy."
+                />
+              </div>
               <input
                 type="number"
                 min={20}
@@ -978,9 +1052,15 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
               />
             </div>
             <div>
-              <label className="mb-1 block font-mono text-[11px] text-slate-400">
-                {continueTraining && activeModel ? 'Base LR (×0.40)' : 'AdamW LR'}
-              </label>
+              <div className="mb-1">
+                <FieldLabel
+                  compact
+                  label={continueTraining && activeModel ? 'Base LR (×0.40)' : 'AdamW LR'}
+                  title="Optimizer Learning Rate"
+                  tip="Step size used when updating neural weights. Too high causes unstable loss; too low learns slowly. During Warm-Start fine-tuning it automatically scales by ×0.40 to protect learned features."
+                  hint="Recommended: 0.008–0.015."
+                />
+              </div>
               <input
                 type="number"
                 step="0.002"

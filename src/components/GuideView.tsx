@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import type { LocalOllamaStatus } from '../shared/types.ts';
+import { SettingTip } from './InfoTooltip.tsx';
 
 interface GuideViewProps {
   geminiConfigured: boolean;
@@ -275,15 +276,20 @@ export const GuideView: React.FC<GuideViewProps> = ({
                 <ExternalLink className="h-3.5 w-3.5 text-cyan-400" />
                 <span>Download Ollama Installer</span>
               </a>
-              <button
-                type="button"
-                onClick={() => void handleCheckOllama()}
-                disabled={checkingOllama}
-                className="inline-flex items-center gap-1.5 border border-emerald-500/50 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+              <SettingTip
+                title="Probe Local Ollama Server"
+                tip="Pings http://127.0.0.1:11434 on your machine to see if Ollama is running and lists any models already installed locally."
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${checkingOllama ? 'animate-spin' : ''}`} />
-                <span>{checkingOllama ? 'Checking...' : 'Check Local Ollama Status'}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCheckOllama()}
+                  disabled={checkingOllama}
+                  className="inline-flex items-center gap-1.5 border border-emerald-500/50 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingOllama ? 'animate-spin' : ''}`} />
+                  <span>{checkingOllama ? 'Checking...' : 'Check Local Ollama Status'}</span>
+                </button>
+              </SettingTip>
             </div>
 
             {ollamaStatus && (
@@ -308,32 +314,43 @@ export const GuideView: React.FC<GuideViewProps> = ({
               STEP 2 · MANUALLY DOWNLOAD A QWEN MODEL (ONLY ON CLICK)
             </p>
             <div className="mt-2.5 space-y-2">
-              <select
-                value={selectedQwenTag}
-                onChange={(e) => setSelectedQwenTag(e.target.value)}
-                disabled={pulling}
-                className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+              <SettingTip
+                block
+                title="Quantized Local Qwen Model Size"
+                tip="Choose a model size that fits your GPU VRAM: 3B (~2 GB) is fastest, 7B (~4.7 GB) balances speed and quality on 6–8 GB GPUs, and 14B (~9 GB) gives stronger astrophysics reasoning."
               >
-                {LOCAL_QWEN_PRESETS.map((p) => (
-                  <option key={p.tag} value={p.tag}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
+                <select
+                  value={selectedQwenTag}
+                  onChange={(e) => setSelectedQwenTag(e.target.value)}
+                  disabled={pulling}
+                  className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+                >
+                  {LOCAL_QWEN_PRESETS.map((p) => (
+                    <option key={p.tag} value={p.tag}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </SettingTip>
               <p className="text-[11px] text-slate-400">
                 {LOCAL_QWEN_PRESETS.find((p) => p.tag === selectedQwenTag)?.note}
               </p>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void handleManualPullQwen()}
-                  disabled={pulling}
-                  className="inline-flex items-center gap-1.5 bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                <SettingTip
+                  title="Manual Local Download Only"
+                  tip="Instructs your local Ollama daemon to download the selected Qwen weights to your own computer. Never runs automatically."
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{pulling ? 'Downloading via Local Ollama...' : 'Download & Install Selected Qwen'}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleManualPullQwen()}
+                    disabled={pulling}
+                    className="inline-flex items-center gap-1.5 bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{pulling ? 'Downloading via Local Ollama...' : 'Download & Install Selected Qwen'}</span>
+                  </button>
+                </SettingTip>
               </div>
 
               {pullStatus && (

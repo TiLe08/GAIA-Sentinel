@@ -14,6 +14,7 @@ import {
 import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
 import { describeSpectralType, formatDistanceCompact } from '../shared/astro.ts';
 import type { CandidateSummary, ExternalCatalogHit, TriageStatus } from '../shared/types.ts';
+import { FieldLabel, SettingTip } from './InfoTooltip.tsx';
 
 interface DiscoveriesViewProps {
   lastInspectedId?: number | null;
@@ -465,16 +466,21 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
               {f.label}
             </button>
           ))}
-          <button
-            onClick={() => setMultiHitOnly((v) => !v)}
-            className={`px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              multiHitOnly
-                ? 'bg-amber-500 text-slate-950 font-semibold'
-                : 'border border-[#1C2633] bg-[#070B10] text-amber-300 hover:border-amber-500/60'
-            }`}
+          <SettingTip
+            title="Multi-Channel Detections"
+            tip="Shows only targets flagged by 2 or more independent detection channels simultaneously (for example, a star with both a planetary transit signal and a wide co-moving companion)."
           >
-            Multi-Hit Only (2+ Flags)
-          </button>
+            <button
+              onClick={() => setMultiHitOnly((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                multiHitOnly
+                  ? 'bg-amber-500 text-slate-950 font-semibold'
+                  : 'border border-[#1C2633] bg-[#070B10] text-amber-300 hover:border-amber-500/60'
+              }`}
+            >
+              Multi-Hit Only (2+ Flags)
+            </button>
+          </SettingTip>
         </div>
 
         {/* Search, Release, Novelty, Multiplicity, Triage & Sort Controls */}
@@ -490,89 +496,131 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
             />
           </div>
 
-          <select
-            value={releaseFilter}
-            onChange={(e) => setReleaseFilter(e.target.value)}
-            className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+          <SettingTip
+            block
+            title="Filter by Gaia Data Release"
+            tip="Restrict the table to targets scanned from Gaia DR4 (5.5-year baseline) or Gaia DR3 (legacy 34-month baseline)."
           >
-            <option value="all">All Releases</option>
-            <option value="gaiadr4">Gaia DR4 Only</option>
-            <option value="gaiadr3">Gaia DR3 Only</option>
-          </select>
+            <select
+              value={releaseFilter}
+              onChange={(e) => setReleaseFilter(e.target.value)}
+              className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="all">All Releases</option>
+              <option value="gaiadr4">Gaia DR4 Only</option>
+              <option value="gaiadr3">Gaia DR3 Only</option>
+            </select>
+          </SettingTip>
 
-          <select
-            value={noveltyStatus}
-            onChange={(e) => setNoveltyStatus(e.target.value)}
-            className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+          <SettingTip
+            block
+            title="Filter by Catalogue Novelty"
+            tip="Filter between brand-new uncataloged anomalies vs. already-known exoplanets, Gaia DR4 dormant black holes, TESS/Kepler candidates, or vetted binaries."
           >
-            <option value="all">All Novelty States</option>
-            <option value="novel">Novel Uncataloged</option>
-            <option value="known_planet">Known Confirmed Planets</option>
-            <option value="known_compact">Known BH / Compact (DR4/SIMBAD)</option>
-            <option value="known_candidate">Known Candidates (DR4/TOI/KOI)</option>
-            <option value="known_binary">Vetted Binaries</option>
-          </select>
+            <select
+              value={noveltyStatus}
+              onChange={(e) => setNoveltyStatus(e.target.value)}
+              className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="all">All Novelty States</option>
+              <option value="novel">Novel Uncataloged</option>
+              <option value="known_planet">Known Confirmed Planets</option>
+              <option value="known_compact">Known BH / Compact (DR4/SIMBAD)</option>
+              <option value="known_candidate">Known Candidates (DR4/TOI/KOI)</option>
+              <option value="known_binary">Vetted Binaries</option>
+            </select>
+          </SettingTip>
 
-          <select
-            value={minMultiplicity}
-            onChange={(e) => setMinMultiplicity(Number(e.target.value))}
-            className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+          <SettingTip
+            block
+            title="Minimum Star Multiplicity (N★)"
+            tip="Filters by total gravitationally bound stars in the system: 2+★ finds binaries, 3+★ finds triple systems, up to 8+★ ultra-rare octuple hierarchies."
           >
-            <option value={1}>Multiplicity: Any (1+★)</option>
-            <option value={2}>Binary+ (2+★)</option>
-            <option value={3}>Triple+ (3+★)</option>
-            <option value={4}>Quadruple+ (4+★)</option>
-            <option value={5}>Quintuple+ (5+★)</option>
-            <option value={8}>Octuple+ (8+★)</option>
-          </select>
+            <select
+              value={minMultiplicity}
+              onChange={(e) => setMinMultiplicity(Number(e.target.value))}
+              className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value={1}>Multiplicity: Any (1+★)</option>
+              <option value={2}>Binary+ (2+★)</option>
+              <option value={3}>Triple+ (3+★)</option>
+              <option value={4}>Quadruple+ (4+★)</option>
+              <option value={5}>Quintuple+ (5+★)</option>
+              <option value={8}>Octuple+ (8+★)</option>
+            </select>
+          </SettingTip>
 
-          <select
-            value={triageStatus}
-            onChange={(e) => setTriageStatus(e.target.value)}
-            className="border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+          <SettingTip
+            block
+            title="Analyst Triage Status"
+            tip="Filter by your personal review state: Unreviewed (new targets), Watchlist (saved favorites), or Dismissed (false alarms you chose to hide)."
           >
-            <option value="all">All Triage States</option>
-            <option value="unreviewed">Unreviewed</option>
-            <option value="watchlist">Watchlist</option>
-            <option value="dismissed">Dismissed</option>
-          </select>
+            <select
+              value={triageStatus}
+              onChange={(e) => setTriageStatus(e.target.value)}
+              className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="all">All Triage States</option>
+              <option value="unreviewed">Unreviewed</option>
+              <option value="watchlist">Watchlist</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+          </SettingTip>
 
           <div className="flex items-stretch md:col-span-2">
-            <select
-              value={sortBy}
-              onChange={(e) => handleSortFieldChange(e.target.value)}
-              className="min-w-0 flex-1 border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+            <SettingTip
+              block
+              className="min-w-0 flex-1"
+              title="Sort Column"
+              tip="Choose how discoveries are ordered—by astrophysical Certainty (%), Combined DSP+ML Score, Distance in light-years, BLS signal-to-noise ratio (SNR), or Orbital Period."
             >
-              <option value="confidence">Sort: Certainty (%)</option>
-              <option value="score">Sort: Combined Score</option>
-              <option value="distance">Sort: Distance (ly)</option>
-              <option value="multiplicity">Sort: Multiplicity (N★)</option>
-              <option value="period">Sort: Orbital Period (d)</option>
-              <option value="snr">Sort: BLS SNR</option>
-              <option value="radius_mass">Sort: Radius / Mass</option>
-              <option value="class">Sort: Category (A–Z)</option>
-              <option value="planets_first">Sort: Possible Planets</option>
-              <option value="catalog">Sort: Catalogue Match</option>
-              <option value="newest">Sort: Most Recent</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
-              title={sortDir === 'asc' ? 'Ascending order (click to flip)' : 'Descending order (click to flip)'}
-              className="inline-flex items-center gap-1 border border-l-0 border-[#1C2633] bg-[#111822] px-2.5 py-2 font-mono text-[11px] font-medium text-emerald-400 transition-colors hover:bg-[#172130] whitespace-nowrap shrink-0"
+              <select
+                value={sortBy}
+                onChange={(e) => handleSortFieldChange(e.target.value)}
+                className="w-full border border-[#1C2633] bg-[#05070A] px-2.5 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="confidence">Sort: Certainty (%)</option>
+                <option value="score">Sort: Combined Score</option>
+                <option value="distance">Sort: Distance (ly)</option>
+                <option value="multiplicity">Sort: Multiplicity (N★)</option>
+                <option value="period">Sort: Orbital Period (d)</option>
+                <option value="snr">Sort: BLS SNR</option>
+                <option value="radius_mass">Sort: Radius / Mass</option>
+                <option value="class">Sort: Category (A–Z)</option>
+                <option value="planets_first">Sort: Possible Planets</option>
+                <option value="catalog">Sort: Catalogue Match</option>
+                <option value="newest">Sort: Most Recent</option>
+              </select>
+            </SettingTip>
+            <SettingTip
+              title="Sort Direction"
+              tip={sortDir === 'asc' ? 'Currently Ascending (lowest to highest). Click to flip to Descending.' : 'Currently Descending (highest to lowest). Click to flip to Ascending.'}
             >
-              {sortDir === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
-              <span>{sortDir === 'asc' ? 'Asc' : 'Desc'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                className="inline-flex h-full items-center gap-1 border border-l-0 border-[#1C2633] bg-[#111822] px-2.5 py-2 font-mono text-[11px] font-medium text-emerald-400 transition-colors hover:bg-[#172130] whitespace-nowrap shrink-0"
+              >
+                {sortDir === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
+                <span>{sortDir === 'asc' ? 'Asc' : 'Desc'}</span>
+              </button>
+            </SettingTip>
           </div>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-400">
           <div className="flex flex-wrap items-center gap-6">
             <div className="flex items-center gap-2.5">
-              <label className="font-mono text-[11px] tabular-nums">
-                Min Certainty: <strong className="text-emerald-300">{minConfidence}%</strong>
-              </label>
+              <FieldLabel
+                compact
+                label={
+                  <span>
+                    Min Certainty: <strong className="text-emerald-300">{minConfidence}%</strong>
+                  </span>
+                }
+                title="Minimum Astrophysical Certainty (%)"
+                tip="Hides low-confidence detections below this threshold. Certainty combines orbital/transit signal-to-noise, binary false-positive vetting, and external catalogue verification."
+              />
               <input
                 type="range"
                 min={0}
@@ -584,9 +632,16 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
               />
             </div>
             <div className="flex items-center gap-2.5">
-              <label className="font-mono text-[11px] tabular-nums">
-                Min Score: <strong className="text-slate-200">{minScore}</strong>
-              </label>
+              <FieldLabel
+                compact
+                label={
+                  <span>
+                    Min Score: <strong className="text-slate-200">{minScore}</strong>
+                  </span>
+                }
+                title="Minimum Combined Anomaly Score (0–100)"
+                tip="Filters by the blended DSP + Neural Ensemble anomaly score (0 = completely quiet star, 100 = extreme high-priority anomaly)."
+              />
               <input
                 type="range"
                 min={0}

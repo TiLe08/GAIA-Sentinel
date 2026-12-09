@@ -19,6 +19,7 @@ import type {
   StolasThreadDetail,
   StolasThreadSummary,
 } from '../shared/types.ts';
+import { SettingTip } from './InfoTooltip.tsx';
 
 interface StolasViewProps {
   initialCandidateId?: number | null;
@@ -390,28 +391,38 @@ export const StolasView: React.FC<StolasViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex border border-[#1C2633] bg-[#05070A] p-0.5">
-              <button
-                onClick={() => setEngine('gemini')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  engine === 'gemini'
-                    ? 'bg-emerald-600 font-semibold text-slate-950'
-                    : 'text-slate-400 hover:text-slate-100'
-                }`}
+              <SettingTip
+                title="Gemini Cloud Engine"
+                tip="Uses Gemini via your server-side API key for deep astrophysical vetting, binary false-positive analysis, and follow-up observing plans."
               >
-                <Sparkles className="h-3 w-3" />
-                <span>Gemini (Recommended)</span>
-              </button>
-              <button
-                onClick={() => setEngine('local_ollama')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  engine === 'local_ollama'
-                    ? 'bg-amber-500 font-semibold text-slate-950'
-                    : 'text-slate-400 hover:text-slate-100'
-                }`}
+                <button
+                  onClick={() => setEngine('gemini')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    engine === 'gemini'
+                      ? 'bg-emerald-600 font-semibold text-slate-950'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>Gemini (Recommended)</span>
+                </button>
+              </SettingTip>
+              <SettingTip
+                title="Local Ollama Offline Engine"
+                tip="Routes STOLAS conversations to a local LLM (like Qwen 2.5) running on your own PC via Ollama at 127.0.0.1:11434 with zero API key needed."
               >
-                <Cpu className="h-3 w-3" />
-                <span>Local Ollama</span>
-              </button>
+                <button
+                  onClick={() => setEngine('local_ollama')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    engine === 'local_ollama'
+                      ? 'bg-amber-500 font-semibold text-slate-950'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <Cpu className="h-3 w-3" />
+                  <span>Local Ollama</span>
+                </button>
+              </SettingTip>
             </div>
           </div>
         </div>
@@ -433,34 +444,49 @@ export const StolasView: React.FC<StolasViewProps> = ({
                   : 'Not detected locally'}
               </span>
               {localStatus?.reachable && localStatus.models.length > 0 ? (
-                <select
-                  value={localModel}
-                  onChange={(e) => setLocalModel(e.target.value)}
-                  className="border border-[#1C2633] bg-[#05070A] px-2 py-1 font-mono text-[11px] text-slate-200"
+                <SettingTip
+                  title="Local Ollama Model Tag"
+                  tip="Select which model installed in your local Ollama server will answer STOLAS astrophysics questions."
                 >
-                  {localStatus.models.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
+                  <select
+                    value={localModel}
+                    onChange={(e) => setLocalModel(e.target.value)}
+                    className="border border-[#1C2633] bg-[#05070A] px-2 py-1 font-mono text-[11px] text-slate-200"
+                  >
+                    {localStatus.models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </SettingTip>
               ) : (
-                <input
-                  type="text"
-                  value={localModel}
-                  onChange={(e) => setLocalModel(e.target.value)}
-                  placeholder="qwen2.5:7b"
-                  className="w-36 border border-[#1C2633] bg-[#05070A] px-2 py-1 font-mono text-[11px] text-slate-200"
-                />
+                <SettingTip
+                  title="Ollama Model Tag"
+                  tip="Enter the tag of a locally pulled Ollama model (for example qwen2.5:7b) once Ollama is running on your computer."
+                >
+                  <input
+                    type="text"
+                    value={localModel}
+                    onChange={(e) => setLocalModel(e.target.value)}
+                    placeholder="qwen2.5:7b"
+                    className="w-36 border border-[#1C2633] bg-[#05070A] px-2 py-1 font-mono text-[11px] text-slate-200"
+                  />
+                </SettingTip>
               )}
-              <button
-                onClick={() => void probeLocal()}
-                disabled={probingLocal}
-                className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500"
+              <SettingTip
+                title="Re-Scan Local Ollama Daemon"
+                tip="Checks whether Ollama is running on localhost:11434 and refreshes the list of installed local models."
               >
-                <RefreshCw className={`h-3 w-3 ${probingLocal ? 'animate-spin' : ''}`} />
-                <span>Probe</span>
-              </button>
+                <button
+                  onClick={() => void probeLocal()}
+                  disabled={probingLocal}
+                  className="inline-flex items-center gap-1 border border-[#1C2633] bg-[#111822] px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500"
+                >
+                  <RefreshCw className={`h-3 w-3 ${probingLocal ? 'animate-spin' : ''}`} />
+                  <span>Probe</span>
+                </button>
+              </SettingTip>
             </div>
             <p className="text-[11px] text-slate-500">
               Note: 7B-14B local Qwen models work when running locally via Ollama, but Gemini is recommended for rigorous astrophysics vetting.
