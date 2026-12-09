@@ -962,7 +962,8 @@ function renderPublicationTopDownSchematic(
   const isDust =
     detail.primaryClass === 'dust_dipper' ||
     detail.detectedCategories.includes('dust_dipper') ||
-    detail.dsp.spectralAnalysis.infraredExcessIndex > 0.28;
+    (detail.dsp.detectedBodies ?? []).some((b) => b.bodyType === 'dust_clump') ||
+    (!isBrownDwarf && !isCompact && detail.dsp.spectralAnalysis.infraredExcessIndex > 0.45);
 
   const ecc = Math.min(0.82, Math.max(0, detail.star.nssOrbit?.eccentricity ?? 0));
   const argPeri = ((seed % 180) - 90) * (Math.PI / 180) * 0.45; // keep periapsis nicely oriented
@@ -2082,6 +2083,58 @@ export async function exportCandidatePdf(
     ],
     y
   );
+
+  // Multi-Body Architecture Table (when >= 2 orbiting bodies detected across mechanisms, or TTV perturber flagged)
+  const pdfBodies = detail.dsp.detectedBodies ?? [];
+  if (pdfBodies.length >= 2 || detail.dsp.ttvAnalysis?.perturberFlagged) {
+    y = ensureSpace(14 + Math.min(pdfBodies.length, 6) * 4.4, y);
+    y = drawWrappedText(
+      `Detected Multi-Body System Architecture (${pdfBodies.length} bodies across all mechanisms):`,
+      margin,
+      y,
+      contentW,
+      4.2,
+      { family: 'helvetica', style: 'bold', size: 8.2, color: [15, 23, 42] }
+    );
+    const bodyRowSpec: FontSpec = { family: 'courier', style: 'normal', size: 7.3, color: [30, 41, 59] };
+    for (const b of pdfBodies.slice(0, 8)) {
+      y = ensureSpace(4.6, y);
+      const bLbl = b.designation === 'dust' ? 'Dust' : `Pl.${b.designation}`;
+      const bPer = b.periodDays !== null ? `${b.periodDays.toFixed(2)}d` : 'N/A';
+      const bAu = b.semiMajorAxisAu !== null ? `${b.semiMajorAxisAu.toFixed(3)}AU` : 'N/A';
+      const bSize =
+        b.radiusEarth !== null
+          ? `Rp=${b.radiusEarth.toFixed(1)}Re`
+          : b.massJupiter !== null
+            ? `M=${b.massJupiter.toFixed(1)}Mj`
+            : b.massSolar !== null
+              ? `M=${b.massSolar.toFixed(2)}Ms`
+              : 'Est.';
+      const bStatus = b.matchedCatalogName ? `Known:${b.matchedCatalogName}` : 'Novel';
+      applyFont(bodyRowSpec);
+      doc.text(
+        fitPdfText(
+          `  ${bLbl.padEnd(5)} | ${b.mechanism.replace(/_/g, ' ').slice(0, 20).padEnd(20)} | P=${bPer.padEnd(9)} | a=${bAu.padEnd(9)} | ${bSize.padEnd(11)} | ${b.snrOrSignificance} ${b.significanceUnit} | ${bStatus}`,
+          contentW
+        ),
+        margin,
+        y
+      );
+      y += 4.1;
+    }
+    if (detail.dsp.ttvAnalysis?.analyzed && detail.dsp.ttvAnalysis.ttvRmsMinutes !== null) {
+      y = ensureSpace(5.0, y);
+      y = drawWrappedText(
+        `TTV O-C Diagnostics: ${detail.dsp.ttvAnalysis.note}`,
+        margin,
+        y,
+        contentW,
+        3.8,
+        { family: 'helvetica', style: 'italic', size: 7.5, color: [71, 85, 105] }
+      );
+    }
+    y += 2.2;
+  }
 
   // Predicted Upcoming Transit / Periastron Windows (Directly usable by observers!)
   if (ctxInfo.upcoming.length > 0) {

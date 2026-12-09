@@ -51,7 +51,12 @@ import {
   stopMlTrainingJob,
 } from './src/server/mlEngine.ts';
 import { scanOrchestrator } from './src/server/scanManager.ts';
-import { crossMatchNasaExoplanetArchive, deriveNoveltyStatus } from './src/server/nasaClient.ts';
+import {
+  annotateBodiesWithCatalogMatches,
+  crossMatchNasaExoplanetArchive,
+  deriveNoveltyStatus,
+  mergeGaiaCatalogHits,
+} from './src/server/nasaClient.ts';
 import { runObservatoryCrossCheck } from './src/server/observatoryCrossCheck.ts';
 import { enrichCandidateFromAllSources } from './src/server/deepEnrich.ts';
 import { buildCalibrationReport } from './src/server/calibrationReport.ts';
@@ -318,6 +323,7 @@ async function startServer() {
     const minConfParam = req.query.minConfidence ? Number(req.query.minConfidence) : undefined;
     const minMultParam = req.query.minMultiplicity ? Number(req.query.minMultiplicity) : undefined;
     const multiHitOnly = req.query.multiHitOnly === 'true' || req.query.multiHitOnly === '1';
+    const multiPlanetOnly = req.query.multiPlanetOnly === 'true' || req.query.multiPlanetOnly === '1';
     const candidates = listCandidates({
       primaryClass: req.query.primaryClass ? String(req.query.primaryClass) : undefined,
       release: req.query.release ? String(req.query.release) : undefined,
@@ -327,10 +333,11 @@ async function startServer() {
       minConfidence: minConfParam,
       minMultiplicity: minMultParam,
       multiHitOnly,
+      multiPlanetOnly,
       search: req.query.search ? String(req.query.search) : undefined,
       sortBy: req.query.sortBy ? String(req.query.sortBy) : 'confidence',
       sortDir: req.query.sortDir === 'asc' ? 'asc' : req.query.sortDir === 'desc' ? 'desc' : undefined,
-      limit: req.query.limit ? Number(req.query.limit) : 250,
+      limit: req.query.limit ? Number(req.query.limit) : 1000,
     });
     res.json({ candidates });
   });
@@ -345,9 +352,10 @@ async function startServer() {
       minConfidence: req.query.minConfidence ? Number(req.query.minConfidence) : undefined,
       minMultiplicity: req.query.minMultiplicity ? Number(req.query.minMultiplicity) : undefined,
       multiHitOnly: req.query.multiHitOnly === 'true' || req.query.multiHitOnly === '1',
+      multiPlanetOnly: req.query.multiPlanetOnly === 'true' || req.query.multiPlanetOnly === '1',
       sortBy: req.query.sortBy ? String(req.query.sortBy) : 'confidence',
       sortDir: req.query.sortDir === 'asc' ? 'asc' : req.query.sortDir === 'desc' ? 'desc' : undefined,
-      limit: 1000,
+      limit: 5000,
     });
 
     // Hydrate every row with full Gaia astrometry, uncertainties, ephemeris, and follow-up observables
@@ -619,13 +627,19 @@ async function startServer() {
     // Automatically upgrade legacy discoveries that predate Gaia DR4 BH/Compact + SIMBAD designation lookup
     if (!detail.nasaMatch.gaiaDr4Checked || !Array.isArray(detail.nasaMatch.designations)) {
       try {
-        const refreshedMatch = await crossMatchNasaExoplanetArchive(
+        const rawRefreshed = await crossMatchNasaExoplanetArchive(
           detail.sourceId,
           detail.star.ra,
           detail.star.dec,
           { persistCache: true, forceRefresh: true }
         );
-        const updatedNovelty = deriveNoveltyStatus(detail.primaryClass, refreshedMatch);
+        const refreshedMatch = mergeGaiaCatalogHits(rawRefreshed, detail.star);
+        const updatedNovelty = deriveNoveltyStatus(detail.primaryClass, refreshedMatch, detail.star);
+        detail.dsp.detectedBodies = annotateBodiesWithCatalogMatches(
+          detail.dsp.detectedBodies,
+          refreshedMatch,
+          detail.star
+        );
         upsertCandidate({
           star: detail.star,
           jobId: detail.jobId,
@@ -654,13 +668,19 @@ async function startServer() {
       return;
     }
     try {
-      const refreshedMatch = await crossMatchNasaExoplanetArchive(
+      const rawRefreshed = await crossMatchNasaExoplanetArchive(
         detail.sourceId,
         detail.star.ra,
         detail.star.dec,
         { persistCache: true, forceRefresh: true }
       );
-      const updatedNovelty = deriveNoveltyStatus(detail.primaryClass, refreshedMatch);
+      const refreshedMatch = mergeGaiaCatalogHits(rawRefreshed, detail.star);
+      const updatedNovelty = deriveNoveltyStatus(detail.primaryClass, refreshedMatch, detail.star);
+      detail.dsp.detectedBodies = annotateBodiesWithCatalogMatches(
+        detail.dsp.detectedBodies,
+        refreshedMatch,
+        detail.star
+      );
       upsertCandidate({
         star: detail.star,
         jobId: detail.jobId,
@@ -822,14 +842,17 @@ async function startServer() {
         multipleSystems: true,
       },
     });
+    const mergedMatch = mergeGaiaCatalogHits(detail.nasaMatch, detail.star);
+    dsp.detectedBodies = annotateBodiesWithCatalogMatches(dsp.detectedBodies, mergedMatch, detail.star);
     const mlScore = predictWithActiveModel(dsp.featureVector);
+    const updatedNovelty = deriveNoveltyStatus(dsp.primaryClass, mergedMatch, detail.star);
     upsertCandidate({
       star: detail.star,
       jobId: detail.jobId,
       dsp,
-      nasaMatch: detail.nasaMatch,
+      nasaMatch: mergedMatch,
       mlScore,
-      noveltyStatus: detail.noveltyStatus,
+      noveltyStatus: updatedNovelty,
     });
     const refreshed = getCandidateDetail(id);
     res.json({ candidate: refreshed });

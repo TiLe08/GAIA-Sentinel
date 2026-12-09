@@ -20,10 +20,21 @@ import {
   ChevronUp,
   Compass,
 } from 'lucide-react';
-import type { CandidateDetail } from '../shared/types.ts';
+import type { CandidateDetail, DetectedPlanetaryBody } from '../shared/types.ts';
 import { deriveSpectralType, describeSpectralType } from '../shared/astro.ts';
 import { fmt, formatClassLabel } from '../lib/api.ts';
 import { SettingTip } from './InfoTooltip.tsx';
+
+const MULTI_BODY_PALETTE = [
+  { hex: 0x10b981, css: '#10b981' }, // b: emerald
+  { hex: 0x06b6d4, css: '#06b6d4' }, // c: cyan
+  { hex: 0xf59e0b, css: '#f59e0b' }, // d: amber
+  { hex: 0xa78bfa, css: '#a78bfa' }, // e: violet
+  { hex: 0xf43f5e, css: '#f43f5e' }, // f: rose
+  { hex: 0x38bdf8, css: '#38bdf8' }, // g: sky
+  { hex: 0x84cc16, css: '#84cc16' }, // h: lime
+  { hex: 0xfb923c, css: '#fb923c' }, // i: orange
+];
 
 export interface SystemPreview3DHandle {
   capturePngDataUrl: (width?: number, height?: number) => string | null;
@@ -855,12 +866,34 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
     const [expanded, setExpanded] = useState(false);
     const [dockOpen, setDockOpen] = useState(true);
     const [contextLost, setContextLost] = useState(false);
+    const [selectedBodyIdx, setSelectedBodyIdx] = useState(0);
+
+    const orbitingDetectedBodies = useMemo<DetectedPlanetaryBody[]>(() => {
+      const raw = (detail.dsp.detectedBodies ?? []).filter((b) => b.bodyType !== 'dust_clump');
+      return [...raw]
+        .sort((a, b) => {
+          const ka = a.semiMajorAxisAu ?? (a.periodDays ? a.periodDays / 365.25 : 9999);
+          const kb = b.semiMajorAxisAu ?? (b.periodDays ? b.periodDays / 365.25 : 9999);
+          return ka - kb;
+        })
+        .slice(0, 8);
+    }, [detail.dsp.detectedBodies]);
 
     const playingRef = useRef(playing);
     const speedRef = useRef(speed);
     const showGridRef = useRef(showGrid);
     const showVectorsRef = useRef(showVectors);
     const showHzRef = useRef(showHz);
+    const selectedBodyIdxRef = useRef(selectedBodyIdx);
+
+    useEffect(() => {
+      setSelectedBodyIdx(0);
+      selectedBodyIdxRef.current = 0;
+    }, [detail.sourceId]);
+
+    useEffect(() => {
+      selectedBodyIdxRef.current = selectedBodyIdx;
+    }, [selectedBodyIdx]);
 
     useEffect(() => {
       playingRef.current = playing;
@@ -1155,6 +1188,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       scene.add(primaryStarGroup);
 
       // --- Classification Flags ---
+      const hasMultiDetectedBodies = orbitingDetectedBodies.length >= 2;
       const isCompact =
         detail.primaryClass === 'compact_binary' ||
         detail.dsp.binaryVetting.compactObjectCandidate ||
@@ -1169,15 +1203,23 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           detail.primaryClass === 'rv_astrometric_planet' ||
           detail.detectedCategories.includes('transit_planet') ||
           detail.detectedCategories.includes('rv_astrometric_planet') ||
-          detail.nasaMatch.matched);
+          detail.nasaMatch.matched ||
+          orbitingDetectedBodies.some((b) => b.bodyType === 'planet'));
       const isTransit =
         detail.primaryClass === 'transit_planet' ||
         detail.primaryClass === 'eclipsing_binary' ||
-        detail.detectedCategories.includes('transit_planet');
+        detail.detectedCategories.includes('transit_planet') ||
+        orbitingDetectedBodies.some(
+          (b) =>
+            b.mechanism === 'transit_bls' ||
+            b.mechanism === 'transit_bls_multipass' ||
+            b.mechanism === 'multi_mechanism'
+        );
       const isDust =
         detail.primaryClass === 'dust_dipper' ||
         detail.detectedCategories.includes('dust_dipper') ||
-        detail.dsp.spectralAnalysis.infraredExcessIndex > 0.28;
+        (detail.dsp.detectedBodies ?? []).some((b) => b.bodyType === 'dust_clump') ||
+        (!isBrownDwarf && !isCompact && detail.dsp.spectralAnalysis.infraredExcessIndex > 0.45);
 
       const ecc = Math.min(0.85, Math.max(0, detail.star.nssOrbit?.eccentricity ?? 0));
       const argPeri = (seed % 360) * (Math.PI / 180) * 0.5;
@@ -1192,6 +1234,9 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         phaseOffset: number;
         selfSpin: number;
         isPrimaryCompanion: boolean;
+        bodyIndex?: number;
+        realSemiMajorAu?: number;
+        realRvK?: number | null;
         hostReflexA?: number;
         radiusVectorLine?: THREE.Line;
         dropLine?: THREE.Line;
@@ -1224,203 +1269,465 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         return { radiusVec, drop };
       };
 
-      // 1. Compact Remnant Companion (Two-Body Barycentric Keplerian System)
-      if (isCompact) {
-        const isBh =
-          detail.dsp.binaryVetting.compactObjectClass === 'black_hole_candidate' ||
-          (detail.dsp.physicalEstimates.companionMinMassSolar ?? 0) >= 3.0;
-        const { group: remnant, billboard } = buildCompactRemnant(isBh);
-        if (isRealScale) {
-          remnant.scale.setScalar(0.28);
-          const reticle = buildLocatorReticle(0xd9a05b, 0.85);
-          billboards.push(reticle);
-          remnant.add(reticle);
-        }
-        billboards.push(billboard);
-
-        const m1 = Math.max(0.2, detail.star.massSolar ?? 1.0);
-        const m2 = Math.max(1.4, detail.dsp.physicalEstimates.companionMinMassSolar ?? (isBh ? 8.0 : 1.6));
-        const totalSepVisual = auToVisualRadius(physMeta.aAu ?? 1.2);
-        const hostFrac = isRealScale
-          ? Math.min(0.92, Math.max(0.08, m2 / (m1 + m2)))
-          : Math.min(0.74, Math.max(0.22, m2 / (m1 + m2)));
-        const hostReflexA = totalSepVisual * hostFrac;
-        const remnantA = totalSepVisual * (1 - hostFrac);
-
-        primaryOrbitA = Math.max(hostReflexA, remnantA);
-        primaryOrbitInc = 0.18;
-        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, totalSepVisual * (1 + ecc));
-
-        const remOrbit = buildKeplerOrbitGeometry(
-          remnantA,
-          ecc,
-          argPeri,
-          primaryOrbitInc,
-          0xd9a05b,
-          0.68,
-          true
+      // 1-3. Multi-Body Architecture Mode (2+ detected planetary / substellar / compact bodies)
+      if (hasMultiDetectedBodies) {
+        const mStar = Math.max(0.15, detail.star.massSolar ?? 1.0);
+        const refPeriodDays = Math.max(
+          0.25,
+          orbitingDetectedBodies[0]?.periodDays ?? physMeta.periodDays ?? 4.0
         );
-        const hostOrbit = buildKeplerOrbitGeometry(
-          hostReflexA,
-          ecc,
-          argPeri + Math.PI,
-          primaryOrbitInc,
-          primaryColor.getHex(),
-          0.52,
-          false
-        );
-        scene.add(remnant, remOrbit, hostOrbit);
+        let prevBodyOuterVisualR = hostRadius * 1.45;
+        let assignedReflex = false;
 
-        const { radiusVec, drop } = createDynamicLines(0xd9a05b);
+        orbitingDetectedBodies.forEach((body, idx) => {
+          const paletteEntry = MULTI_BODY_PALETTE[idx % MULTI_BODY_PALETTE.length];
+          const isBodyCompact = body.bodyType === 'compact_remnant';
+          const isBodyBd = body.bodyType === 'brown_dwarf';
+          const isBodyTentative = body.vettingStatus === 'tentative_perturber';
+          const isBodyTransit =
+            body.mechanism === 'transit_bls' ||
+            body.mechanism === 'transit_bls_multipass' ||
+            body.mechanism === 'multi_mechanism';
 
-        orbiters.push({
-          group: remnant,
-          a: remnantA,
-          e: ecc,
-          argPeri,
-          inc: primaryOrbitInc,
-          speedMult: 1.0,
-          phaseOffset: 0.35,
-          selfSpin: 0.4,
-          isPrimaryCompanion: true,
-          hostReflexA,
-          radiusVectorLine: radiusVec,
-          dropLine: drop,
-        });
-      }
+          const bodyEcc = Math.min(
+            0.85,
+            Math.max(0, body.eccentricity ?? (isBodyCompact || isBodyBd ? ecc : idx === 0 ? Math.min(0.2, ecc) : 0.04))
+          );
+          const bodyAu =
+            body.semiMajorAxisAu && body.semiMajorAxisAu > 0
+              ? body.semiMajorAxisAu
+              : body.periodDays && body.periodDays > 0
+                ? Math.cbrt(Math.pow(body.periodDays / 365.25, 2) * mStar)
+                : Math.max(0.03, (physMeta.aAu ?? 0.08) * Math.pow(2.15, idx));
 
-      // 2. Substellar Brown Dwarf Companion (13–80 M_Jup)
-      if (isBrownDwarf) {
-        const bdAu = physMeta.aAu ?? 0.35;
-        const bdOrbitA = auToVisualRadius(bdAu);
-        const bdVisualR = isRealScale
-          ? Math.max(0.018, 0.1 * SOLAR_RADIUS_AU * realUnitsPerAu)
-          : 0.44;
-        const bdInc = 0.12;
+          let orbitA = auToVisualRadius(bodyAu);
+          if (!isRealScale) {
+            const minPeriastron = prevBodyOuterVisualR + 0.92;
+            if (orbitA * (1 - bodyEcc) < minPeriastron) {
+              orbitA = minPeriastron / Math.max(0.25, 1 - bodyEcc);
+            }
+          }
 
-        primaryOrbitA = bdOrbitA;
-        primaryOrbitInc = bdInc;
-        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, bdOrbitA * (1 + ecc));
+          const bodyArgPeri = argPeri + idx * 0.92;
+          const bodyInc = isBodyTransit
+            ? 0.02 + idx * 0.009
+            : isBodyCompact
+              ? 0.16
+              : 0.09 + (idx % 3) * 0.045;
 
-        const bdGroup = buildBrownDwarf(bdVisualR, seed + 53);
-        if (isRealScale && bdVisualR < 0.22) {
-          const reticle = buildLocatorReticle(0xf97316, 0.24);
-          billboards.push(reticle);
-          bdGroup.add(reticle);
-        }
-        const bdOrbitLine = buildKeplerOrbitGeometry(bdOrbitA, ecc, argPeri, bdInc, 0xf97316, 0.68, false);
-        scene.add(bdGroup, bdOrbitLine);
+          const orbitColorHex = isBodyCompact
+            ? 0xd9a05b
+            : isBodyBd
+              ? 0xf97316
+              : paletteEntry.hex;
 
-        const { radiusVec, drop } = createDynamicLines(0xf97316);
-        orbiters.push({
-          group: bdGroup,
-          a: bdOrbitA,
-          e: ecc,
-          argPeri,
-          inc: bdInc,
-          speedMult: 1.0,
-          phaseOffset: 0.3,
-          selfSpin: 0.85,
-          isPrimaryCompanion: true,
-          radiusVectorLine: radiusVec,
-          dropLine: drop,
-        });
-      }
+          const bodyPeriod =
+            body.periodDays && body.periodDays > 0
+              ? body.periodDays
+              : Math.pow(Math.max(0.01, bodyAu), 1.5) * (365.25 / Math.sqrt(mStar));
+          const speedMult =
+            idx === 0
+              ? 1.0
+              : Math.min(3.2, Math.max(0.12, Math.pow(refPeriodDays / Math.max(0.2, bodyPeriod), 0.55)));
 
-      // 3. Exoplanet Candidate (Transiting or RV/Astrometric, < 13 M_Jup)
-      if (isPlanet) {
-        const rpEarth =
-          detail.dsp.physicalEstimates.planetRadiusEarth ??
-          detail.nasaMatch.planetRadiusEarth ??
-          (detail.primaryClass === 'rv_astrometric_planet' ? 10.5 : 5.5);
-        const eqTemp =
-          detail.dsp.physicalEstimates.equilibriumTempK ??
-          detail.nasaMatch.equilibriumTempK ??
-          780;
-        const pVisualR = isRealScale
-          ? Math.max(0.012, rpEarth * EARTH_RADIUS_AU * realUnitsPerAu)
-          : Math.min(0.54, Math.max(0.18, 0.14 + Math.pow(rpEarth, 0.38) * 0.11));
-        const aAu = physMeta.aAu ?? 0.08;
-        const orbitA = auToVisualRadius(aAu);
+          let hostReflexA: number | undefined;
+          let renderOrbitA = orbitA;
+          let bodyGroup: THREE.Object3D;
 
-        if (!isCompact) {
-          primaryOrbitA = orbitA;
-          primaryOrbitInc = isTransit ? 0.02 : 0.14;
-        }
-        occupiedOuterVisualR = Math.max(occupiedOuterVisualR, orbitA * (1 + ecc));
+          if (isBodyCompact) {
+            const m2Solar = Math.max(1.4, body.massSolar ?? (body.massJupiter ?? 2000) / 1047.57);
+            const isBh = m2Solar >= 3.0;
+            const { group: remnant, billboard } = buildCompactRemnant(isBh);
+            if (isRealScale) {
+              remnant.scale.setScalar(0.28);
+              const reticle = buildLocatorReticle(0xd9a05b, 0.85);
+              billboards.push(reticle);
+              remnant.add(reticle);
+            }
+            billboards.push(billboard);
+            bodyGroup = remnant;
 
-        const planetGroup = new THREE.Group();
-        const pMat = createExoplanetMaterial(rpEarth, eqTemp, primaryColor, seed + 77);
-        planetMaterials.push(pMat);
-        planetGroup.add(new THREE.Mesh(new THREE.SphereGeometry(pVisualR, 36, 28), pMat));
+            if (!assignedReflex) {
+              assignedReflex = true;
+              const hostFrac = isRealScale
+                ? Math.min(0.88, Math.max(0.08, m2Solar / (mStar + m2Solar)))
+                : Math.min(0.65, Math.max(0.18, m2Solar / (mStar + m2Solar)));
+              hostReflexA = orbitA * hostFrac;
+              renderOrbitA = orbitA * (1 - hostFrac);
+              const hostOrbit = buildKeplerOrbitGeometry(
+                hostReflexA,
+                bodyEcc,
+                bodyArgPeri + Math.PI,
+                bodyInc,
+                primaryColor.getHex(),
+                0.48,
+                false
+              );
+              scene.add(hostOrbit);
+            }
+          } else if (isBodyBd) {
+            const bdVisualR = isRealScale
+              ? Math.max(0.018, 0.1 * SOLAR_RADIUS_AU * realUnitsPerAu)
+              : 0.42;
+            const bdGroup = buildBrownDwarf(bdVisualR, seed + 53 + idx * 31);
+            if (isRealScale && bdVisualR < 0.22) {
+              const reticle = buildLocatorReticle(0xf97316, 0.24);
+              billboards.push(reticle);
+              bdGroup.add(reticle);
+            }
+            bodyGroup = bdGroup;
+          } else {
+            const bodyMassEarth = body.massMaxEarth ?? body.massMinEarth;
+            const rpEarth =
+              body.radiusEarth ??
+              (body.massJupiter && body.massJupiter >= 0.3
+                ? Math.min(14.5, 9.5 + Math.log10(1 + body.massJupiter) * 3.0)
+                : bodyMassEarth && bodyMassEarth > 10
+                  ? Math.min(11.0, Math.pow(bodyMassEarth, 0.32) * 1.45)
+                  : isBodyTentative
+                    ? 3.8
+                    : 4.5);
+            const eqTemp =
+              body.equilibriumTempK ??
+              Math.round(
+                (detail.star.teffK ?? 5778) *
+                  Math.sqrt(Math.max(0.002, estHostRadiusSolar * SOLAR_RADIUS_AU / (2 * Math.max(0.01, bodyAu))))
+              );
+            const pVisualR = isRealScale
+              ? Math.max(0.012, rpEarth * EARTH_RADIUS_AU * realUnitsPerAu)
+              : Math.min(0.48, Math.max(0.16, 0.13 + Math.pow(rpEarth, 0.36) * 0.1));
 
-        if (isRealScale && pVisualR < 0.22) {
-          const reticle = buildLocatorReticle(0x10b981, 0.24);
-          billboards.push(reticle);
-          planetGroup.add(reticle);
-        }
+            const planetGroup = new THREE.Group();
+            if (isBodyTentative) {
+              // Translucent dynamical perturber marker with orbital reticle
+              const ghostMesh = new THREE.Mesh(
+                new THREE.SphereGeometry(pVisualR * 0.92, 24, 18),
+                new THREE.MeshBasicMaterial({
+                  color: orbitColorHex,
+                  transparent: true,
+                  opacity: 0.34,
+                  wireframe: true,
+                })
+              );
+              const coreMesh = new THREE.Mesh(
+                new THREE.SphereGeometry(pVisualR * 0.48, 20, 16),
+                new THREE.MeshBasicMaterial({
+                  color: orbitColorHex,
+                  transparent: true,
+                  opacity: 0.72,
+                })
+              );
+              planetGroup.add(ghostMesh, coreMesh);
+              const reticle = buildLocatorReticle(orbitColorHex, Math.max(0.26, pVisualR * 1.45));
+              billboards.push(reticle);
+              planetGroup.add(reticle);
+            } else {
+              const pMat = createExoplanetMaterial(rpEarth, eqTemp, primaryColor, seed + 77 + idx * 41);
+              planetMaterials.push(pMat);
+              planetGroup.add(new THREE.Mesh(new THREE.SphereGeometry(pVisualR, 32, 24), pMat));
 
-        // Subtle optical-depth rings only for cool giant planets
-        if (rpEarth > 5.0 && eqTemp < 520) {
-          const ringGeo = new THREE.RingGeometry(pVisualR * 1.48, pVisualR * 2.25, 64);
-          const ringMat = new THREE.ShaderMaterial({
-            uniforms: {
-              uColor: { value: new THREE.Color(0x94a3b8) },
-            },
-            vertexShader: `
-              varying vec2 vUv;
-              void main() {
-                vUv = uv;
-                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+              if (isRealScale && pVisualR < 0.22) {
+                const reticle = buildLocatorReticle(orbitColorHex, 0.24);
+                billboards.push(reticle);
+                planetGroup.add(reticle);
               }
-            `,
-            fragmentShader: `
-              uniform vec3 uColor;
-              varying vec2 vUv;
-              void main() {
-                float r = length(vUv - vec2(0.5)) * 2.0;
-                float bands = 0.55 + 0.45 * sin(r * 42.0);
-                float gap = smoothstep(0.02, 0.05, abs(r - 0.76));
-                float fade = smoothstep(0.42, 0.50, r) * (1.0 - smoothstep(0.92, 1.0, r));
-                gl_FragColor = vec4(uColor, bands * gap * fade * 0.36);
+
+              if (rpEarth > 5.0 && eqTemp < 520) {
+                const ringGeo = new THREE.RingGeometry(pVisualR * 1.48, pVisualR * 2.25, 48);
+                const ringMat = new THREE.ShaderMaterial({
+                  uniforms: {
+                    uColor: { value: new THREE.Color(0x94a3b8) },
+                  },
+                  vertexShader: `
+                    varying vec2 vUv;
+                    void main() {
+                      vUv = uv;
+                      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                    }
+                  `,
+                  fragmentShader: `
+                    uniform vec3 uColor;
+                    varying vec2 vUv;
+                    void main() {
+                      float r = length(vUv - vec2(0.5)) * 2.0;
+                      float bands = 0.55 + 0.45 * sin(r * 42.0);
+                      float gap = smoothstep(0.02, 0.05, abs(r - 0.76));
+                      float fade = smoothstep(0.42, 0.50, r) * (1.0 - smoothstep(0.92, 1.0, r));
+                      gl_FragColor = vec4(uColor, bands * gap * fade * 0.36);
+                    }
+                  `,
+                  transparent: true,
+                  side: THREE.DoubleSide,
+                  depthWrite: false,
+                });
+                const ring = new THREE.Mesh(ringGeo, ringMat);
+                ring.rotation.x = Math.PI * 0.44;
+                ring.rotation.y = 0.22;
+                planetGroup.add(ring);
               }
-            `,
-            transparent: true,
-            side: THREE.DoubleSide,
-            depthWrite: false,
+            }
+            bodyGroup = planetGroup;
+          }
+
+          const orbitLine = buildKeplerOrbitGeometry(
+            renderOrbitA,
+            bodyEcc,
+            bodyArgPeri,
+            bodyInc,
+            orbitColorHex,
+            isBodyTentative ? 0.48 : 0.64,
+            isBodyCompact || isBodyTentative
+          );
+          scene.add(bodyGroup, orbitLine);
+
+          const dynLines = idx < 4 ? createDynamicLines(orbitColorHex) : null;
+
+          // Per-body RV semi-amplitude K (km/s)
+          const bodyMassEarthEst = body.massMaxEarth ?? body.massMinEarth;
+          const m2SolarEst =
+            body.massSolar && body.massSolar > 0
+              ? body.massSolar
+              : body.massJupiter && body.massJupiter > 0
+                ? body.massJupiter / 1047.57
+                : bodyMassEarthEst && bodyMassEarthEst > 0
+                  ? bodyMassEarthEst / 332946
+                  : null;
+          const sinI = Math.cos(bodyInc);
+          const bodyRvK =
+            m2SolarEst !== null && bodyPeriod > 0 && bodyAu > 0
+              ? ((2 * Math.PI * bodyAu * 1.4959787e8 * sinI) /
+                  (bodyPeriod * 86400 * Math.sqrt(Math.max(0.05, 1 - bodyEcc * bodyEcc)))) *
+                (m2SolarEst / (mStar + m2SolarEst))
+              : idx === 0
+                ? physMeta.rvK
+                : null;
+
+          if (idx === 0) {
+            primaryOrbitA = Math.max(renderOrbitA, hostReflexA ?? 0);
+            primaryOrbitInc = bodyInc;
+          }
+
+          orbiters.push({
+            group: bodyGroup,
+            a: renderOrbitA,
+            e: bodyEcc,
+            argPeri: bodyArgPeri,
+            inc: bodyInc,
+            speedMult,
+            phaseOffset: isBodyTransit ? Math.PI * 0.35 + idx * 1.15 : 0.25 + idx * 1.4,
+            selfSpin: isBodyCompact ? 0.4 : 0.72,
+            isPrimaryCompanion: idx === 0,
+            bodyIndex: idx,
+            realSemiMajorAu: bodyAu,
+            realRvK: bodyRvK,
+            hostReflexA,
+            radiusVectorLine: dynLines?.radiusVec,
+            dropLine: dynLines?.drop,
           });
-          const ring = new THREE.Mesh(ringGeo, ringMat);
-          ring.rotation.x = Math.PI * 0.44;
-          ring.rotation.y = 0.22;
-          planetGroup.add(ring);
+
+          const outerExtent = Math.max(renderOrbitA, hostReflexA ?? 0) * (1 + bodyEcc);
+          prevBodyOuterVisualR = Math.max(prevBodyOuterVisualR, outerExtent);
+          occupiedOuterVisualR = Math.max(occupiedOuterVisualR, outerExtent);
+        });
+      } else {
+        // 1. Compact Remnant Companion (Two-Body Barycentric Keplerian System)
+        if (isCompact) {
+          const isBh =
+            detail.dsp.binaryVetting.compactObjectClass === 'black_hole_candidate' ||
+            (detail.dsp.physicalEstimates.companionMinMassSolar ?? 0) >= 3.0;
+          const { group: remnant, billboard } = buildCompactRemnant(isBh);
+          if (isRealScale) {
+            remnant.scale.setScalar(0.28);
+            const reticle = buildLocatorReticle(0xd9a05b, 0.85);
+            billboards.push(reticle);
+            remnant.add(reticle);
+          }
+          billboards.push(billboard);
+
+          const m1 = Math.max(0.2, detail.star.massSolar ?? 1.0);
+          const m2 = Math.max(1.4, detail.dsp.physicalEstimates.companionMinMassSolar ?? (isBh ? 8.0 : 1.6));
+          const totalSepVisual = auToVisualRadius(physMeta.aAu ?? 1.2);
+          const hostFrac = isRealScale
+            ? Math.min(0.92, Math.max(0.08, m2 / (m1 + m2)))
+            : Math.min(0.74, Math.max(0.22, m2 / (m1 + m2)));
+          const hostReflexA = totalSepVisual * hostFrac;
+          const remnantA = totalSepVisual * (1 - hostFrac);
+
+          primaryOrbitA = Math.max(hostReflexA, remnantA);
+          primaryOrbitInc = 0.18;
+          occupiedOuterVisualR = Math.max(occupiedOuterVisualR, totalSepVisual * (1 + ecc));
+
+          const remOrbit = buildKeplerOrbitGeometry(
+            remnantA,
+            ecc,
+            argPeri,
+            primaryOrbitInc,
+            0xd9a05b,
+            0.68,
+            true
+          );
+          const hostOrbit = buildKeplerOrbitGeometry(
+            hostReflexA,
+            ecc,
+            argPeri + Math.PI,
+            primaryOrbitInc,
+            primaryColor.getHex(),
+            0.52,
+            false
+          );
+          scene.add(remnant, remOrbit, hostOrbit);
+
+          const { radiusVec, drop } = createDynamicLines(0xd9a05b);
+
+          orbiters.push({
+            group: remnant,
+            a: remnantA,
+            e: ecc,
+            argPeri,
+            inc: primaryOrbitInc,
+            speedMult: 1.0,
+            phaseOffset: 0.35,
+            selfSpin: 0.4,
+            isPrimaryCompanion: true,
+            hostReflexA,
+            radiusVectorLine: radiusVec,
+            dropLine: drop,
+          });
         }
 
-        const pOrbitLine = buildKeplerOrbitGeometry(
-          orbitA,
-          ecc,
-          argPeri,
-          isTransit ? 0.02 : 0.14,
-          0x10b981,
-          0.62,
-          false
-        );
-        scene.add(planetGroup, pOrbitLine);
+        // 2. Substellar Brown Dwarf Companion (13–80 M_Jup)
+        if (isBrownDwarf) {
+          const bdAu = physMeta.aAu ?? 0.35;
+          const bdOrbitA = auToVisualRadius(bdAu);
+          const bdVisualR = isRealScale
+            ? Math.max(0.018, 0.1 * SOLAR_RADIUS_AU * realUnitsPerAu)
+            : 0.44;
+          const bdInc = 0.12;
 
-        const { radiusVec, drop } = createDynamicLines(0x10b981);
+          primaryOrbitA = bdOrbitA;
+          primaryOrbitInc = bdInc;
+          occupiedOuterVisualR = Math.max(occupiedOuterVisualR, bdOrbitA * (1 + ecc));
 
-        orbiters.push({
-          group: planetGroup,
-          a: orbitA,
-          e: ecc,
-          argPeri,
-          inc: isTransit ? 0.02 : 0.14,
-          speedMult: 1.0,
-          phaseOffset: isTransit ? Math.PI * 0.35 : 0.2,
-          selfSpin: 0.75,
-          isPrimaryCompanion: !isCompact,
-          radiusVectorLine: radiusVec,
-          dropLine: drop,
-        });
+          const bdGroup = buildBrownDwarf(bdVisualR, seed + 53);
+          if (isRealScale && bdVisualR < 0.22) {
+            const reticle = buildLocatorReticle(0xf97316, 0.24);
+            billboards.push(reticle);
+            bdGroup.add(reticle);
+          }
+          const bdOrbitLine = buildKeplerOrbitGeometry(bdOrbitA, ecc, argPeri, bdInc, 0xf97316, 0.68, false);
+          scene.add(bdGroup, bdOrbitLine);
+
+          const { radiusVec, drop } = createDynamicLines(0xf97316);
+          orbiters.push({
+            group: bdGroup,
+            a: bdOrbitA,
+            e: ecc,
+            argPeri,
+            inc: bdInc,
+            speedMult: 1.0,
+            phaseOffset: 0.3,
+            selfSpin: 0.85,
+            isPrimaryCompanion: true,
+            radiusVectorLine: radiusVec,
+            dropLine: drop,
+          });
+        }
+
+        // 3. Exoplanet Candidate (Transiting or RV/Astrometric, < 13 M_Jup)
+        if (isPlanet) {
+          const rpEarth =
+            detail.dsp.physicalEstimates.planetRadiusEarth ??
+            detail.nasaMatch.planetRadiusEarth ??
+            (detail.primaryClass === 'rv_astrometric_planet' ? 10.5 : 5.5);
+          const eqTemp =
+            detail.dsp.physicalEstimates.equilibriumTempK ??
+            detail.nasaMatch.equilibriumTempK ??
+            780;
+          const pVisualR = isRealScale
+            ? Math.max(0.012, rpEarth * EARTH_RADIUS_AU * realUnitsPerAu)
+            : Math.min(0.54, Math.max(0.18, 0.14 + Math.pow(rpEarth, 0.38) * 0.11));
+          const aAu = physMeta.aAu ?? 0.08;
+          const orbitA = auToVisualRadius(aAu);
+
+          if (!isCompact) {
+            primaryOrbitA = orbitA;
+            primaryOrbitInc = isTransit ? 0.02 : 0.14;
+          }
+          occupiedOuterVisualR = Math.max(occupiedOuterVisualR, orbitA * (1 + ecc));
+
+          const planetGroup = new THREE.Group();
+          const pMat = createExoplanetMaterial(rpEarth, eqTemp, primaryColor, seed + 77);
+          planetMaterials.push(pMat);
+          planetGroup.add(new THREE.Mesh(new THREE.SphereGeometry(pVisualR, 36, 28), pMat));
+
+          if (isRealScale && pVisualR < 0.22) {
+            const reticle = buildLocatorReticle(0x10b981, 0.24);
+            billboards.push(reticle);
+            planetGroup.add(reticle);
+          }
+
+          // Subtle optical-depth rings only for cool giant planets
+          if (rpEarth > 5.0 && eqTemp < 520) {
+            const ringGeo = new THREE.RingGeometry(pVisualR * 1.48, pVisualR * 2.25, 64);
+            const ringMat = new THREE.ShaderMaterial({
+              uniforms: {
+                uColor: { value: new THREE.Color(0x94a3b8) },
+              },
+              vertexShader: `
+                varying vec2 vUv;
+                void main() {
+                  vUv = uv;
+                  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                }
+              `,
+              fragmentShader: `
+                uniform vec3 uColor;
+                varying vec2 vUv;
+                void main() {
+                  float r = length(vUv - vec2(0.5)) * 2.0;
+                  float bands = 0.55 + 0.45 * sin(r * 42.0);
+                  float gap = smoothstep(0.02, 0.05, abs(r - 0.76));
+                  float fade = smoothstep(0.42, 0.50, r) * (1.0 - smoothstep(0.92, 1.0, r));
+                  gl_FragColor = vec4(uColor, bands * gap * fade * 0.36);
+                }
+              `,
+              transparent: true,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            });
+            const ring = new THREE.Mesh(ringGeo, ringMat);
+            ring.rotation.x = Math.PI * 0.44;
+            ring.rotation.y = 0.22;
+            planetGroup.add(ring);
+          }
+
+          const pOrbitLine = buildKeplerOrbitGeometry(
+            orbitA,
+            ecc,
+            argPeri,
+            isTransit ? 0.02 : 0.14,
+            0x10b981,
+            0.62,
+            false
+          );
+          scene.add(planetGroup, pOrbitLine);
+
+          const { radiusVec, drop } = createDynamicLines(0x10b981);
+
+          orbiters.push({
+            group: planetGroup,
+            a: orbitA,
+            e: ecc,
+            argPeri,
+            inc: isTransit ? 0.02 : 0.14,
+            speedMult: 1.0,
+            phaseOffset: isTransit ? Math.PI * 0.35 : 0.2,
+            selfSpin: 0.75,
+            isPrimaryCompanion: !isCompact,
+            radiusVectorLine: radiusVec,
+            dropLine: drop,
+          });
+        }
       }
 
       // 4. Circumstellar Dust / Debris Extinction Disk (physically scaled AU annulus + prograde Keplerian shear)
@@ -1431,9 +1738,9 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
       if (isDust) {
         const dustSublimationAu = Math.max(0.025, 0.07 * Math.sqrt(lum));
         const dustAnchorAu =
-          physMeta.aAu && physMeta.aAu > 0
+          detail.primaryClass === 'dust_dipper' && physMeta.aAu && physMeta.aAu >= 0.15
             ? physMeta.aAu
-            : Math.max(dustSublimationAu * 1.45, hzInnerAu * 0.45);
+            : Math.max(dustSublimationAu * 1.8, hzInnerAu * 0.45, 0.28);
         const dustInnerAu = Math.max(dustSublimationAu, dustAnchorAu * 0.72);
         const dustOuterAu = Math.max(dustInnerAu * 2.35, dustAnchorAu * 2.15);
 
@@ -1789,10 +2096,17 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
             attr.needsUpdate = true;
           }
 
-          if (o.isPrimaryCompanion) {
+          const isSelectedForReadout = hasMultiDetectedBodies
+            ? o.bodyIndex === selectedBodyIdxRef.current ||
+              (selectedBodyIdxRef.current >= orbitingDetectedBodies.length && o.bodyIndex === 0)
+            : o.isPrimaryCompanion;
+
+          if (isSelectedForReadout) {
+            const targetSemiMajorAu = o.realSemiMajorAu ?? realSemiMajorAu;
+            const targetRvK = o.realRvK !== undefined ? o.realRvK : realRvK;
             activePhaseFrac = ((meanAnomaly / (Math.PI * 2)) % 1 + 1) % 1;
-            activeSepAu = realSemiMajorAu * (rVisual / Math.max(0.01, o.a));
-            if (realRvK !== null) {
+            activeSepAu = targetSemiMajorAu * (rVisual / Math.max(0.01, o.a));
+            if (targetRvK !== null) {
               // True anomaly nu for RV curve: v_r = K * [cos(nu + omega) + e cos(omega)]
               const nu =
                 2 *
@@ -1800,7 +2114,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
                   Math.sqrt(1 + o.e) * Math.sin(E / 2),
                   Math.sqrt(1 - o.e) * Math.cos(E / 2)
                 );
-              activeRvKmS = realRvK * (Math.cos(nu + o.argPeri) + o.e * Math.cos(o.argPeri));
+              activeRvKmS = targetRvK * (Math.cos(nu + o.argPeri) + o.e * Math.cos(o.argPeri));
             }
           }
         }
@@ -1828,7 +2142,7 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           }
           if (sepReadoutRef.current) {
             sepReadoutRef.current.textContent =
-              physMeta.aAu !== null ? `${activeSepAu.toFixed(4)} AU` : '—';
+              hasMultiDetectedBodies || physMeta.aAu !== null ? `${activeSepAu.toFixed(4)} AU` : '—';
           }
           if (rvReadoutRef.current) {
             rvReadoutRef.current.textContent =
@@ -1923,9 +2237,13 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
         renderer.dispose();
         engineRef.current = null;
       };
-    }, [detail, physMeta, scaleMode]);
+    }, [detail, physMeta, scaleMode, orbitingDetectedBodies]);
 
     const mult = detail.dsp.multipleSystem;
+    const activeFocusedBody =
+      orbitingDetectedBodies.length >= 2
+        ? orbitingDetectedBodies[selectedBodyIdx] ?? orbitingDetectedBodies[0]
+        : null;
 
     return (
       <section className="relative border border-[#1C2633] bg-[#04070B]">
@@ -1945,6 +2263,14 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
               <span className="font-mono text-xs text-slate-200" title={physMeta.spectralDesc}>
                 {physMeta.spectralType} ({physMeta.spectralDesc})
               </span>
+              {orbitingDetectedBodies.length >= 2 && (
+                <>
+                  <span className="font-mono text-[11px] text-slate-600">·</span>
+                  <span className="font-mono text-xs text-cyan-400">
+                    {orbitingDetectedBodies.length} orbiting bodies
+                  </span>
+                </>
+              )}
               {mult && mult.multiplicityOrder >= 2 && (
                 <>
                   <span className="font-mono text-[11px] text-slate-600">·</span>
@@ -1959,6 +2285,49 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
               {fmt(detail.star.massSolar, 2, ' M☉')} · P = {fmt(physMeta.periodDays, 4, ' d')} · e ={' '}
               {physMeta.e.toFixed(3)} · a = {fmt(physMeta.aAu, 4, ' AU')}
             </p>
+            {orbitingDetectedBodies.length >= 2 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                  Ephemeris Focus:
+                </span>
+                {orbitingDetectedBodies.map((body, idx) => {
+                  const palette = MULTI_BODY_PALETTE[idx % MULTI_BODY_PALETTE.length];
+                  const colorHex =
+                    body.bodyType === 'compact_remnant'
+                      ? '#d9a05b'
+                      : body.bodyType === 'brown_dwarf'
+                        ? '#f97316'
+                        : palette.css;
+                  const active = idx === selectedBodyIdx;
+                  return (
+                    <button
+                      key={`${body.designation}-${idx}`}
+                      onClick={() => setSelectedBodyIdx(idx)}
+                      className={`inline-flex items-center gap-1.5 border px-2 py-0.5 font-mono text-[10px] tabular-nums transition-colors ${
+                        active
+                          ? 'border-emerald-500/70 bg-emerald-950/50 text-slate-100'
+                          : 'border-[#1C2633] bg-[#0D131B] text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      }`}
+                    >
+                      <span
+                        className="inline-block h-2 w-2"
+                        style={{ backgroundColor: colorHex }}
+                      />
+                      <span className="font-semibold">{body.designation}</span>
+                      <span className="text-slate-500">
+                        {body.periodDays
+                          ? `${body.periodDays < 10 ? body.periodDays.toFixed(2) : body.periodDays.toFixed(1)}d`
+                          : body.semiMajorAxisAu
+                            ? `${body.semiMajorAxisAu.toFixed(2)} AU`
+                            : body.vettingStatus === 'tentative_perturber'
+                              ? 'perturber'
+                              : 'orbit'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <button
@@ -1988,6 +2357,14 @@ export const SystemPreview3D = forwardRef<SystemPreview3DHandle, SystemPreview3D
           {/* Top-Left Minimal Live Ephemeris Telemetry Block (solid dark instrument plate, zero blur) */}
           <div className="pointer-events-none absolute left-3 top-3 border border-[#1C2633] bg-[#0B1016]/95 px-2.5 py-1.5 font-mono text-[10px] tabular-nums text-slate-400">
             <div className="flex items-center gap-3">
+              {activeFocusedBody && (
+                <>
+                  <span className="font-semibold text-cyan-400">
+                    Body {activeFocusedBody.designation}
+                  </span>
+                  <span className="text-slate-700">|</span>
+                </>
+              )}
               <span>
                 φ <strong ref={phaseReadoutRef} className="text-slate-100">0.000</strong>
               </span>

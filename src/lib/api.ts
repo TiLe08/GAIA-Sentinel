@@ -455,11 +455,76 @@ export function formatNoveltyLabel(n: NoveltyStatus): string {
     case 'known_compact':
       return 'Known BH / Compact';
     case 'known_candidate':
-      return 'Known Candidate';
+      return 'Known / Gaia-Flagged Candidate';
     case 'known_binary':
       return 'Vetted Binary';
     default:
       return 'Novel Uncataloged';
+  }
+}
+
+export function formatDetectionMethodLabel(method: string | null | undefined): string {
+  if (!method || method === 'none') return 'Multi-Modal Telemetry';
+  const [base, sub] = method.split(':');
+  const subTag = sub ? ` (${sub})` : '';
+  switch (base) {
+    case 'transit_bls':
+      return 'Transit Photometry (BLS)';
+    case 'transit_bls_multipass':
+      return 'Multi-Pass Transit (BLS)';
+    case 'gaia_transit_catalog':
+      return 'Gaia Transit Catalog';
+    case 'rv_nss_orbit':
+      return `Radial Velocity · Gaia NSS${subTag || ' (SB1)'}`;
+    case 'astrometric_nss':
+      return `Astrometry · Gaia NSS${subTag || ' (Orbital)'}`;
+    case 'multi_mechanism':
+      return 'Transit + RV / Astrometry Fusion';
+    case 'ttv_perturber':
+      return 'TTV Transit Timing (O−C)';
+    case 'rv_excess_outer':
+      return 'Radial Velocity Scatter Excess';
+    case 'astrometric_ruwe_outer':
+      return 'Astrometric RUWE Wobble';
+    case 'aperiodic_dip':
+    case 'dust_clump':
+      return 'Aperiodic Dimming (Photometry)';
+    case 'spectral':
+      return 'XP / RVS Spectroscopy';
+    case 'comoving_astrometry':
+      return 'Co-Moving Gaia Astrometry';
+    case 'catalog_external':
+      return 'External Archive';
+    default:
+      return method.replace(/_/g, ' ');
+  }
+}
+
+export function detectionMethodToneText(method: string | null | undefined): string {
+  if (!method) return 'text-slate-400';
+  const base = method.split(':')[0];
+  switch (base) {
+    case 'transit_bls':
+    case 'transit_bls_multipass':
+    case 'gaia_transit_catalog':
+      return 'text-cyan-300';
+    case 'multi_mechanism':
+      return 'text-emerald-300';
+    case 'rv_nss_orbit':
+    case 'rv_excess_outer':
+      return 'text-amber-300';
+    case 'astrometric_nss':
+    case 'astrometric_ruwe_outer':
+    case 'comoving_astrometry':
+      return 'text-sky-300';
+    case 'ttv_perturber':
+      return 'text-orange-300';
+    case 'aperiodic_dip':
+    case 'dust_clump':
+    case 'spectral':
+      return 'text-amber-400';
+    default:
+      return 'text-slate-400';
   }
 }
 

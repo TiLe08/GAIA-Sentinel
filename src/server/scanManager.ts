@@ -34,9 +34,11 @@ import {
 import { generateAstrophysicalReview } from './geminiTriage.ts';
 import { predictWithActiveModel } from './mlEngine.ts';
 import {
+  annotateBodiesWithCatalogMatches,
   crossMatchNasaExoplanetArchive,
   deriveNoveltyStatus,
   fetchConfirmedPlanetGaiaIds,
+  mergeGaiaCatalogHits,
 } from './nasaClient.ts';
 import type {
   BenchmarkRunRecord,
@@ -201,12 +203,14 @@ class ScanOrchestrator extends EventEmitter {
     };
 
     const dsp = runMultiModalDsp(enriched, dspParams);
-    const nasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec, {
+    const rawNasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec, {
       persistCache: false,
     });
+    const nasaMatch = mergeGaiaCatalogHits(rawNasaMatch, enriched);
+    dsp.detectedBodies = annotateBodiesWithCatalogMatches(dsp.detectedBodies, nasaMatch, enriched);
     const mlScore = predictWithActiveModel(dsp.featureVector);
 
-    const noveltyStatus = deriveNoveltyStatus(dsp.primaryClass, nasaMatch);
+    const noveltyStatus = deriveNoveltyStatus(dsp.primaryClass, nasaMatch, enriched);
 
     const combinedScore =
       mlScore !== null ? Number((dsp.dspAnomalyScore * 0.6 + mlScore * 100 * 0.4).toFixed(2)) : dsp.dspAnomalyScore;
@@ -549,8 +553,11 @@ class ScanOrchestrator extends EventEmitter {
         fetchCompanions: true,
       });
       const dsp = runMultiModalDsp(enriched, dspParams);
-      const nasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec);
+      const rawNasaMatch = await crossMatchNasaExoplanetArchive(enriched.sourceId, enriched.ra, enriched.dec);
+      const nasaMatch = mergeGaiaCatalogHits(rawNasaMatch, enriched);
+      dsp.detectedBodies = annotateBodiesWithCatalogMatches(dsp.detectedBodies, nasaMatch, enriched);
       const mlScore = predictWithActiveModel(dsp.featureVector);
+      const benchNovelty = deriveNoveltyStatus(dsp.primaryClass, nasaMatch, enriched);
 
       const candidateId = upsertCandidate({
         star: enriched,
@@ -558,7 +565,7 @@ class ScanOrchestrator extends EventEmitter {
         dsp,
         nasaMatch,
         mlScore,
-        noveltyStatus: nasaMatch.matched ? 'known_planet' : 'novel',
+        noveltyStatus: benchNovelty,
       });
 
       const recP = dsp.physicalEstimates.orbitalPeriodDays;
@@ -879,12 +886,19 @@ class ScanOrchestrator extends EventEmitter {
         subCategory: string;
         provenance: string;
         bucket: 'confirmedPlanets' | 'compactBinaries';
+        isMultiPlanet?: boolean;
       }> = [
         { sourceId: '5411736896952029568', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (WASP-19 b)', bucket: 'confirmedPlanets' },
         { sourceId: '4955371367334610048', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (WASP-18 b)', bucket: 'confirmedPlanets' },
         { sourceId: '1827242816201846144', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (HD 189733 b)', bucket: 'confirmedPlanets' },
         { sourceId: '2129256395211984000', subCategory: 'confirmed_transiting_planet', provenance: 'NASA Confirmed (HAT-P-7 b)', bucket: 'confirmedPlanets' },
         { sourceId: '637329067477530368', subCategory: 'rv_astrometric_planet', provenance: 'NASA Confirmed (HD 81040 b)', bucket: 'confirmedPlanets' },
+        // Verified multi-planet benchmark systems (confirmed live in ESA Gaia DR3 LC / NSS + NASA Archive)
+        { sourceId: '2413596935442139520', subCategory: 'confirmed_multi_planet', provenance: 'NASA Multi-Planet (K2-138 · 6 planets · resonant)', bucket: 'confirmedPlanets', isMultiPlanet: true },
+        { sourceId: '2603090003484152064', subCategory: 'confirmed_multi_planet', provenance: 'NASA Multi-Planet (GJ 876 · 4 planets · Gaia NSS)', bucket: 'confirmedPlanets', isMultiPlanet: true },
+        { sourceId: '1546352569189373952', subCategory: 'confirmed_multi_planet', provenance: 'NASA Multi-Planet (TOI-5624 · 5 planets · TTV)', bucket: 'confirmedPlanets', isMultiPlanet: true },
+        { sourceId: '2078515170549178880', subCategory: 'confirmed_multi_planet', provenance: 'NASA Multi-Planet (Kepler-289 · 4 planets · TTV)', bucket: 'confirmedPlanets', isMultiPlanet: true },
+        { sourceId: '2100243616248608896', subCategory: 'confirmed_multi_planet', provenance: 'NASA Multi-Planet (Kepler-30 · 3 planets · TTV)', bucket: 'confirmedPlanets', isMultiPlanet: true },
         { sourceId: '4373465352415301632', subCategory: 'compact_binary_bh', provenance: 'Confirmed Black Hole (Gaia BH1)', bucket: 'compactBinaries' },
         { sourceId: '5870569352746779008', subCategory: 'compact_binary_bh', provenance: 'Confirmed Black Hole (Gaia BH2)', bucket: 'compactBinaries' },
         { sourceId: '4318465066420528000', subCategory: 'compact_binary_bh', provenance: 'Confirmed Black Hole (Gaia BH3 · 33 M☉)', bucket: 'compactBinaries' },
@@ -899,16 +913,15 @@ class ScanOrchestrator extends EventEmitter {
         return [];
       };
 
-      // Pre-fetch NASA Exoplanet Archive confirmed planets FIRST (external ground-truth labels
-      // from Kepler/TESS/RV/Astrometry, later hydrated with live Gaia DR4/DR3 features!)
-      const nasaFetchLimit = Math.min(4000, Math.max(40, Math.round(targetTotal * 0.55)));
-      this.seedProgress.detail = `Fetching confirmed planets from NASA Exoplanet Archive (up to ${nasaFetchLimit.toLocaleString()} hosts)...`;
+      // Pre-fetch NASA Exoplanet Archive confirmed planets FIRST (interleaved multi-planet sy_pnum >= 2
+      // + single-planet hosts, hydrated with live Gaia DR4/DR3 photometry & astrometry!)
+      const nasaFetchLimit = Math.min(4000, Math.max(60, Math.round(targetTotal * 0.6)));
+      this.seedProgress.detail = `Fetching confirmed single & multi-planet hosts from NASA Exoplanet Archive (up to ${nasaFetchLimit.toLocaleString()} hosts)...`;
       const nasaRawList = await fetchConfirmedPlanetGaiaIds(nasaFetchLimit).catch((err) =>
         noteSeedError('NASA confirmed list', err)
       );
-      const nasaSorted = [...nasaRawList]
-        .filter((item) => !existingIds.has(item.sourceId))
-        .sort((a, b) => (BigInt(a.sourceId) < BigInt(b.sourceId) ? -1 : 1));
+      // Preserve multi/single interleaved order so every harvest wave includes verified multi-planet systems!
+      const nasaSorted = nasaRawList.filter((item) => !existingIds.has(item.sourceId));
       const nasaMetaById = new Map(nasaSorted.map((item) => [item.sourceId, item]));
       let nasaCursorIdx = 0;
 
@@ -944,6 +957,7 @@ class ScanOrchestrator extends EventEmitter {
       let totalSkippedNoLc = 0;
       const breakdown = {
         confirmedPlanets: 0,
+        multiPlanetHosts: 0,
         compactBinaries: 0,
         eclipsingBinaries: 0,
         variableDecoys: 0,
@@ -1207,6 +1221,7 @@ class ScanOrchestrator extends EventEmitter {
           subCategory: string;
           provenance: string;
           orbitBased: boolean;
+          isMultiPlanet?: boolean;
           bucket:
             | 'confirmedPlanets'
             | 'compactBinaries'
@@ -1224,12 +1239,17 @@ class ScanOrchestrator extends EventEmitter {
           const core = coreById.get(star.sourceId);
           if (core) {
             seenWave.add(star.sourceId);
+            const coreOrbitBased =
+              core.subCategory === 'compact_binary_bh' ||
+              core.subCategory === 'rv_astrometric_planet' ||
+              (!star.hasEpochPhotometry && (star.nssOrbit !== null || (star.ruwe ?? 1) >= 1.3 || (star.rvAmplitudeRobustKmS ?? 0) >= 1.2));
             tasks.push({
               star,
               label: 'planet_or_exotic',
               subCategory: core.subCategory,
               provenance: core.provenance,
-              orbitBased: core.subCategory === 'compact_binary_bh' || core.subCategory === 'rv_astrometric_planet',
+              orbitBased: coreOrbitBased,
+              isMultiPlanet: core.isMultiPlanet,
               bucket: core.bucket,
             });
             continue;
@@ -1238,21 +1258,30 @@ class ScanOrchestrator extends EventEmitter {
           const nasaMeta = nasaMetaById.get(star.sourceId);
           if (nasaMeta) {
             const isTransit = nasaMeta.discoveryMethod.toLowerCase().includes('transit');
+            const isMulti = nasaMeta.planetCount >= 2;
             const hasGaiaOrbitSignal =
               star.nssOrbit !== null ||
               (star.dr4ExoplanetProba !== null && star.dr4ExoplanetProba !== undefined && star.dr4ExoplanetProba >= 0.5) ||
               (star.ruwe !== null && star.ruwe >= 1.35) ||
               (star.rvAmplitudeRobustKmS !== null && star.rvAmplitudeRobustKmS >= 1.5);
-            // Keep transiting confirmed planets (measurable in Gaia photometry) and RV/astrometric
-            // confirmed planets that actually exhibit a measurable Gaia orbital/astrometric signature
-            if ((isTransit && star.hasEpochPhotometry) || (!isTransit && hasGaiaOrbitSignal)) {
+            // Keep confirmed transiting hosts with Gaia photometry, and confirmed RV/astrometric
+            // or multi-planet hosts that exhibit a real Gaia orbital/RV/RUWE or photometric signature
+            if (star.hasEpochPhotometry || hasGaiaOrbitSignal) {
               seenWave.add(star.sourceId);
+              const ttvTag = nasaMeta.hasTtv ? ' · TTV' : '';
               tasks.push({
                 star,
                 label: 'planet_or_exotic',
-                subCategory: isTransit ? 'confirmed_transiting_planet' : 'rv_astrometric_planet',
-                provenance: `NASA Confirmed (${nasaMeta.planetName}) · ${relTag}`,
-                orbitBased: !isTransit,
+                subCategory: isMulti
+                  ? 'confirmed_multi_planet'
+                  : isTransit
+                    ? 'confirmed_transiting_planet'
+                    : 'rv_astrometric_planet',
+                provenance: isMulti
+                  ? `NASA Multi-Planet (${nasaMeta.hostName} · ${nasaMeta.planetCount}p${ttvTag}) · ${relTag}`
+                  : `NASA Confirmed (${nasaMeta.planetName}) · ${relTag}`,
+                orbitBased: !star.hasEpochPhotometry,
+                isMultiPlanet: isMulti,
                 bucket: 'confirmedPlanets',
               });
               continue;
@@ -1433,7 +1462,7 @@ class ScanOrchestrator extends EventEmitter {
             // Yield event loop cleanly so API polling & UI remain responsive
             await new Promise<void>((resolve) => setImmediate(resolve));
             const dsp = runMultiModalDsp(enriched, dspParams);
-            // Store ONLY the compact ~250-byte 24-dim ML feature vector; drop raw light curve from RAM immediately
+            // Store ONLY the compact 36-dim ML feature vector; drop raw light curve from RAM immediately
             upsertMlTrainingSample({
               sourceId: task.star.sourceId,
               label: task.label,
@@ -1449,6 +1478,7 @@ class ScanOrchestrator extends EventEmitter {
             else totalNegatives++;
             if (!task.orbitBased) totalWithLightCurve++;
             breakdown[task.bucket]++;
+            if (task.isMultiPlanet) breakdown.multiPlanetHosts++;
 
             this.seedProgress.totalAdded = totalAdded;
             this.seedProgress.positiveAdded = totalPositives;

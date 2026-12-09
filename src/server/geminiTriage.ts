@@ -181,6 +181,9 @@ export function buildCandidateTelemetryDigest(candidate: CandidateDetail): Recor
       dipAsymmetryIndex: candidate.dsp.dipAsymmetryIndex,
     },
     nssOrbit: candidate.star.nssOrbit,
+    nssOrbits: candidate.star.nssOrbits ?? (candidate.star.nssOrbit ? [candidate.star.nssOrbit] : []),
+    detectedPlanetaryBodies: candidate.dsp.detectedBodies ?? [],
+    ttvAnalysis: candidate.dsp.ttvAnalysis ?? null,
     binaryVetting: candidate.dsp.binaryVetting,
     spectralSummary: {
       pointsAnalyzed: candidate.dsp.spectralAnalysis.pointsAnalyzed,
@@ -229,7 +232,7 @@ export async function generateAstrophysicalReview(
 
   const prompt = [
     'Review this multi-modal ESA Gaia Archive target telemetry and produce a structured STOLAS astrophysical prognosis dossier.',
-    'Address whether the signal best fits a transiting exoplanet, non-transiting RV/astrometric planet (< 13 M_Jup), brown dwarf (13-80 M_Jup), low-mass M-dwarf / multiple-star system (>= 80 M_Jup), circumstellar dust dipper, genuine spectral anomaly vs normal photospheric Mg b / TiO trough, ordinary eclipsing binary false positive, or dormant compact-object binary (neutron star / black hole).',
+    'Address whether the signal best fits a single or multi-planet system (evaluate ALL entries in detectedPlanetaryBodies across BLS passes, Gaia NSS astrometry/RV, TTV perturbers, and outer RV/RUWE excesses, including mean-motion resonances and dynamical stability when >= 2 bodies exist), brown dwarf (13-80 M_Jup), low-mass M-dwarf / multiple-star system (>= 80 M_Jup), circumstellar dust dipper, genuine spectral anomaly vs normal photospheric Mg b / TiO trough, ordinary eclipsing binary false positive, or dormant compact-object binary (neutron star / black hole).',
     'Be quantitatively grounded in the provided numbers. Do not invent measurements not present in the digest.',
     '',
     'TELEMETRY DIGEST:',

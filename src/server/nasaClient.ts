@@ -2,7 +2,10 @@ import { getCachedNasaMatch, saveCachedNasaMatch } from './db.ts';
 import { validateSourceId } from './gaiaClient.ts';
 import type {
   AnomalyClass,
+  DetectedPlanetaryBody,
   ExternalCatalogHit,
+  GaiaStarRecord,
+  KnownCatalogPlanet,
   NasaExoplanetMatch,
   NoveltyStatus,
 } from '../shared/types.ts';
@@ -570,87 +573,299 @@ async function querySimbadCrossMatchAndDesignations(
   return { hits, designations };
 }
 
-async function queryTessToiCrossMatch(raDeg: number, decDeg: number): Promise<ExternalCatalogHit[]> {
-  if (!Number.isFinite(raDeg) || !Number.isFinite(decDeg)) return [];
+async function queryTessToiCrossMatch(
+  raDeg: number,
+  decDeg: number
+): Promise<{ hits: ExternalCatalogHit[]; planets: KnownCatalogPlanet[] }> {
+  if (!Number.isFinite(raDeg) || !Number.isFinite(decDeg)) return { hits: [], planets: [] };
   const box = 0.0025; // ~9 arcsec
   const adql = `select toi,tfopwg_disp,pl_orbper,pl_rade,ra,dec from toi where ra between ${(raDeg - box).toFixed(6)} and ${(raDeg + box).toFixed(6)} and dec between ${(decDeg - box).toFixed(6)} and ${(decDeg + box).toFixed(6)}`;
   const rows = await queryNasaTap<TessToiRow>(adql, 8000);
-  let best: { row: TessToiRow; sep: number } | null = null;
+  const matchedRows: Array<{ row: TessToiRow; sep: number }> = [];
   for (const row of rows) {
     if (typeof row.ra !== 'number' || typeof row.dec !== 'number') continue;
     const sep = angularSeparationArcsec(raDeg, decDeg, row.ra, row.dec);
-    if (sep <= 8.0 && (!best || sep < best.sep)) best = { row, sep };
+    if (sep <= 8.0) matchedRows.push({ row, sep });
   }
-  if (!best) return [];
-  const disp = (best.row.tfopwg_disp ?? 'PC').toUpperCase();
-  const category: ExternalCatalogHit['category'] =
-    disp === 'CP' || disp === 'KP'
-      ? 'planet_confirmed'
-      : disp === 'FP' || disp === 'FA'
-        ? 'binary_multiple'
-        : 'planet_candidate';
-  const details: string[] = [];
-  if (typeof best.row.pl_orbper === 'number') details.push(`P=${best.row.pl_orbper.toFixed(2)} d`);
-  if (typeof best.row.pl_rade === 'number') details.push(`Rp=${best.row.pl_rade.toFixed(1)} R⊕`);
-  return [
-    {
+  if (matchedRows.length === 0) return { hits: [], planets: [] };
+
+  matchedRows.sort((a, b) => (a.row.pl_orbper ?? 9e9) - (b.row.pl_orbper ?? 9e9));
+  const seen = new Set<string>();
+  const hits: ExternalCatalogHit[] = [];
+  const planets: KnownCatalogPlanet[] = [];
+
+  for (const { row, sep } of matchedRows) {
+    const id = `TOI-${row.toi}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const disp = (row.tfopwg_disp ?? 'PC').toUpperCase();
+    const category: ExternalCatalogHit['category'] =
+      disp === 'CP' || disp === 'KP'
+        ? 'planet_confirmed'
+        : disp === 'FP' || disp === 'FA'
+          ? 'binary_multiple'
+          : 'planet_candidate';
+    const details: string[] = [];
+    if (typeof row.pl_orbper === 'number') details.push(`P=${row.pl_orbper.toFixed(2)} d`);
+    if (typeof row.pl_rade === 'number') details.push(`Rp=${row.pl_rade.toFixed(1)} R⊕`);
+    hits.push({
       catalog: 'TESS TOI',
-      identifier: `TOI-${best.row.toi}`,
+      identifier: id,
       objectType: disp === 'FP' ? 'TESS False Positive' : 'TESS Object of Interest',
       category,
       disposition: disp,
       details: details.length > 0 ? details.join(' · ') : null,
-      separationArcsec: Number(best.sep.toFixed(2)),
-    },
-  ];
+      separationArcsec: Number(sep.toFixed(2)),
+    });
+    if (category !== 'binary_multiple') {
+      planets.push({
+        name: id,
+        catalog: 'TESS TOI',
+        disposition: category === 'planet_confirmed' ? 'CONFIRMED' : 'CANDIDATE',
+        discoveryMethod: 'Transit',
+        discoveryYear: null,
+        orbitalPeriodDays: typeof row.pl_orbper === 'number' ? row.pl_orbper : null,
+        radiusEarth: typeof row.pl_rade === 'number' ? row.pl_rade : null,
+        massEarth: null,
+        equilibriumTempK: null,
+      });
+    }
+  }
+  return { hits: hits.slice(0, 12), planets: planets.slice(0, 12) };
 }
 
-async function queryKeplerKoiCrossMatch(raDeg: number, decDeg: number): Promise<ExternalCatalogHit[]> {
-  if (!Number.isFinite(raDeg) || !Number.isFinite(decDeg)) return [];
+async function queryKeplerKoiCrossMatch(
+  raDeg: number,
+  decDeg: number
+): Promise<{ hits: ExternalCatalogHit[]; planets: KnownCatalogPlanet[] }> {
+  if (!Number.isFinite(raDeg) || !Number.isFinite(decDeg)) return { hits: [], planets: [] };
   // Kepler primary field lies roughly RA 279..303, Dec 36..53 — skip instantly outside it
-  if (raDeg < 275 || raDeg > 306 || decDeg < 34 || decDeg > 55) return [];
+  if (raDeg < 275 || raDeg > 306 || decDeg < 34 || decDeg > 55) return { hits: [], planets: [] };
   const box = 0.0025;
   const adql = `select kepoi_name,kepler_name,koi_disposition,koi_period,koi_prad,ra,dec from cumulative where ra between ${(raDeg - box).toFixed(6)} and ${(raDeg + box).toFixed(6)} and dec between ${(decDeg - box).toFixed(6)} and ${(decDeg + box).toFixed(6)}`;
   const rows = await queryNasaTap<KeplerKoiRow>(adql, 8000);
-  let best: { row: KeplerKoiRow; sep: number } | null = null;
+  const matchedRows: Array<{ row: KeplerKoiRow; sep: number }> = [];
   for (const row of rows) {
     if (typeof row.ra !== 'number' || typeof row.dec !== 'number') continue;
     const sep = angularSeparationArcsec(raDeg, decDeg, row.ra, row.dec);
-    if (sep <= 8.0 && (!best || sep < best.sep)) best = { row, sep };
+    if (sep <= 8.0) matchedRows.push({ row, sep });
   }
-  if (!best) return [];
-  const disp = (best.row.koi_disposition ?? 'CANDIDATE').toUpperCase();
-  const category: ExternalCatalogHit['category'] =
-    disp === 'CONFIRMED'
-      ? 'planet_confirmed'
-      : disp === 'FALSE POSITIVE'
-        ? 'binary_multiple'
-        : 'planet_candidate';
-  const details: string[] = [];
-  if (typeof best.row.koi_period === 'number') details.push(`P=${best.row.koi_period.toFixed(2)} d`);
-  if (typeof best.row.koi_prad === 'number') details.push(`Rp=${best.row.koi_prad.toFixed(1)} R⊕`);
-  return [
-    {
+  if (matchedRows.length === 0) return { hits: [], planets: [] };
+
+  matchedRows.sort((a, b) => (a.row.koi_period ?? 9e9) - (b.row.koi_period ?? 9e9));
+  const seen = new Set<string>();
+  const hits: ExternalCatalogHit[] = [];
+  const planets: KnownCatalogPlanet[] = [];
+
+  for (const { row, sep } of matchedRows) {
+    const id = row.kepler_name || row.kepoi_name || 'KOI';
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const disp = (row.koi_disposition ?? 'CANDIDATE').toUpperCase();
+    const category: ExternalCatalogHit['category'] =
+      disp === 'CONFIRMED'
+        ? 'planet_confirmed'
+        : disp === 'FALSE POSITIVE'
+          ? 'binary_multiple'
+          : 'planet_candidate';
+    const details: string[] = [];
+    if (typeof row.koi_period === 'number') details.push(`P=${row.koi_period.toFixed(2)} d`);
+    if (typeof row.koi_prad === 'number') details.push(`Rp=${row.koi_prad.toFixed(1)} R⊕`);
+    hits.push({
       catalog: 'Kepler KOI',
-      identifier: best.row.kepler_name || best.row.kepoi_name || 'KOI',
+      identifier: id,
       objectType: disp === 'FALSE POSITIVE' ? 'Kepler False Positive' : 'Kepler Object of Interest',
       category,
       disposition: disp,
       details: details.length > 0 ? details.join(' · ') : null,
-      separationArcsec: Number(best.sep.toFixed(2)),
-    },
-  ];
+      separationArcsec: Number(sep.toFixed(2)),
+    });
+    if (category !== 'binary_multiple') {
+      planets.push({
+        name: id,
+        catalog: 'Kepler KOI',
+        disposition: category === 'planet_confirmed' ? 'CONFIRMED' : 'CANDIDATE',
+        discoveryMethod: 'Transit',
+        discoveryYear: null,
+        orbitalPeriodDays: typeof row.koi_period === 'number' ? row.koi_period : null,
+        radiusEarth: typeof row.koi_prad === 'number' ? row.koi_prad : null,
+        massEarth: null,
+        equilibriumTempK: null,
+      });
+    }
+  }
+  return { hits: hits.slice(0, 12), planets: planets.slice(0, 12) };
+}
+
+/**
+ * Extracts official ESA Gaia DR3 / DR4 published catalog flags already present on a star record
+ * (nss_two_body_orbit, nss_masses low-mass/exoplanet probabilities, vari_planetary_transit,
+ * vari_compact_companion, vari_classifier_result) so Gaia-flagged systems are never mislabeled as novel.
+ */
+export function extractGaiaCatalogFlags(star: GaiaStarRecord | null | undefined): ExternalCatalogHit[] {
+  if (!star) return [];
+  const hits: ExternalCatalogHit[] = [];
+  const relLabel = star.release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
+  const nssCatalog: ExternalCatalogHit['catalog'] =
+    star.release === 'gaiadr4' ? 'Gaia DR4 NSS' : 'Gaia DR3 NSS';
+
+  const orbits =
+    star.nssOrbits && star.nssOrbits.length > 0
+      ? star.nssOrbits
+      : star.nssOrbit
+        ? [star.nssOrbit]
+        : [];
+
+  for (const orb of orbits.slice(0, 3)) {
+    if (!orb.nssSolutionType && !orb.periodDays) continue;
+    const solType = orb.nssSolutionType || 'TwoBodyOrbit';
+    const isPlanetFlag =
+      (star.dr4ExoplanetProba !== null && star.dr4ExoplanetProba !== undefined && star.dr4ExoplanetProba >= 0.4) ||
+      /TargetedSearchValidated|AlternativeValidated/i.test(solType);
+    const isLowMassBdFlag =
+      !isPlanetFlag &&
+      star.dr4LowMassProba !== null &&
+      star.dr4LowMassProba !== undefined &&
+      star.dr4LowMassProba >= 0.4;
+    const isCompactFlag =
+      star.dr4CompactMassRatio !== null &&
+      star.dr4CompactMassRatio !== undefined &&
+      star.dr4CompactMassRatio >= 1.35;
+
+    const category: ExternalCatalogHit['category'] = isCompactFlag
+      ? 'compact_remnant'
+      : isPlanetFlag
+        ? 'planet_candidate'
+        : isLowMassBdFlag
+          ? 'brown_dwarf'
+          : 'planet_candidate';
+
+    const detailsParts: string[] = [];
+    if (orb.periodDays) detailsParts.push(`P=${orb.periodDays.toFixed(3)} d`);
+    if (orb.semiAmplitudeKmS) detailsParts.push(`K1=${orb.semiAmplitudeKmS.toFixed(2)} km/s`);
+    if (orb.eccentricity !== null && orb.eccentricity !== undefined) detailsParts.push(`e=${orb.eccentricity.toFixed(2)}`);
+    if (orb.significance) detailsParts.push(`sig=${orb.significance.toFixed(1)}`);
+    if (star.dr4LowMassProba != null && star.dr4LowMassProba >= 0.4) {
+      detailsParts.push(`P_lowmass=${(star.dr4LowMassProba * 100).toFixed(0)}%`);
+    }
+    if (star.dr4ExoplanetProba != null && star.dr4ExoplanetProba >= 0.4) {
+      detailsParts.push(`P_exo=${(star.dr4ExoplanetProba * 100).toFixed(0)}%`);
+    }
+
+    hits.push({
+      catalog: nssCatalog,
+      identifier: `${solType}${orb.periodDays ? ` (${orb.periodDays.toFixed(2)} d)` : ''}`,
+      objectType: isLowMassBdFlag
+        ? `${relLabel} NSS Substellar / Low-Mass Flag`
+        : isPlanetFlag
+          ? `${relLabel} NSS Exoplanet / Orbital Flag`
+          : `${relLabel} Published NSS Orbit`,
+      category,
+      disposition: 'GAIA_NSS_PUBLISHED',
+      details: detailsParts.length > 0 ? detailsParts.join(' · ') : null,
+      separationArcsec: 0,
+    });
+  }
+
+  // Gaia DR4 nss_masses probability flags even if nssOrbit was absent
+  if (orbits.length === 0) {
+    if (star.dr4ExoplanetProba != null && star.dr4ExoplanetProba >= 0.4) {
+      hits.push({
+        catalog: 'Gaia DR4 Planet',
+        identifier: `nss_masses (P_exo=${(star.dr4ExoplanetProba * 100).toFixed(0)}%)`,
+        objectType: 'Gaia DR4 HRD Exoplanet Candidate Flag',
+        category: 'planet_candidate',
+        disposition: 'GAIA_DR4_FLAGGED',
+        details: star.dr4Mass2Solar ? `M2=${(star.dr4Mass2Solar * 1047.56).toFixed(1)} M_Jup` : null,
+        separationArcsec: 0,
+      });
+    } else if (star.dr4LowMassProba != null && star.dr4LowMassProba >= 0.4) {
+      hits.push({
+        catalog: 'Gaia DR4 NSS',
+        identifier: `nss_masses (P_lowmass=${(star.dr4LowMassProba * 100).toFixed(0)}%)`,
+        objectType: 'Gaia DR4 Low-Mass / Brown Dwarf Flag',
+        category: 'brown_dwarf',
+        disposition: 'GAIA_DR4_FLAGGED',
+        details: star.dr4Mass2Solar ? `M2=${(star.dr4Mass2Solar * 1047.56).toFixed(1)} M_Jup` : null,
+        separationArcsec: 0,
+      });
+    }
+  }
+
+  if (star.gaiaTransitHint?.transitPeriodDays) {
+    hits.push({
+      catalog: 'Gaia Transit',
+      identifier: `vari_planetary_transit (${star.gaiaTransitHint.transitPeriodDays.toFixed(3)} d)`,
+      objectType: `${relLabel} Published Planetary Transit Flag`,
+      category: 'planet_candidate',
+      disposition: 'GAIA_TRANSIT_FLAGGED',
+      details: star.gaiaTransitHint.transitDepthMmags
+        ? `depth=${star.gaiaTransitHint.transitDepthMmags.toFixed(2)} mmag`
+        : null,
+      separationArcsec: 0,
+    });
+  }
+
+  if (star.dr4CompactMassRatio != null && star.dr4CompactMassRatio >= 1.35) {
+    hits.push({
+      catalog: 'Gaia DR4 Compact',
+      identifier: `vari_compact_companion (q>=${star.dr4CompactMassRatio.toFixed(2)})`,
+      objectType: 'Gaia DR4 Compact Companion Flag',
+      category: 'compact_remnant',
+      disposition: 'GAIA_DR4_FLAGGED',
+      details: star.dr4CompactPeriodDays ? `P=${star.dr4CompactPeriodDays.toFixed(3)} d` : null,
+      separationArcsec: 0,
+    });
+  }
+
+  if (star.dr4VariableBestClass && /^(ECL|EA|EB|EW|SB)/i.test(star.dr4VariableBestClass)) {
+    hits.push({
+      catalog: nssCatalog,
+      identifier: `vari_classifier (${star.dr4VariableBestClass})`,
+      objectType: `${relLabel} Variability Classifier Flag`,
+      category: 'binary_multiple',
+      disposition: 'GAIA_VARI_FLAGGED',
+      details: null,
+      separationArcsec: 0,
+    });
+  }
+
+  return hits;
+}
+
+/**
+ * Merges official Gaia DR3/DR4 catalog flags into NasaExoplanetMatch.catalogHits without duplicating entries.
+ */
+export function mergeGaiaCatalogHits(
+  match: NasaExoplanetMatch,
+  star: GaiaStarRecord | null | undefined
+): NasaExoplanetMatch {
+  const gaiaFlags = extractGaiaCatalogFlags(star);
+  if (gaiaFlags.length === 0) return match;
+  const existing = match.catalogHits ?? [];
+  const merged: ExternalCatalogHit[] = [...existing];
+  for (const gf of gaiaFlags) {
+    const dup = merged.some(
+      (h) => h.catalog === gf.catalog && h.identifier.toLowerCase() === gf.identifier.toLowerCase()
+    );
+    if (!dup) merged.push(gf);
+  }
+  return { ...match, catalogHits: merged };
 }
 
 /**
  * Authoritative novelty classifier across NASA Confirmed Planets, Gaia DR4 Dormant Black Holes
- * & Compact Companions, Gaia DR4 Exoplanet Candidates, TESS TOI, Kepler KOI, and SIMBAD.
+ * & Compact Companions, Gaia DR3/DR4 NSS Two-Body Orbits & Mass Flags, Gaia vari_planetary_transit,
+ * TESS TOI, Kepler KOI, and SIMBAD.
  */
 export function deriveNoveltyStatus(
   primaryClass: AnomalyClass,
-  match: NasaExoplanetMatch
+  match: NasaExoplanetMatch,
+  star?: GaiaStarRecord | null
 ): NoveltyStatus {
-  const hits = match.catalogHits ?? [];
+  const gaiaFlagHits = extractGaiaCatalogFlags(star);
+  const hits = [...(match.catalogHits ?? []), ...gaiaFlagHits];
+
   const hasConfirmedPlanet =
     match.matched || hits.some((h) => h.category === 'planet_confirmed');
   if (hasConfirmedPlanet) return 'known_planet';
@@ -658,9 +873,22 @@ export function deriveNoveltyStatus(
   const hasKnownCompact = hits.some((h) => h.category === 'compact_remnant');
   if (hasKnownCompact) return 'known_compact';
 
-  const hasKnownCandidate = hits.some(
-    (h) => h.category === 'planet_candidate' || h.category === 'brown_dwarf'
+  // Official Gaia NSS two-body orbits (SB1, Orbital, AstroSpectroSB1), nss_masses low-mass/exoplanet
+  // probability flags, and vari_planetary_transit entries mean Gaia ITSELF already flagged the companion!
+  const hasGaiaNssFlag = gaiaFlagHits.some(
+    (h) => h.catalog === 'Gaia DR4 NSS' || h.catalog === 'Gaia DR3 NSS' || h.catalog === 'Gaia DR4 Planet'
   );
+  const hasGaiaTransitFlag = gaiaFlagHits.some((h) => h.catalog === 'Gaia Transit');
+  const companionAlreadyGaiaFlagged =
+    (hasGaiaNssFlag &&
+      (primaryClass === 'brown_dwarf' ||
+        primaryClass === 'rv_astrometric_planet' ||
+        primaryClass === 'compact_binary')) ||
+    (hasGaiaTransitFlag && primaryClass === 'transit_planet');
+
+  const hasKnownCandidate =
+    companionAlreadyGaiaFlagged ||
+    hits.some((h) => h.category === 'planet_candidate' || h.category === 'brown_dwarf');
   if (hasKnownCandidate) return 'known_candidate';
 
   const hasCatalogBinary = hits.some((h) => h.category === 'binary_multiple');
@@ -695,7 +923,7 @@ export async function crossMatchNasaExoplanetArchive(
   // Run NASA Confirmed Planets, Gaia DR4 BH/Compact/Exoplanet, TESS TOI, Kepler KOI, and SIMBAD + designations in parallel
   const idQuery = `select pl_name,hostname,discoverymethod,disc_year,pl_orbper,pl_rade,pl_bmasse,pl_eqt,ra,dec,gaia_dr3_id from pscomppars where gaia_dr3_id='Gaia DR3 ${safeId}' or gaia_dr2_id='Gaia DR2 ${safeId}'`;
 
-  const [idRows, dr4Hits, toiHits, koiHits, simbadResult] = await Promise.all([
+  const [idRows, dr4Hits, toiResult, koiResult, simbadResult] = await Promise.all([
     queryNasaTap<NasaPsCompRow>(idQuery),
     queryGaiaDr4CatalogCrossMatch(safeId),
     queryTessToiCrossMatch(raDeg, decDeg),
@@ -703,50 +931,91 @@ export async function crossMatchNasaExoplanetArchive(
     querySimbadCrossMatchAndDesignations(safeId, raDeg, decDeg),
   ]);
 
-  let nasaHitRow: NasaPsCompRow | null = null;
+  const nasaMatchedRows: Array<{ row: NasaPsCompRow; sep: number }> = [];
   let nasaMatchMethod: NasaExoplanetMatch['matchMethod'] = 'none';
-  let nasaSepArcsec: number | null = null;
 
   if (idRows.length > 0) {
-    nasaHitRow = idRows[0];
     nasaMatchMethod = 'gaia_id';
-    nasaSepArcsec = 0;
+    for (const row of idRows) {
+      nasaMatchedRows.push({ row, sep: 0 });
+    }
   } else if (Number.isFinite(raDeg) && Number.isFinite(decDeg)) {
     const box = 0.002; // ~7.2 arcsec
     const coneQuery = `select pl_name,hostname,discoverymethod,disc_year,pl_orbper,pl_rade,pl_bmasse,pl_eqt,ra,dec,gaia_dr3_id from pscomppars where ra between ${(raDeg - box).toFixed(6)} and ${(raDeg + box).toFixed(6)} and dec between ${(decDeg - box).toFixed(6)} and ${(decDeg + box).toFixed(6)}`;
     const coneRows = await queryNasaTap<NasaPsCompRow>(coneQuery);
 
-    let best: { row: NasaPsCompRow; sep: number } | null = null;
     for (const row of coneRows) {
       if (typeof row.ra !== 'number' || typeof row.dec !== 'number') continue;
       const sep = angularSeparationArcsec(raDeg, decDeg, row.ra, row.dec);
-      if (sep <= 6.0 && (!best || sep < best.sep)) {
-        best = { row, sep };
+      if (sep <= 6.0) {
+        nasaMatchedRows.push({ row, sep: Number(sep.toFixed(2)) });
       }
     }
-    if (best) {
-      nasaHitRow = best.row;
+    if (nasaMatchedRows.length > 0) {
       nasaMatchMethod = 'cone_search';
-      nasaSepArcsec = Number(best.sep.toFixed(2));
     }
   }
 
-  if (nasaHitRow) {
+  // Deduplicate NASA confirmed rows by planet name and sort innermost -> outermost by period
+  const seenNasaNames = new Set<string>();
+  const uniqueNasaRows = nasaMatchedRows
+    .filter(({ row }) => {
+      const key = (row.pl_name ?? row.hostname ?? '').toLowerCase();
+      if (!key || seenNasaNames.has(key)) return false;
+      seenNasaNames.add(key);
+      return true;
+    })
+    .sort((a, b) => (a.row.pl_orbper ?? 9e9) - (b.row.pl_orbper ?? 9e9));
+
+  const nasaHitRow = uniqueNasaRows[0]?.row ?? null;
+  const nasaSepArcsec = uniqueNasaRows[0]?.sep ?? null;
+  const planets: KnownCatalogPlanet[] = [];
+
+  for (const { row, sep } of uniqueNasaRows.slice(0, 12)) {
     const details: string[] = [];
-    if (nasaHitRow.discoverymethod) details.push(nasaHitRow.discoverymethod);
-    if (typeof nasaHitRow.disc_year === 'number') details.push(String(nasaHitRow.disc_year));
+    if (row.discoverymethod) details.push(row.discoverymethod);
+    if (typeof row.disc_year === 'number') details.push(String(row.disc_year));
+    if (typeof row.pl_orbper === 'number') details.push(`P=${row.pl_orbper.toFixed(2)} d`);
     catalogHits.push({
       catalog: 'NASA Confirmed',
-      identifier: nasaHitRow.pl_name ?? nasaHitRow.hostname ?? `Gaia ${safeId}`,
+      identifier: row.pl_name ?? row.hostname ?? `Gaia ${safeId}`,
       objectType: 'Confirmed Exoplanet',
       category: 'planet_confirmed',
       disposition: 'CONFIRMED',
       details: details.length > 0 ? details.join(' · ') : null,
-      separationArcsec: nasaSepArcsec,
+      separationArcsec: sep,
+    });
+    planets.push({
+      name: row.pl_name ?? row.hostname ?? `Gaia ${safeId} b`,
+      catalog: 'NASA Confirmed',
+      disposition: 'CONFIRMED',
+      discoveryMethod: row.discoverymethod ?? null,
+      discoveryYear: typeof row.disc_year === 'number' ? row.disc_year : null,
+      orbitalPeriodDays: typeof row.pl_orbper === 'number' ? row.pl_orbper : null,
+      radiusEarth: typeof row.pl_rade === 'number' ? row.pl_rade : null,
+      massEarth: typeof row.pl_bmasse === 'number' ? row.pl_bmasse : null,
+      equilibriumTempK: typeof row.pl_eqt === 'number' ? row.pl_eqt : null,
     });
   }
 
-  catalogHits.push(...dr4Hits, ...toiHits, ...koiHits, ...simbadResult.hits);
+  // Merge non-duplicate TESS TOI & Kepler KOI planets (skip if same period already in NASA Confirmed)
+  for (const extPlanet of [...toiResult.planets, ...koiResult.planets]) {
+    const dupPeriod =
+      extPlanet.orbitalPeriodDays !== null &&
+      planets.some(
+        (existing) =>
+          existing.orbitalPeriodDays !== null &&
+          Math.abs(existing.orbitalPeriodDays - extPlanet.orbitalPeriodDays!) /
+            Math.max(0.05, existing.orbitalPeriodDays) <
+            0.06
+      );
+    if (!dupPeriod) {
+      planets.push(extPlanet);
+    }
+  }
+  planets.sort((a, b) => (a.orbitalPeriodDays ?? 9e9) - (b.orbitalPeriodDays ?? 9e9));
+
+  catalogHits.push(...dr4Hits, ...toiResult.hits, ...koiResult.hits, ...simbadResult.hits);
 
   // Merge any named planet host or Gaia-BH designation into the star's designation list
   const extraDesig: string[] = [];
@@ -756,8 +1025,8 @@ export async function crossMatchNasaExoplanetArchive(
     }
   }
   if (nasaHitRow?.hostname) extraDesig.push(nasaHitRow.hostname);
-  for (const h of toiHits) extraDesig.push(h.identifier);
-  for (const h of koiHits) extraDesig.push(h.identifier);
+  for (const h of toiResult.hits) extraDesig.push(h.identifier);
+  for (const h of koiResult.hits) extraDesig.push(h.identifier);
 
   const designations = normalizeAndRankDesignations(
     [...extraDesig, ...simbadResult.designations],
@@ -777,6 +1046,7 @@ export async function crossMatchNasaExoplanetArchive(
         planetMassEarth: typeof nasaHitRow.pl_bmasse === 'number' ? nasaHitRow.pl_bmasse : null,
         equilibriumTempK: typeof nasaHitRow.pl_eqt === 'number' ? nasaHitRow.pl_eqt : null,
         separationArcsec: nasaSepArcsec,
+        planets,
         catalogHits,
         designations,
         gaiaDr4Checked: true,
@@ -794,6 +1064,7 @@ export async function crossMatchNasaExoplanetArchive(
         planetMassEarth: null,
         equilibriumTempK: null,
         separationArcsec: null,
+        planets,
         catalogHits,
         designations,
         gaiaDr4Checked: true,
@@ -804,37 +1075,196 @@ export async function crossMatchNasaExoplanetArchive(
   return match;
 }
 
-export async function fetchConfirmedPlanetGaiaIds(
-  limit = 22
-): Promise<Array<{ sourceId: string; planetName: string; discoveryMethod: string }>> {
-  const safeLimit = Math.min(Math.max(Math.round(limit), 4), 4000);
-  const magClause = safeLimit > 200 ? 'sy_gaiamag between 5.0 and 16.5' : 'sy_gaiamag between 7.0 and 14.5';
-  const periodClause = safeLimit > 200 ? 'pl_orbper between 0.3 and 400' : 'pl_orbper between 0.5 and 35';
-  const adql = `select top ${Math.min(6000, Math.round(safeLimit * 1.4))} gaia_dr3_id,pl_name,discoverymethod from pscomppars where gaia_dr3_id is not null and ${magClause} and ${periodClause} and discoverymethod in ('Transit','Radial Velocity','Astrometry') order by pl_rade desc`;
-  const rows = await queryNasaTap(adql);
-
-  const seen = new Set<string>();
-  const results: Array<{ sourceId: string; planetName: string; discoveryMethod: string }> = [];
-
-  for (const row of rows) {
-    const rawGaia = (row as Record<string, unknown>).gaia_dr3_id;
-    if (typeof rawGaia !== 'string') continue;
-    const match = rawGaia.match(/(\d{10,20})/);
-    if (!match) continue;
-    try {
-      const sourceId = validateSourceId(match[1]);
-      if (seen.has(sourceId)) continue;
-      seen.add(sourceId);
-      results.push({
-        sourceId,
-        planetName: typeof row.pl_name === 'string' ? row.pl_name : `NASA Host ${sourceId.slice(-6)}`,
-        discoveryMethod: typeof row.discoverymethod === 'string' ? row.discoverymethod : 'Transit',
-      });
-      if (results.length >= safeLimit) break;
-    } catch {
-      continue;
-    }
+/**
+ * Cross-matches each individually detected orbiting body (b, c, d...) against the known
+ * multi-planet catalog list AND official Gaia DR3/DR4 NSS / Transit flags so users can
+ * immediately distinguish Gaia/NASA-flagged companions from genuinely newly uncovered bodies.
+ */
+export function annotateBodiesWithCatalogMatches(
+  bodies: DetectedPlanetaryBody[] | undefined,
+  match: NasaExoplanetMatch | null | undefined,
+  star?: GaiaStarRecord | null
+): DetectedPlanetaryBody[] {
+  if (!bodies || bodies.length === 0) return [];
+  const catalogPlanets: KnownCatalogPlanet[] = [...(match?.planets ?? [])];
+  // Fallback for cached pre-multi-planet NasaExoplanetMatch rows
+  if (catalogPlanets.length === 0 && match?.matched && match.planetName) {
+    catalogPlanets.push({
+      name: match.planetName,
+      catalog: 'NASA Confirmed',
+      disposition: 'CONFIRMED',
+      discoveryMethod: match.discoveryMethod ?? null,
+      discoveryYear: match.discoveryYear ?? null,
+      orbitalPeriodDays: match.orbitalPeriodDays ?? null,
+      radiusEarth: match.planetRadiusEarth ?? null,
+      massEarth: match.planetMassEarth ?? null,
+      equilibriumTempK: match.equilibriumTempK ?? null,
+    });
   }
 
-  return results;
+  const relLabel = star?.release === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
+  const starNssOrbits =
+    star?.nssOrbits && star.nssOrbits.length > 0
+      ? star.nssOrbits
+      : star?.nssOrbit
+        ? [star.nssOrbit]
+        : [];
+
+  return bodies.map((body) => {
+    if (body.noveltyTag && body.matchedCatalogName) return body;
+    if (body.bodyType === 'dust_clump') {
+      return { ...body, noveltyTag: 'novel', matchedCatalogName: null };
+    }
+    if (body.periodDays && body.periodDays > 0 && catalogPlanets.length > 0) {
+      for (const cp of catalogPlanets) {
+        if (!cp.orbitalPeriodDays || cp.orbitalPeriodDays <= 0) continue;
+        const ratio = body.periodDays / cp.orbitalPeriodDays;
+        const isMatch =
+          Math.abs(ratio - 1) <= 0.08 ||
+          Math.abs(ratio - 2) <= 0.06 ||
+          Math.abs(ratio - 0.5) <= 0.04;
+        if (isMatch) {
+          return {
+            ...body,
+            noveltyTag: cp.disposition === 'CONFIRMED' ? 'known_confirmed' : 'known_candidate',
+            matchedCatalogName: cp.name,
+          };
+        }
+      }
+    }
+    // Single-planet compact remnant check against Gaia DR4 BH catalog hits
+    if (body.bodyType === 'compact_remnant') {
+      const bhHit = (match?.catalogHits ?? []).find((h) => h.category === 'compact_remnant');
+      if (bhHit) {
+        return { ...body, noveltyTag: 'known_confirmed', matchedCatalogName: bhHit.identifier };
+      }
+    }
+    // Check official Gaia DR3/DR4 NSS published orbits (SB1, Orbital, AstroSpectroSB1, nss_masses)
+    if (
+      (body.mechanism === 'rv_nss_orbit' || body.mechanism === 'astrometric_nss') &&
+      star
+    ) {
+      const matchedOrb =
+        body.periodDays != null
+          ? starNssOrbits.find(
+              (o) =>
+                o.periodDays != null &&
+                Math.abs(o.periodDays - body.periodDays!) / Math.max(0.05, o.periodDays) <= 0.06
+            )
+          : starNssOrbits[0];
+      if (matchedOrb) {
+        return {
+          ...body,
+          noveltyTag: 'known_candidate',
+          matchedCatalogName: `${relLabel} NSS (${matchedOrb.nssSolutionType || 'Orbit'})`,
+        };
+      }
+      if ((star.dr4ExoplanetProba ?? 0) >= 0.4 || (star.dr4LowMassProba ?? 0) >= 0.4) {
+        return {
+          ...body,
+          noveltyTag: 'known_candidate',
+          matchedCatalogName: 'Gaia DR4 nss_masses',
+        };
+      }
+    }
+    // Check official Gaia vari_planetary_transit catalog hint
+    if (
+      (body.mechanism === 'gaia_transit_catalog' || body.mechanism === 'transit_bls') &&
+      star?.gaiaTransitHint?.transitPeriodDays &&
+      body.periodDays != null
+    ) {
+      const ratio = body.periodDays / star.gaiaTransitHint.transitPeriodDays;
+      if (Math.abs(ratio - 1) <= 0.06) {
+        return {
+          ...body,
+          noveltyTag: 'known_candidate',
+          matchedCatalogName: `${relLabel} vari_planetary_transit`,
+        };
+      }
+    }
+    return { ...body, noveltyTag: 'novel', matchedCatalogName: null };
+  });
+}
+
+export interface ConfirmedPlanetHostSeed {
+  sourceId: string;
+  planetName: string;
+  hostName: string;
+  discoveryMethod: string;
+  planetCount: number;
+  hasTtv: boolean;
+}
+
+export async function fetchConfirmedPlanetGaiaIds(
+  limit = 22
+): Promise<ConfirmedPlanetHostSeed[]> {
+  const safeLimit = Math.min(Math.max(Math.round(limit), 4), 4000);
+  const magClause = safeLimit > 200 ? 'sy_gaiamag between 5.0 and 16.5' : 'sy_gaiamag between 6.5 and 15.0';
+  const periodClause = safeLimit > 200 ? 'pl_orbper between 0.3 and 600' : 'pl_orbper between 0.5 and 60';
+
+  // Reserve ~38% of NASA host seeds for verified multi-planet systems (sy_pnum >= 2, prioritizing
+  // high-multiplicity & TTV systems) so the neural network trains on real multi-planet architectures
+  const multiTarget = Math.max(4, Math.round(safeLimit * 0.38));
+  const singleTarget = Math.max(4, safeLimit - multiTarget);
+
+  const multiAdql = `select top ${Math.min(2500, Math.round(multiTarget * 2.5))} gaia_dr3_id,hostname,pl_name,discoverymethod,sy_pnum,ttv_flag from pscomppars where gaia_dr3_id is not null and sy_pnum >= 2 and ${magClause} and discoverymethod in ('Transit','Radial Velocity','Astrometry') order by sy_pnum desc, ttv_flag desc, sy_gaiamag asc`;
+  const singleAdql = `select top ${Math.min(5000, Math.round(singleTarget * 1.5))} gaia_dr3_id,hostname,pl_name,discoverymethod,sy_pnum,ttv_flag from pscomppars where gaia_dr3_id is not null and ${magClause} and ${periodClause} and discoverymethod in ('Transit','Radial Velocity','Astrometry') order by pl_rade desc`;
+
+  const [multiRows, singleRows] = await Promise.all([
+    queryNasaTap(multiAdql).catch(() => [] as Record<string, unknown>[]),
+    queryNasaTap(singleAdql).catch(() => [] as Record<string, unknown>[]),
+  ]);
+
+  const seen = new Set<string>();
+  const parseRows = (
+    rows: ReadonlyArray<NasaPsCompRow | Record<string, unknown>>,
+    maxOut: number
+  ): ConfirmedPlanetHostSeed[] => {
+    const out: ConfirmedPlanetHostSeed[] = [];
+    for (const rawRow of rows) {
+      const row = rawRow as Record<string, unknown>;
+      const rawGaia = row.gaia_dr3_id;
+      if (typeof rawGaia !== 'string') continue;
+      const match = rawGaia.match(/(\d{10,20})/);
+      if (!match) continue;
+      try {
+        const sourceId = validateSourceId(match[1]);
+        if (seen.has(sourceId)) continue;
+        seen.add(sourceId);
+        const pnumRaw = Number(row.sy_pnum);
+        const planetCount = Number.isFinite(pnumRaw) && pnumRaw >= 1 ? Math.round(pnumRaw) : 1;
+        const hostName =
+          typeof row.hostname === 'string' && row.hostname.trim()
+            ? row.hostname.trim()
+            : `NASA Host ${sourceId.slice(-6)}`;
+        out.push({
+          sourceId,
+          hostName,
+          planetName: typeof row.pl_name === 'string' ? row.pl_name : hostName,
+          discoveryMethod: typeof row.discoverymethod === 'string' ? row.discoverymethod : 'Transit',
+          planetCount,
+          hasTtv: Number(row.ttv_flag) === 1,
+        });
+        if (out.length >= maxOut) break;
+      } catch {
+        continue;
+      }
+    }
+    return out;
+  };
+
+  const multiHosts = parseRows(multiRows, multiTarget);
+  const singleHosts = parseRows(singleRows, safeLimit - multiHosts.length);
+
+  // Interleave multi-planet & single-planet hosts so even small wave harvests stay balanced
+  const interleaved: ConfirmedPlanetHostSeed[] = [];
+  let mi = 0;
+  let si = 0;
+  while (interleaved.length < safeLimit && (mi < multiHosts.length || si < singleHosts.length)) {
+    if (mi < multiHosts.length) interleaved.push(multiHosts[mi++]);
+    if (si < singleHosts.length && interleaved.length < safeLimit) interleaved.push(singleHosts[si++]);
+    if (si < singleHosts.length && interleaved.length < safeLimit) interleaved.push(singleHosts[si++]);
+  }
+
+  return interleaved;
 }

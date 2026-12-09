@@ -11,7 +11,15 @@ import {
   ExternalLink,
   MessageSquare,
 } from 'lucide-react';
-import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
+import {
+  api,
+  classToneText,
+  detectionMethodToneText,
+  fmt,
+  formatClassLabel,
+  formatDetectionMethodLabel,
+  formatNoveltyLabel,
+} from '../lib/api.ts';
 import { describeSpectralType, formatDistanceCompact } from '../shared/astro.ts';
 import type { CandidateSummary, ExternalCatalogHit, TriageStatus } from '../shared/types.ts';
 import { FieldLabel, SettingTip } from './InfoTooltip.tsx';
@@ -34,11 +42,13 @@ interface SavedFilterState {
   triageStatus: string;
   minMultiplicity: number;
   multiHitOnly: boolean;
+  multiPlanetOnly: boolean;
   minScore: number;
   minConfidence: number;
   sortBy: string;
   sortDir: 'asc' | 'desc';
   search: string;
+  resultLimit: number;
 }
 
 function loadSavedFilters(): Partial<SavedFilterState> {
@@ -131,11 +141,13 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
   const [triageStatus, setTriageStatus] = useState(saved.triageStatus ?? 'all');
   const [minMultiplicity, setMinMultiplicity] = useState(saved.minMultiplicity ?? 1);
   const [multiHitOnly, setMultiHitOnly] = useState(saved.multiHitOnly ?? false);
+  const [multiPlanetOnly, setMultiPlanetOnly] = useState(saved.multiPlanetOnly ?? false);
   const [minScore, setMinScore] = useState(saved.minScore ?? 0);
   const [minConfidence, setMinConfidence] = useState(saved.minConfidence ?? 0);
   const [sortBy, setSortBy] = useState(saved.sortBy ?? 'confidence');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>(saved.sortDir ?? 'desc');
   const [search, setSearch] = useState(saved.search ?? '');
+  const [resultLimit, setResultLimit] = useState<number>(saved.resultLimit ?? 1000);
 
   // Selection, deletion confirmation & right-click context menu state
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
@@ -159,11 +171,13 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
         triageStatus,
         minMultiplicity,
         multiHitOnly,
+        multiPlanetOnly,
         minScore,
         minConfidence,
         sortBy,
         sortDir,
         search,
+        resultLimit,
       };
       sessionStorage.setItem(FILTER_STATE_KEY, JSON.stringify(payload));
     } catch {
@@ -176,11 +190,13 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
     triageStatus,
     minMultiplicity,
     multiHitOnly,
+    multiPlanetOnly,
     minScore,
     minConfidence,
     sortBy,
     sortDir,
     search,
+    resultLimit,
   ]);
 
   // Dismiss floating context menu on outside click / scroll / Escape
@@ -234,11 +250,13 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
         triageStatus,
         minMultiplicity: minMultiplicity > 1 ? minMultiplicity : undefined,
         multiHitOnly,
+        multiPlanetOnly,
         minScore,
         minConfidence: minConfidence > 0 ? minConfidence : undefined,
         sortBy,
         sortDir,
         search,
+        limit: resultLimit,
       });
       setCandidates(rows);
       onDiscoveryListChanged?.(rows.map((r) => r.id));
@@ -255,11 +273,13 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
     triageStatus,
     minMultiplicity,
     multiHitOnly,
+    multiPlanetOnly,
     minScore,
     minConfidence,
     sortBy,
     sortDir,
     search,
+    resultLimit,
     onDiscoveryListChanged,
   ]);
 
@@ -393,6 +413,7 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
     if (minConfidence > 0) qs.set('minConfidence', String(minConfidence));
     if (minMultiplicity > 1) qs.set('minMultiplicity', String(minMultiplicity));
     if (multiHitOnly) qs.set('multiHitOnly', 'true');
+    if (multiPlanetOnly) qs.set('multiPlanetOnly', 'true');
     qs.set('sortBy', sortBy);
     qs.set('sortDir', sortDir);
     return `/api/candidates/export?${qs.toString()}`;
@@ -479,6 +500,21 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
               }`}
             >
               Multi-Hit Only (2+ Flags)
+            </button>
+          </SettingTip>
+          <SettingTip
+            title="Multi-Planet / Multi-Body Systems (2+)"
+            tip="Shows only host stars where 2 or more distinct orbiting planetary/substellar bodies (b, c, d...) were detected across iterative BLS passes, Gaia NSS astrometry/RV, TTVs, or outer RV/RUWE excesses."
+          >
+            <button
+              onClick={() => setMultiPlanetOnly((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                multiPlanetOnly
+                  ? 'bg-cyan-500 text-slate-950 font-semibold'
+                  : 'border border-[#1C2633] bg-[#070B10] text-cyan-300 hover:border-cyan-500/60'
+              }`}
+            >
+              Multi-Planet (2+ Bodies)
             </button>
           </SettingTip>
         </div>
@@ -693,8 +729,23 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
                   : `Remove Dismissed${dismissedCountInView > 0 ? ` (${dismissedCountInView})` : ''}`}
               </span>
             </button>
+            <div className="inline-flex items-center gap-1.5 font-mono text-[11px]">
+              <span className="text-slate-400">Limit:</span>
+              <select
+                value={resultLimit}
+                onChange={(e) => setResultLimit(Number(e.target.value))}
+                aria-label="Maximum targets displayed"
+                className="border border-[#1C2633] bg-[#05070A] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value={250}>250</option>
+                <option value={500}>500</option>
+                <option value={1000}>1,000</option>
+                <option value={2500}>2,500</option>
+                <option value={5000}>5,000</option>
+              </select>
+            </div>
             <span className="font-mono tabular-nums">
-              {candidates.length} unique targets · Right-click any row for new tab
+              {candidates.length.toLocaleString()} unique targets · Right-click any row for new tab
             </span>
           </div>
         </div>
@@ -914,6 +965,26 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
                             <span className="text-slate-300">STOLAS Reviewed</span>
                           </>
                         )}
+                        {(c.planetCount ?? 0) >= 2 && (
+                          <>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-cyan-300">
+                              {c.planetCount} orbiting bodies
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                        <span className="uppercase tracking-wider text-slate-500">Method:</span>
+                        <span className={`font-semibold ${detectionMethodToneText(c.detectionMethod)}`}>
+                          {formatDetectionMethodLabel(c.detectionMethod)}
+                        </span>
+                        {(c.detectionMethods?.length ?? 0) > 1 && (
+                          <span className="text-slate-500">
+                            (+{(c.detectionMethods?.length ?? 1) - 1} more channel
+                            {(c.detectionMethods?.length ?? 1) - 1 === 1 ? '' : 's'})
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 line-clamp-1 text-[11px] text-slate-400">{c.summaryHypothesis}</p>
                     </td>
@@ -973,7 +1044,15 @@ export const DiscoveriesView: React.FC<DiscoveriesViewProps> = ({
 
                     <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-200">
                       <div>{fmt(c.orbitalPeriodDays, 4, ' d')}</div>
-                      <div className="text-[11px] text-slate-500">SNR {c.blsSnr.toFixed(1)}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {c.blsSnr > 0
+                          ? `BLS SNR ${c.blsSnr.toFixed(1)}`
+                          : c.detectionMethod?.startsWith('rv_nss_orbit')
+                            ? 'RV Orbit (NSS)'
+                            : c.detectionMethod?.startsWith('astrometric_nss')
+                              ? 'Astrometric (NSS)'
+                              : 'No BLS'}
+                      </div>
                     </td>
 
                     <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-200">

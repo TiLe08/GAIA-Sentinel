@@ -117,6 +117,8 @@ export interface GaiaStarRecord {
   hasXpSampled: boolean;
   hasRvs: boolean;
   nssOrbit: NssOrbitData | null;
+  /** All distinct Gaia NSS orbital solutions when a star has multiple orbits (e.g. Astrometric + SB1 or DR4 multiplicity) */
+  nssOrbits?: NssOrbitData[];
   gaiaTransitHint: GaiaTransitHint | null;
   coMovingCompanions?: StellarCompanionComponent[];
   // Gaia DR4 dedicated catalog enrichments (nss_masses, nss_multiplicity, vari_compact_companion)
@@ -163,6 +165,66 @@ export interface BinaryVettingMetrics {
   compactObjectClass: 'none' | 'white_dwarf_or_ns' | 'neutron_star_candidate' | 'black_hole_candidate';
   verdict: 'planet_consistent' | 'ordinary_binary_rejected' | 'compact_binary_elevated' | 'inconclusive';
   notes: string[];
+}
+
+export type BodyDetectionMechanism =
+  | 'transit_bls'
+  | 'transit_bls_multipass'
+  | 'gaia_transit_catalog'
+  | 'rv_nss_orbit'
+  | 'astrometric_nss'
+  | 'multi_mechanism'
+  | 'ttv_perturber'
+  | 'rv_excess_outer'
+  | 'astrometric_ruwe_outer'
+  | 'dust_clump'
+  | 'catalog_external';
+
+export interface DetectedPlanetaryBody {
+  /** Standard exoplanet/companion letter designation sorted innermost -> outermost ('b', 'c', 'd', ...) */
+  designation: string;
+  bodyType: 'planet' | 'brown_dwarf' | 'compact_remnant' | 'dust_clump';
+  mechanism: BodyDetectionMechanism;
+  /** Additional corroborating mechanisms if the same period was confirmed across channels (e.g. Transit + RV) */
+  corroboratingMechanisms?: BodyDetectionMechanism[];
+  /** BLS search pass number (1 = primary transit, 2..4 = iterative masked secondary transits) */
+  blsPassIndex?: number | null;
+  periodDays: number | null;
+  epochBjd: number | null;
+  eccentricity: number | null;
+  semiMajorAxisAu: number | null;
+  radiusEarth: number | null;
+  radiusJupiter: number | null;
+  massMinEarth: number | null;
+  massMaxEarth: number | null;
+  massSolar: number | null;
+  massJupiter: number | null;
+  /** Bulk density in g/cm^3 when BOTH transit radius and dynamical mass are measured */
+  bulkDensityGCm3?: number | null;
+  transitDepthPpm: number | null;
+  transitDurationHours: number | null;
+  snrOrSignificance: number;
+  significanceUnit: 'SNR' | 'NSS_sig' | 'TTV_sigma' | 'RV_sigma' | 'RUWE' | 'Dip_score' | 'Catalog';
+  equilibriumTempK: number | null;
+  equilibriumTempC: number | null;
+  insolationEarth: number | null;
+  habitableZoneStatus: 'Hot Interior' | 'Habitable Zone' | 'Cold Exterior' | null;
+  vettingStatus: 'planet_consistent' | 'tentative_perturber' | 'brown_dwarf' | 'compact_remnant' | 'dust_structure';
+  /** Per-body cross-match against known NASA / TESS / Kepler planet periods */
+  noveltyTag?: 'novel' | 'known_confirmed' | 'known_candidate';
+  matchedCatalogName?: string | null;
+  summary: string;
+}
+
+export interface TtvAnalysisResult {
+  analyzed: boolean;
+  transitEpochsMeasured: number;
+  ttvRmsMinutes: number | null;
+  maxOminusCMinutes: number | null;
+  significanceSigma: number;
+  perturberFlagged: boolean;
+  epochResiduals?: Array<{ epochIndex: number; expectedTime: number; oMinusCMinutes: number }>;
+  note: string;
 }
 
 export interface PhysicalEstimates {
@@ -214,11 +276,15 @@ export interface DspAnalysisResult {
   spectralAnalysis: SpectralAnalysisResult;
   multipleSystem: MultipleSystemAnalysis;
   physicalEstimates: PhysicalEstimates;
+  /** All distinct orbiting substellar/compact/dust bodies detected across all mechanisms (sorted innermost -> outermost as b, c, d...) */
+  detectedBodies?: DetectedPlanetaryBody[];
+  /** Transit Timing Variation (TTV) residual analysis on primary transiting planet for unseen perturbers */
+  ttvAnalysis?: TtvAnalysisResult;
   dspAnomalyScore: number; // 0..100
   primaryClass: AnomalyClass;
   detectedCategories: AnomalyClass[];
   summaryHypothesis: string;
-  featureVector: number[]; // 24-dim normalized vector for MLP
+  featureVector: number[]; // 36-dim normalized vector for MLP (backward-compatible with 32-dim models)
 }
 
 export interface ExternalCatalogHit {
@@ -227,6 +293,9 @@ export interface ExternalCatalogHit {
     | 'Gaia DR4 BH'
     | 'Gaia DR4 Compact'
     | 'Gaia DR4 Planet'
+    | 'Gaia DR4 NSS'
+    | 'Gaia DR3 NSS'
+    | 'Gaia Transit'
     | 'TESS TOI'
     | 'Kepler KOI'
     | 'SIMBAD';
@@ -246,6 +315,18 @@ export interface ExternalCatalogHit {
   separationArcsec?: number | null;
 }
 
+export interface KnownCatalogPlanet {
+  name: string;
+  catalog: 'NASA Confirmed' | 'TESS TOI' | 'Kepler KOI';
+  disposition: 'CONFIRMED' | 'CANDIDATE';
+  discoveryMethod: string | null;
+  discoveryYear: number | null;
+  orbitalPeriodDays: number | null;
+  radiusEarth: number | null;
+  massEarth: number | null;
+  equilibriumTempK: number | null;
+}
+
 export interface NasaExoplanetMatch {
   matched: boolean;
   matchMethod: 'gaia_id' | 'cone_search' | 'none';
@@ -258,6 +339,8 @@ export interface NasaExoplanetMatch {
   planetMassEarth: number | null;
   equilibriumTempK: number | null;
   separationArcsec: number | null;
+  /** Full list of ALL confirmed planets / TOIs / KOIs known to orbit this host star */
+  planets?: KnownCatalogPlanet[];
   catalogHits?: ExternalCatalogHit[];
   /** Known cross-catalogue designations for the host star (HD, HIP, HR, Bayer/Flamsteed, GJ, TYC, TIC, 2MASS, etc.) */
   designations?: string[];
@@ -286,6 +369,14 @@ export interface CandidateSummary {
   detectedCategories: AnomalyClass[];
   multiplicityOrder: number;
   multiplicityLabel: string;
+  /** Number of distinct orbiting planetary/substellar bodies detected around this host star */
+  planetCount?: number;
+  /** Primary discovery / detection method used by our pipeline (e.g. transit_bls, rv_nss_orbit, astrometric_nss) */
+  detectionMethod?: string;
+  /** All distinct detection methods active across detected bodies */
+  detectionMethods?: string[];
+  /** Official Gaia DR3/DR4 catalog flags present on the host star (e.g. 'Gaia DR4 NSS (SB1)') */
+  gaiaFlags?: string[];
   noveltyStatus: NoveltyStatus;
   triageStatus: TriageStatus;
   dspScore: number;
@@ -404,6 +495,7 @@ export interface MlSeedProgress {
     stoppedEarly: boolean;
     breakdown: {
       confirmedPlanets: number;
+      multiPlanetHosts?: number;
       compactBinaries: number;
       eclipsingBinaries: number;
       variableDecoys: number;
@@ -621,7 +713,17 @@ export interface ObservatoryCrossCheckResult {
     w2?: number | null;
     w3?: number | null;
     w4?: number | null;
+    w1Snr?: number | null;
+    w2Snr?: number | null;
+    w3Snr?: number | null;
+    w4Snr?: number | null;
+    phQual?: string | null;
+    ccFlags?: string | null;
+    w3Reliable?: boolean;
+    w4Reliable?: boolean;
+    w4UpperLimit?: boolean;
     w1MinusW2?: number | null;
+    w1MinusW3?: number | null;
     w1MinusW4?: number | null;
     error?: string;
   };

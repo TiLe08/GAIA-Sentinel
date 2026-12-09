@@ -8,7 +8,12 @@ import {
   parseSpectrumRows,
 } from './gaiaClient.ts';
 import { predictWithActiveModel } from './mlEngine.ts';
-import { crossMatchNasaExoplanetArchive, deriveNoveltyStatus } from './nasaClient.ts';
+import {
+  annotateBodiesWithCatalogMatches,
+  crossMatchNasaExoplanetArchive,
+  deriveNoveltyStatus,
+  mergeGaiaCatalogHits,
+} from './nasaClient.ts';
 import { runObservatoryCrossCheck } from './observatoryCrossCheck.ts';
 import type {
   CandidateDetail,
@@ -86,13 +91,33 @@ function mergeStarMetadata(
     newlyFilled.push(`${donor.dr4RelatedSourceIds.length} DR4 related IDs`);
   }
 
-  if (!next.nssOrbit && donor.nssOrbit) {
-    next.nssOrbit = donor.nssOrbit;
-    addedItems.push(
-      `${label}: NSS ${donor.nssOrbit.nssSolutionType} orbit${
-        donor.nssOrbit.periodDays ? ` (P=${donor.nssOrbit.periodDays.toFixed(2)} d)` : ''
-      }`
-    );
+  const donorOrbits = donor.nssOrbits && donor.nssOrbits.length > 0 ? donor.nssOrbits : donor.nssOrbit ? [donor.nssOrbit] : [];
+  if (donorOrbits.length > 0) {
+    const existingOrbits = [...(next.nssOrbits ?? (next.nssOrbit ? [next.nssOrbit] : []))];
+    let addedOrbCount = 0;
+    for (const orb of donorOrbits) {
+      if (!orb.periodDays || orb.periodDays <= 0) continue;
+      const dup = existingOrbits.some(
+        (ex) =>
+          ex.periodDays !== null &&
+          Math.abs(ex.periodDays - orb.periodDays!) / Math.max(0.1, ex.periodDays) < 0.03 &&
+          ex.nssSolutionType === orb.nssSolutionType
+      );
+      if (!dup) {
+        existingOrbits.push(orb);
+        addedOrbCount++;
+      }
+    }
+    if (addedOrbCount > 0) {
+      existingOrbits.sort((a, b) => (b.significance ?? 0) - (a.significance ?? 0));
+      next.nssOrbits = existingOrbits;
+      next.nssOrbit = existingOrbits[0];
+      addedItems.push(
+        `${label}: +${addedOrbCount} NSS orbit solution${addedOrbCount === 1 ? '' : 's'} (${existingOrbits
+          .map((o) => `${o.nssSolutionType} P=${o.periodDays?.toFixed(1) ?? '?'} d`)
+          .join(', ')})`
+      );
+    }
   }
   if (!next.gaiaTransitHint && donor.gaiaTransitHint) {
     next.gaiaTransitHint = donor.gaiaTransitHint;
@@ -238,42 +263,9 @@ export async function enrichCandidateFromAllSources(detail: CandidateDetail): Pr
     );
   }
 
-  if (!star.gaiaTransitHint) {
-    const missionWithPeriod = crossCheck.nasaMissions.records.find(
-      (r) => r.periodDays != null && r.periodDays > 0
-    );
-    if (missionWithPeriod && missionWithPeriod.periodDays) {
-      let estDepthMmags: number | null = null;
-      if (missionWithPeriod.radiusEarth != null && missionWithPeriod.radiusEarth > 0) {
-        const rStarEarth = Math.max(0.15, star.radiusSolar ?? 1.0) * 109.1;
-        const depthFrac = Math.pow(missionWithPeriod.radiusEarth / rStarEarth, 2);
-        if (Number.isFinite(depthFrac) && depthFrac > 0) {
-          estDepthMmags = Number((depthFrac * 1085.7).toFixed(4));
-        }
-      }
-      star.gaiaTransitHint = {
-        transitPeriodDays: missionWithPeriod.periodDays,
-        transitReferenceTime: null,
-        transitDurationHours: null,
-        transitDepthMmags: estDepthMmags,
-        numInTransit: null,
-      };
-      addedItems.push(
-        `${missionWithPeriod.mission} (${missionWithPeriod.identifier}): injected transit period P=${missionWithPeriod.periodDays.toFixed(4)} d`
-      );
-    } else if (nasaMatch.matched && nasaMatch.orbitalPeriodDays && nasaMatch.orbitalPeriodDays > 0) {
-      star.gaiaTransitHint = {
-        transitPeriodDays: nasaMatch.orbitalPeriodDays,
-        transitReferenceTime: null,
-        transitDurationHours: null,
-        transitDepthMmags: null,
-        numInTransit: null,
-      };
-      addedItems.push(
-        `NASA Exoplanet Archive (${nasaMatch.planetName ?? 'confirmed'}): injected orbital period P=${nasaMatch.orbitalPeriodDays.toFixed(4)} d`
-      );
-    }
-  }
+  // Note: Do NOT inject unvetted or non-transiting external catalog periods into star.gaiaTransitHint
+  // before epoch photometry is fetched; external periods must only guide BLS on actual light curves
+  // and must never fabricate a phantom transiting planet on stars without epoch photometry.
 
   // Phase 3: Cross-Release Gaia DataLink / ESA CDN77 deep product fetch (epoch photometry, XP/RVS spectra) + Co-moving companions
   const productTasks: Array<Promise<void>> = [];
@@ -383,24 +375,83 @@ export async function enrichCandidateFromAllSources(detail: CandidateDetail): Pr
   if (crossCheck.allWise.matched) {
     const wiseSummary = [
       crossCheck.allWise.w1 != null ? `W1=${crossCheck.allWise.w1.toFixed(2)}` : null,
-      crossCheck.allWise.w1MinusW4 != null ? `W1-W4=${crossCheck.allWise.w1MinusW4.toFixed(2)}` : null,
+      crossCheck.allWise.w1MinusW2 != null ? `W1-W2=${crossCheck.allWise.w1MinusW2.toFixed(2)}` : null,
+      crossCheck.allWise.w4Reliable && crossCheck.allWise.w1MinusW4 != null
+        ? `W1-W4=${crossCheck.allWise.w1MinusW4.toFixed(2)} (SNR ${crossCheck.allWise.w4Snr?.toFixed(1) ?? '—'})`
+        : crossCheck.allWise.w4UpperLimit
+          ? `W4=upper-limit (excluded)`
+          : null,
     ]
       .filter(Boolean)
       .join(', ');
     if (wiseSummary) {
-      addedItems.push(`IRSA AllWISE Mid-IR: ${wiseSummary} mag (fed into SED & dust vetting)`);
+      addedItems.push(`IRSA AllWISE Mid-IR: ${wiseSummary} mag (vetted for SNR & upper limits)`);
+    }
+  }
+
+  // Only pass an external transit period hint if we ACTUALLY have Gaia epoch photometry (>= 12 epochs)
+  // AND the external record is a non-false-positive transiting planet/candidate (never RV-only or FP/EB!).
+  const isVettedTransitDisposition = (disp: string | null | undefined): boolean => {
+    const u = (disp ?? '').toUpperCase().trim();
+    if (!u) return false;
+    if (/^(FP|FA|EB|APC|FALSE|REFUTED|NOT)/i.test(u)) return false;
+    return /^(CP|KP|PC|CONFIRMED|CANDIDATE)/i.test(u);
+  };
+  let externalTransitHintApplied = false;
+  const originalGaiaTransitHint = star.gaiaTransitHint;
+  if (!star.gaiaTransitHint && star.epochPhotometry.length >= 12) {
+    const validMission = crossCheck.nasaMissions.records.find(
+      (r) => r.periodDays != null && r.periodDays > 0 && isVettedTransitDisposition(r.disposition)
+    );
+    if (validMission && validMission.periodDays) {
+      star.gaiaTransitHint = {
+        transitPeriodDays: validMission.periodDays,
+        transitReferenceTime: null,
+        transitDurationHours: null,
+        transitDepthMmags: null,
+        numInTransit: null,
+      };
+      externalTransitHintApplied = true;
+      addedItems.push(
+        `${validMission.mission} (${validMission.identifier}, ${validMission.disposition}): guided BLS search around P=${validMission.periodDays.toFixed(4)} d`
+      );
+    } else if (
+      nasaMatch.matched &&
+      nasaMatch.orbitalPeriodDays &&
+      nasaMatch.orbitalPeriodDays > 0 &&
+      /transit/i.test(nasaMatch.discoveryMethod ?? '')
+    ) {
+      star.gaiaTransitHint = {
+        transitPeriodDays: nasaMatch.orbitalPeriodDays,
+        transitReferenceTime: null,
+        transitDurationHours: null,
+        transitDepthMmags: null,
+        numInTransit: null,
+      };
+      externalTransitHintApplied = true;
+      addedItems.push(
+        `NASA Exoplanet Archive (${nasaMatch.planetName ?? 'confirmed'}, Transit): guided BLS search around P=${nasaMatch.orbitalPeriodDays.toFixed(4)} d`
+      );
     }
   }
 
   star.fetchedAt = new Date().toISOString();
   star.dataSource = 'esa_live';
 
-  // Phase 4: Re-run full Multi-Modal DSP + AllWISE mid-IR dust integration + Neural ML + Novelty status
+  // Compute baseline-adaptive optimal BLS upper period bound & detrending window
+  let adaptiveMaxP = 60;
+  if (star.epochPhotometry.length >= 12) {
+    const times = star.epochPhotometry.map((p) => p.time).sort((a, b) => a - b);
+    const baseline = Math.max(10, times[times.length - 1] - times[0]);
+    adaptiveMaxP = Math.max(15, Math.min(200, Math.round(baseline * 0.75)));
+  }
+
+  // Phase 4: Re-run full Multi-Modal DSP + Vetted AllWISE mid-IR integration + Neural ML + Gaia-Flag-Aware Novelty
   const dsp = runMultiModalDsp(star, {
     detrendSigma: 3.5,
     detrendWindow: 35,
     blsMinPeriodDays: 0.4,
-    blsMaxPeriodDays: 20,
+    blsMaxPeriodDays: adaptiveMaxP,
     channels: {
       photometry: true,
       rvAndOrbits: true,
@@ -410,28 +461,77 @@ export async function enrichCandidateFromAllSources(detail: CandidateDetail): Pr
     },
   });
 
-  // Integrate live AllWISE mid-IR dust excess directly into DSP spectral analysis & vetting notes
+  // Restore original star.gaiaTransitHint if an external search hint didn't belong to Gaia's own catalog
+  if (externalTransitHintApplied) {
+    star.gaiaTransitHint = originalGaiaTransitHint;
+  }
+
+  const enrichedNasaMatch = mergeGaiaCatalogHits(nasaMatch, star);
+  dsp.detectedBodies = annotateBodiesWithCatalogMatches(dsp.detectedBodies, enrichedNasaMatch, star);
+
+  // Integrate ONLY vetted, high-SNR AllWISE mid-IR detections (never W4 upper limits!)
+  // If the star hosts a brown dwarf or cool M-dwarf companion without photometric dust dimming,
+  // attribute mild/moderate IR excess to the companion's thermal emission rather than fabricating a dust belt.
   if (crossCheck.allWise.matched) {
-    const w14 = crossCheck.allWise.w1MinusW4;
+    const w14 = crossCheck.allWise.w4Reliable ? crossCheck.allWise.w1MinusW4 : null;
+    const w13 = crossCheck.allWise.w3Reliable ? crossCheck.allWise.w1MinusW3 : null;
     const w12 = crossCheck.allWise.w1MinusW2;
-    if (w14 != null && w14 > 0.6) {
-      const wiseIrIndex = Number(Math.min(1.5, Math.max(0, (w14 - 0.35) / 1.8)).toFixed(3));
-      if (wiseIrIndex > dsp.spectralAnalysis.infraredExcessIndex) {
-        dsp.spectralAnalysis.infraredExcessIndex = wiseIrIndex;
+    const w4Snr = crossCheck.allWise.w4Snr ?? 0;
+    const hasBrownDwarf =
+      dsp.primaryClass === 'brown_dwarf' ||
+      dsp.detectedCategories.includes('brown_dwarf') ||
+      (dsp.detectedBodies ?? []).some((b) => b.bodyType === 'brown_dwarf');
+    const hasPhotometricDipping = dsp.aperiodicDipScore >= 40;
+
+    if (w14 != null && w14 > 0.8) {
+      if (hasBrownDwarf && !hasPhotometricDipping && w14 < 2.2) {
+        dsp.binaryVetting.notes.push(
+          `Moderate AllWISE mid-IR color (W1-W4 = ${w14.toFixed(2)} mag, W4 SNR ${w4Snr.toFixed(1)}) is consistent with thermal infrared emission from the orbiting brown dwarf rather than an independent circumstellar dust belt.`
+        );
+      } else {
+        const wiseIrIndex = Number(Math.min(1.5, Math.max(0, (w14 - 0.5) / 1.8)).toFixed(3));
+        if (wiseIrIndex > dsp.spectralAnalysis.infraredExcessIndex) {
+          dsp.spectralAnalysis.infraredExcessIndex = wiseIrIndex;
+        }
+        dsp.binaryVetting.notes.push(
+          `Vetted AllWISE mid-IR excess (W1-W4 = ${w14.toFixed(2)} mag, W4 SNR ${w4Snr.toFixed(1)}, qual ${crossCheck.allWise.phQual ?? '—'}) corroborates warm circumstellar dust/debris emission.`
+        );
+        const dustThreshold = hasBrownDwarf ? 2.2 : 1.4;
+        if (w4Snr >= 5.0 && w14 > dustThreshold && !dsp.detectedCategories.includes('dust_dipper')) {
+          dsp.detectedCategories.push('dust_dipper');
+        }
       }
+    } else if (w13 != null && w13 > 0.55) {
+      if (hasBrownDwarf && !hasPhotometricDipping) {
+        dsp.binaryVetting.notes.push(
+          `Mild AllWISE 12 μm excess (W1-W3 = ${w13.toFixed(2)} mag) is consistent with infrared glow from the brown dwarf companion.`
+        );
+      } else {
+        const wiseIrIndex = Number(Math.min(1.1, Math.max(0, (w13 - 0.35) * 0.9)).toFixed(3));
+        if (wiseIrIndex > dsp.spectralAnalysis.infraredExcessIndex) {
+          dsp.spectralAnalysis.infraredExcessIndex = wiseIrIndex;
+        }
+        dsp.binaryVetting.notes.push(
+          `Vetted AllWISE 12 μm excess (W1-W3 = ${w13.toFixed(2)} mag, W3 SNR ${crossCheck.allWise.w3Snr?.toFixed(1) ?? '—'}) suggests warm dust or a cool companion.`
+        );
+      }
+    } else if (w12 != null && w12 > 0.28) {
+      if (hasBrownDwarf && !hasPhotometricDipping) {
+        dsp.binaryVetting.notes.push(
+          `Mild AllWISE near-IR color (W1-W2 = ${w12.toFixed(2)} mag) is consistent with thermal emission from the orbiting brown dwarf companion.`
+        );
+      } else {
+        const wiseIrIndex = Number(Math.min(0.8, Math.max(0, (w12 - 0.15) * 0.85)).toFixed(3));
+        if (wiseIrIndex > dsp.spectralAnalysis.infraredExcessIndex) {
+          dsp.spectralAnalysis.infraredExcessIndex = wiseIrIndex;
+        }
+        dsp.binaryVetting.notes.push(
+          `AllWISE near/mid-IR color (W1-W2 = ${w12.toFixed(2)} mag) indicates warm circumstellar material or a cool unresolved companion.`
+        );
+      }
+    } else if (crossCheck.allWise.w4UpperLimit) {
       dsp.binaryVetting.notes.push(
-        `AllWISE mid-IR excess (W1-W4 = ${w14.toFixed(2)} mag) corroborates warm circumstellar dust/debris emission.`
-      );
-      if (w14 > 1.0 && !dsp.detectedCategories.includes('dust_dipper')) {
-        dsp.detectedCategories.push('dust_dipper');
-      }
-    } else if (w12 != null && w12 > 0.25) {
-      const wiseIrIndex = Number(Math.min(1.2, Math.max(0, w12 * 0.9)).toFixed(3));
-      if (wiseIrIndex > dsp.spectralAnalysis.infraredExcessIndex) {
-        dsp.spectralAnalysis.infraredExcessIndex = wiseIrIndex;
-      }
-      dsp.binaryVetting.notes.push(
-        `AllWISE near/mid-IR excess (W1-W2 = ${w12.toFixed(2)} mag) indicates warm circumstellar material or cool companion.`
+        `AllWISE W4 (22 μm) is an undetected upper limit (qual ${crossCheck.allWise.phQual ?? 'U'}, SNR ${crossCheck.allWise.w4Snr?.toFixed(1) ?? '<2'}) — properly excluded so noise cannot mimic a dust belt.`
       );
     }
   }
@@ -440,12 +540,12 @@ export async function enrichCandidateFromAllSources(detail: CandidateDetail): Pr
   saveCachedStar(star);
 
   const mlScore = predictWithActiveModel(dsp.featureVector);
-  const noveltyStatus = deriveNoveltyStatus(dsp.primaryClass, nasaMatch);
+  const noveltyStatus = deriveNoveltyStatus(dsp.primaryClass, enrichedNasaMatch, star);
 
   return {
     enrichedStar: star,
     dsp,
-    nasaMatch,
+    nasaMatch: enrichedNasaMatch,
     mlScore,
     noveltyStatus,
     crossCheck,

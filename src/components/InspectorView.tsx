@@ -21,7 +21,15 @@ import {
   Satellite,
   Download,
 } from 'lucide-react';
-import { api, classToneText, fmt, formatClassLabel, formatNoveltyLabel } from '../lib/api.ts';
+import {
+  api,
+  classToneText,
+  detectionMethodToneText,
+  fmt,
+  formatClassLabel,
+  formatDetectionMethodLabel,
+  formatNoveltyLabel,
+} from '../lib/api.ts';
 import {
   exportCandidatePdf,
   exportPublicationFigurePng,
@@ -40,7 +48,13 @@ import {
   formatRaHms,
   icrsToGalactic,
 } from '../shared/astro.ts';
-import type { CandidateDetail, CandidateSummary, ObservatoryCrossCheckResult } from '../shared/types.ts';
+import type {
+  BodyDetectionMechanism,
+  CandidateDetail,
+  CandidateSummary,
+  DetectedPlanetaryBody,
+  ObservatoryCrossCheckResult,
+} from '../shared/types.ts';
 import {
   GaiaHrCmdPlot,
   KeplerianRvPlot,
@@ -80,6 +94,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const [plotMode, setPlotMode] = useState<
     'folded' | 'detrended' | 'raw' | 'periodogram' | 'rv_orbit' | 'hr_cmd' | 'sed'
   >('folded');
+  const [selectedFoldBodyKey, setSelectedFoldBodyKey] = useState<string>('primary');
   const [specMode, setSpecMode] = useState<'xp' | 'rvs'>('xp');
 
   // Interactive re-detrend & BLS override parameters
@@ -125,6 +140,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     setConfirmRemove(false);
     setObsCheck(null);
     setEnrichSummary(null);
+    setSelectedFoldBodyKey('primary');
   }, [candidateId]);
 
   const toggleIncludeStolasInPdf = (next: boolean) => {
@@ -196,6 +212,23 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
       .then(({ candidate }) => {
         setDetail(candidate);
         setNotes(candidate.userNotes);
+        // Auto-tune detrend window & BLS period bounds to this target's actual light-curve baseline
+        const epochs = candidate.star.epochPhotometry;
+        if (epochs.length >= 6) {
+          let tMin = Infinity;
+          let tMax = -Infinity;
+          for (const ep of epochs) {
+            if (ep.time < tMin) tMin = ep.time;
+            if (ep.time > tMax) tMax = ep.time;
+          }
+          const baselineDays = Number.isFinite(tMin) && Number.isFinite(tMax) ? Math.max(2, tMax - tMin) : 30;
+          const optWindow = Math.max(8, Math.min(35, Math.round(baselineDays * 0.28)));
+          const optMaxP = Math.max(15, Math.min(200, Math.round(baselineDays * 0.75)));
+          setDetrendSigma(3.5);
+          setDetrendWindow(optWindow);
+          setBlsMinP(0.4);
+          setBlsMaxP(optMaxP);
+        }
         if (candidate.star.xpSpectrum.length === 0 && candidate.star.rvsSpectrum.length > 0) {
           setSpecMode('rvs');
         } else {
@@ -572,79 +605,97 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             {detail && (() => {
               const mkClass = deriveSpectralType(detail.star.teffK, detail.star.logg, detail.star.bpRp);
               const topDesignations = (detail.nasaMatch.designations ?? detail.designations ?? []).slice(0, 4);
+              const gaiaFlags = detail.gaiaFlags ?? [];
               return (
-                <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
-                  {topDesignations.length > 0 && (
-                    <>
-                      <span
-                        className="font-semibold text-cyan-300"
-                        title={`Existing designations: ${(detail.nasaMatch.designations ?? []).join(' · ')}`}
-                      >
-                        {topDesignations.join(' · ')}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                    </>
-                  )}
-                  <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
-                    {formatClassLabel(detail.primaryClass)}
-                  </span>
-                  {detail.detectedCategories
-                    .filter((cat) => cat !== detail.primaryClass)
-                    .map((cat) => (
-                      <React.Fragment key={cat}>
-                        <span aria-hidden="true">+</span>
-                        <span className={classToneText(cat)}>{formatClassLabel(cat)}</span>
-                      </React.Fragment>
-                    ))}
-                  {mkClass && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-semibold text-amber-300" title={describeSpectralType(mkClass)}>
-                        {mkClass} ({describeSpectralType(mkClass)})
-                      </span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span className={detail.multiplicityOrder >= 3 ? 'font-semibold text-amber-400' : 'text-slate-300'}>
-                    {detail.multiplicityLabel} ({detail.multiplicityOrder}★)
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span
-                    className={
-                      detail.noveltyStatus === 'known_planet'
-                        ? 'text-emerald-300'
-                        : detail.noveltyStatus === 'known_compact'
-                          ? 'font-semibold text-fuchsia-300'
-                          : detail.noveltyStatus === 'known_candidate'
-                            ? 'text-sky-300'
-                            : detail.noveltyStatus === 'known_binary'
-                              ? 'text-rose-300'
-                              : 'text-amber-300'
-                    }
-                  >
-                    {formatNoveltyLabel(detail.noveltyStatus)}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    ICRS {detail.star.ra.toFixed(5)}°, {detail.star.dec.toFixed(5)}°
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>G = {fmt(detail.star.photGMeanMag, 2)} mag</span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    d = {detail.distanceLy ? `${detail.distanceLy.toLocaleString()} ly` : '—'} (
-                    {fmt(detail.star.distancePc, 1, ' pc')})
-                  </span>
-                  {(detail.detectionCount ?? 1) > 1 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        title={`Found across jobs: ${(detail.detectedJobIds ?? []).join(', ')}`}
-                        className="text-cyan-400"
-                      >
-                        Found {detail.detectionCount}× across jobs
-                      </span>
-                    </>
+                <div className="mt-1.5 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-slate-400">
+                    {topDesignations.length > 0 && (
+                      <>
+                        <span
+                          className="font-semibold text-cyan-300"
+                          title={`Existing designations: ${(detail.nasaMatch.designations ?? []).join(' · ')}`}
+                        >
+                          {topDesignations.join(' · ')}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
+                    <span className={`font-semibold ${classToneText(detail.primaryClass)}`}>
+                      {formatClassLabel(detail.primaryClass)}
+                    </span>
+                    {detail.detectedCategories
+                      .filter((cat) => cat !== detail.primaryClass)
+                      .map((cat) => (
+                        <React.Fragment key={cat}>
+                          <span aria-hidden="true">+</span>
+                          <span className={classToneText(cat)}>{formatClassLabel(cat)}</span>
+                        </React.Fragment>
+                      ))}
+                    <span aria-hidden="true">·</span>
+                    <span className={`font-semibold ${detectionMethodToneText(detail.detectionMethod)}`}>
+                      Detected via {formatDetectionMethodLabel(detail.detectionMethod)}
+                    </span>
+                    {mkClass && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-semibold text-amber-300" title={describeSpectralType(mkClass)}>
+                          Host {mkClass}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span className={detail.multiplicityOrder >= 3 ? 'font-semibold text-amber-400' : 'text-slate-300'}>
+                      {detail.multiplicityLabel} ({detail.multiplicityOrder}★)
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        detail.noveltyStatus === 'known_planet'
+                          ? 'text-emerald-300'
+                          : detail.noveltyStatus === 'known_compact'
+                            ? 'font-semibold text-fuchsia-300'
+                            : detail.noveltyStatus === 'known_candidate'
+                              ? 'font-semibold text-sky-300'
+                              : detail.noveltyStatus === 'known_binary'
+                                ? 'text-rose-300'
+                                : 'text-amber-300'
+                      }
+                    >
+                      {formatNoveltyLabel(detail.noveltyStatus)}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      ICRS {detail.star.ra.toFixed(5)}°, {detail.star.dec.toFixed(5)}°
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>G = {fmt(detail.star.photGMeanMag, 2)} mag</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      d = {detail.distanceLy ? `${detail.distanceLy.toLocaleString()} ly` : '—'} (
+                      {fmt(detail.star.distancePc, 1, ' pc')})
+                    </span>
+                    {(detail.detectionCount ?? 1) > 1 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          title={`Found across jobs: ${(detail.detectedJobIds ?? []).join(', ')}`}
+                          className="text-cyan-400"
+                        >
+                          Found {detail.detectionCount}× across jobs
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {gaiaFlags.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-sky-300/90">
+                      <span className="text-slate-500">Gaia Catalog Flags:</span>
+                      {gaiaFlags.map((flag, i) => (
+                        <React.Fragment key={flag}>
+                          {i > 0 && <span className="text-slate-600">·</span>}
+                          <span>{flag}</span>
+                        </React.Fragment>
+                      ))}
+                    </div>
                   )}
                 </div>
               );
@@ -913,16 +964,21 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       style={{ width: `${Math.min(100, Math.max(4, detail.confidencePercent))}%` }}
                     />
                   </div>
-                  <p className="mt-2 truncate font-mono text-[10px] text-slate-400" title={detail.confidenceBasis}>
+                  <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[10px]">
+                    <span className={`truncate font-semibold ${detectionMethodToneText(detail.detectionMethod)}`}>
+                      Method: {formatDetectionMethodLabel(detail.detectionMethod)}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={detail.confidenceBasis}>
                     {detail.confidenceBasis}
                   </p>
                 </div>
 
-                {/* 2. Distance & Host Star */}
+                {/* 2. Host Star & Distance */}
                 <div className="border border-[#1C2633] bg-[#0B1016] p-4">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Distance &amp; Host Star</span>
-                    <span className="font-mono font-semibold text-slate-200">{specType ?? '—'}</span>
+                    <span className="text-slate-400">Host Star &amp; Distance</span>
+                    <span className="font-mono font-semibold text-amber-300">{specType ?? '—'}</span>
                   </div>
                   <div className="mt-1.5 flex items-baseline gap-2 font-mono tabular-nums">
                     <span className="text-2xl font-semibold text-slate-100">
@@ -940,16 +996,24 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       · ϖ {fmt(detail.star.parallaxMas, 2, ' mas')}
                     </div>
                     <div className="text-[10px] text-slate-500">
-                      Galactic l {gal.lDeg.toFixed(1)}°, b {gal.bDeg >= 0 ? '+' : ''}
-                      {gal.bDeg.toFixed(1)}° · Teff {fmt(detail.star.teffK, 0, ' K')}
+                      Teff {fmt(detail.star.teffK, 0, ' K')} · M★ {fmt(detail.star.massSolar, 2, ' M☉')} · R★{' '}
+                      {fmt(detail.star.radiusSolar, 2, ' R☉')}
                     </div>
                   </div>
                 </div>
 
-                {/* 3. Orbit & Habitability */}
+                {/* 3. Primary Orbiting Body */}
                 <div className="border border-[#1C2633] bg-[#0B1016] p-4">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Orbit &amp; Irradiation</span>
+                    <span className="text-slate-400">
+                      {detail.primaryClass === 'brown_dwarf'
+                        ? 'Brown Dwarf Orbit'
+                        : detail.primaryClass === 'compact_binary'
+                          ? 'Compact Remnant Orbit'
+                          : detail.primaryClass === 'dust_dipper'
+                            ? 'Dust / Debris Zone'
+                            : 'Primary Planet Orbit'}
+                    </span>
                     <span
                       className={`font-mono text-[11px] font-semibold ${
                         pe.habitableZoneStatus === 'Habitable Zone'
@@ -964,36 +1028,49 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   </div>
                   <div className="mt-1.5 flex items-baseline gap-2 font-mono tabular-nums">
                     <span className="text-2xl font-semibold text-slate-100">
-                      {pe.equilibriumTempK !== null ? `${pe.equilibriumTempK} K` : fmt(pe.orbitalPeriodDays, 2, ' d')}
+                      {pe.companionMinMassSolar !== null &&
+                      (detail.primaryClass === 'brown_dwarf' || detail.primaryClass === 'compact_binary')
+                        ? detail.primaryClass === 'brown_dwarf'
+                          ? `${(pe.companionMinMassSolar * 1047.56).toFixed(1)} M_Jup`
+                          : `${pe.companionMinMassSolar.toFixed(2)} M☉`
+                        : pe.equilibriumTempK !== null
+                          ? `${pe.equilibriumTempK} K`
+                          : fmt(pe.orbitalPeriodDays, 2, ' d')}
                     </span>
-                    {pe.equilibriumTempC !== null && pe.equilibriumTempC !== undefined && (
+                    {pe.equilibriumTempK !== null &&
+                    (detail.primaryClass === 'brown_dwarf' || detail.primaryClass === 'compact_binary') ? (
+                      <span className="text-xs text-slate-400">Teq {pe.equilibriumTempK} K</span>
+                    ) : pe.equilibriumTempC !== null && pe.equilibriumTempC !== undefined ? (
                       <span className="text-xs text-slate-400">
                         ({pe.equilibriumTempC >= 0 ? '+' : ''}
                         {pe.equilibriumTempC} °C)
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <div className="mt-1.5 space-y-0.5 font-mono text-[11px] tabular-nums text-slate-400">
                     <div>
-                      a = {fmt(pe.semiMajorAxisAu, 4, ' AU')} · S ={' '}
-                      {pe.insolationEarth !== null && pe.insolationEarth !== undefined
-                        ? `${pe.insolationEarth.toLocaleString()} S⊕`
-                        : '—'}
+                      P = {fmt(pe.orbitalPeriodDays, 3, ' d')} · a = {fmt(pe.semiMajorAxisAu, 4, ' AU')}
                     </div>
                     <div className="text-[10px] text-slate-500">
-                      P = {fmt(pe.orbitalPeriodDays, 4, ' d')} ·{' '}
                       {pe.companionMinMassSolar !== null
-                        ? `M2 ${pe.companionMinMassSolar.toFixed(3)} M☉`
-                        : `Rp ${fmt(pe.planetRadiusEarth, 2, ' R⊕')}`}
+                        ? `M2 ≥ ${pe.companionMinMassSolar.toFixed(4)} M☉ (${(pe.companionMinMassSolar * 1047.56).toFixed(1)} M_Jup)`
+                        : `Rp ${fmt(pe.planetRadiusEarth, 2, ' R⊕')} · S ${
+                            pe.insolationEarth !== null && pe.insolationEarth !== undefined
+                              ? `${pe.insolationEarth.toLocaleString()} S⊕`
+                              : '—'
+                          }`}
                     </div>
                   </div>
                 </div>
 
-                {/* 4. Kinematics & External Catalogs */}
+                {/* 4. Host Kinematics & External Catalogs */}
                 <div className="border border-[#1C2633] bg-[#0B1016] p-4">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">3D Kinematics &amp; Coordinates</span>
-                    <span className="font-mono text-[10px] text-slate-500">J2000 ICRS</span>
+                    <span className="text-slate-400">Host Kinematics &amp; Sky</span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      l {gal.lDeg.toFixed(1)}°, b {gal.bDeg >= 0 ? '+' : ''}
+                      {gal.bDeg.toFixed(1)}°
+                    </span>
                   </div>
                   <div className="mt-1.5 font-mono text-[11px] tabular-nums text-slate-200">
                     <div>
@@ -1046,6 +1123,382 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
               {/* Procedural 3D System Preview */}
               <SystemPreview3D ref={preview3dRef} detail={detail} />
 
+              {/* Domain-Separated Orbiting Components: (1) Planets & Brown Dwarfs, (2) Circumstellar Dust & Mid-IR */}
+              {(() => {
+                const allBodies: DetectedPlanetaryBody[] = detail.dsp.detectedBodies ?? [];
+                const substellarBodies = allBodies.filter(
+                  (b) => b.bodyType === 'planet' || b.bodyType === 'brown_dwarf'
+                );
+                const dustBodies = allBodies.filter((b) => b.bodyType === 'dust_clump');
+                const ttv = detail.dsp.ttvAnalysis ?? null;
+                const knownPlanets = detail.nasaMatch.planets ?? [];
+                const hasBrownDwarf =
+                  detail.primaryClass === 'brown_dwarf' ||
+                  detail.detectedCategories.includes('brown_dwarf') ||
+                  substellarBodies.some((b) => b.bodyType === 'brown_dwarf');
+                const hasDustClass =
+                  detail.primaryClass === 'dust_dipper' ||
+                  detail.detectedCategories.includes('dust_dipper') ||
+                  dustBodies.length > 0;
+                const showDustSection =
+                  hasDustClass ||
+                  detail.dsp.aperiodicDipCount > 0 ||
+                  detail.dsp.spectralAnalysis.infraredExcessIndex > 0.25 ||
+                  Boolean(obsCheck?.allWise.matched);
+
+                const mechLabel = (m: BodyDetectionMechanism, pass?: number | null): string => {
+                  switch (m) {
+                    case 'transit_bls':
+                      return 'Transit Photometry (BLS #1)';
+                    case 'transit_bls_multipass':
+                      return `Transit Photometry (BLS #${pass ?? 2})`;
+                    case 'gaia_transit_catalog':
+                      return 'Transit Photometry (Gaia Catalog)';
+                    case 'rv_nss_orbit':
+                      return detail.star.nssOrbit?.nssSolutionType
+                        ? `Radial Velocity · Gaia NSS (${detail.star.nssOrbit.nssSolutionType})`
+                        : 'Radial Velocity · Gaia NSS';
+                    case 'astrometric_nss':
+                      return detail.star.nssOrbit?.nssSolutionType
+                        ? `Astrometry · Gaia NSS (${detail.star.nssOrbit.nssSolutionType})`
+                        : 'Astrometry · Gaia NSS';
+                    case 'multi_mechanism':
+                      return 'Transit + RV / Astrometry Fusion';
+                    case 'ttv_perturber':
+                      return 'Transit Timing Variations (TTV O−C)';
+                    case 'rv_excess_outer':
+                      return 'Radial Velocity Scatter Excess';
+                    case 'astrometric_ruwe_outer':
+                      return 'Astrometric RUWE Wobble';
+                    case 'dust_clump':
+                      return 'Aperiodic Dimming / Mid-IR';
+                    case 'catalog_external':
+                      return 'External Archive Catalog';
+                  }
+                };
+
+                const hasEpochData = detail.dsp.detrendedPoints.length > 0;
+
+                return (
+                  <>
+                    {/* SECTION 1: PLANETS & SUBSTELLAR BODIES ONLY */}
+                    {(substellarBodies.length > 0 || ttv?.analyzed || knownPlanets.length >= 2) && (
+                      <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+                        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2 border-b border-[#161E29] pb-2.5">
+                          <div>
+                            <div className="font-mono text-[10px] uppercase tracking-wider text-emerald-400">
+                              Orbiting Substellar Components
+                            </div>
+                            <h3 className="mt-0.5 font-display text-base font-semibold text-slate-100">
+                              Planets &amp; Brown Dwarfs ({substellarBodies.length})
+                            </h3>
+                            <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
+                              Each body lists its exact discovery method, orbital solution, physical scale, and catalog
+                              provenance (stellar companions &amp; dust belts are shown separately).
+                            </p>
+                          </div>
+                          {knownPlanets.length >= 2 && (
+                            <span className="font-mono text-xs text-emerald-400">
+                              Archive lists {knownPlanets.length} known planets
+                            </span>
+                          )}
+                        </div>
+
+                        {substellarBodies.length > 0 && (
+                          <div className="overflow-x-auto border border-[#1C2633]">
+                            <table className="w-full text-left font-mono text-xs tabular-nums">
+                              <thead className="border-b border-[#1C2633] bg-[#070B10] text-[11px] text-slate-400">
+                                <tr>
+                                  <th className="px-3 py-2 font-medium">Body</th>
+                                  <th className="px-3 py-2 font-medium">Discovery Method</th>
+                                  <th className="px-3 py-2 text-right font-medium">Period / a</th>
+                                  <th className="px-3 py-2 text-right font-medium">Radius / Mass</th>
+                                  <th className="px-3 py-2 text-right font-medium">Teq / HZ</th>
+                                  <th className="px-3 py-2 text-right font-medium">Signal</th>
+                                  <th className="px-3 py-2 font-medium">Catalog / Gaia Flag</th>
+                                  <th className="px-3 py-2 text-right font-medium">Inspect</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#141D28]">
+                                {substellarBodies.map((b, idx) => {
+                                  const origIdx = allBodies.indexOf(b);
+                                  const bodyKey = `${b.designation}-${origIdx >= 0 ? origIdx : idx}`;
+                                  const canFold =
+                                    hasEpochData &&
+                                    b.periodDays !== null &&
+                                    b.periodDays > 0 &&
+                                    (b.mechanism === 'transit_bls' ||
+                                      b.mechanism === 'transit_bls_multipass' ||
+                                      b.mechanism === 'multi_mechanism' ||
+                                      b.mechanism === 'gaia_transit_catalog');
+                                  const isFoldSelected =
+                                    (selectedFoldBodyKey === 'primary' && idx === 0 && canFold) ||
+                                    selectedFoldBodyKey === bodyKey;
+
+                                  return (
+                                    <tr key={bodyKey} className="hover:bg-[#101720]">
+                                      <td className="px-3 py-2.5">
+                                        <div className="font-semibold text-slate-100">
+                                          {b.bodyType === 'brown_dwarf'
+                                            ? `Companion ${b.designation}`
+                                            : `Planet ${b.designation}`}
+                                        </div>
+                                        <div
+                                          className={`text-[10px] ${
+                                            b.bodyType === 'brown_dwarf' ? 'text-orange-300' : 'text-emerald-300/90'
+                                          }`}
+                                        >
+                                          {b.bodyType === 'brown_dwarf'
+                                            ? 'Brown Dwarf'
+                                            : b.vettingStatus === 'tentative_perturber'
+                                              ? 'Inferred Perturber'
+                                              : 'Exoplanet'}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5">
+                                        <div className={`font-semibold ${detectionMethodToneText(b.mechanism)}`}>
+                                          {mechLabel(b.mechanism, b.blsPassIndex)}
+                                        </div>
+                                        <div
+                                          className="max-w-[270px] truncate text-[10px] text-slate-500"
+                                          title={b.summary}
+                                        >
+                                          {b.summary}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <div className="text-slate-100">
+                                          {b.periodDays !== null ? `${b.periodDays.toFixed(3)} d` : 'Unconstrained'}
+                                        </div>
+                                        <div className="text-[10px] text-slate-400">
+                                          {b.semiMajorAxisAu !== null ? `${b.semiMajorAxisAu.toFixed(4)} AU` : '—'}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <div className="text-slate-100">
+                                          {b.radiusEarth !== null
+                                            ? `${b.radiusEarth.toFixed(2)} R⊕`
+                                            : b.massJupiter !== null
+                                              ? `${b.massJupiter.toFixed(2)} M_Jup`
+                                              : b.massSolar !== null
+                                                ? `${b.massSolar.toFixed(3)} M☉`
+                                                : '—'}
+                                        </div>
+                                        <div className="text-[10px] text-slate-400">
+                                          {b.bulkDensityGCm3
+                                            ? `ρ ${b.bulkDensityGCm3} g/cm³ · ${b.massJupiter ?? '—'} M_Jup`
+                                            : b.massSolar !== null && b.massJupiter !== null
+                                              ? `${b.massSolar.toFixed(4)} M☉`
+                                              : b.massMinEarth && b.massMaxEarth
+                                                ? `${b.massMinEarth.toLocaleString()}–${b.massMaxEarth.toLocaleString()} M⊕`
+                                                : b.transitDepthPpm
+                                                  ? `${b.transitDepthPpm.toLocaleString()} ppm`
+                                                  : '—'}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <div className="text-slate-100">
+                                          {b.equilibriumTempK !== null ? `${b.equilibriumTempK} K` : '—'}
+                                        </div>
+                                        <div
+                                          className={`text-[10px] ${
+                                            b.habitableZoneStatus === 'Habitable Zone'
+                                              ? 'font-semibold text-emerald-400'
+                                              : b.habitableZoneStatus === 'Hot Interior'
+                                                ? 'text-amber-400'
+                                                : 'text-slate-400'
+                                          }`}
+                                        >
+                                          {b.habitableZoneStatus ?? '—'}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        <div className="font-semibold text-slate-100">{b.snrOrSignificance}</div>
+                                        <div className="text-[10px] text-slate-400">
+                                          {b.significanceUnit.replace(/_/g, ' ')}
+                                        </div>
+                                      </td>
+                                      <td className="px-3 py-2.5">
+                                        {b.noveltyTag === 'known_confirmed' ? (
+                                          <span className="text-emerald-300">
+                                            Known · {b.matchedCatalogName ?? 'Confirmed'}
+                                          </span>
+                                        ) : b.noveltyTag === 'known_candidate' ? (
+                                          <span className="text-sky-300">
+                                            Flagged · {b.matchedCatalogName ?? 'Catalog'}
+                                          </span>
+                                        ) : (
+                                          <span className="text-amber-300">Novel / Unmatched</span>
+                                        )}
+                                      </td>
+                                      <td className="px-3 py-2.5 text-right">
+                                        {canFold ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setSelectedFoldBodyKey(bodyKey);
+                                              setPlotMode('folded');
+                                            }}
+                                            className={`px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                              isFoldSelected
+                                                ? 'bg-emerald-600 text-slate-950 font-semibold'
+                                                : 'border border-[#1C2633] bg-[#070B10] text-slate-300 hover:border-emerald-500/60 hover:text-emerald-300'
+                                            }`}
+                                          >
+                                            {isFoldSelected ? 'Folded' : 'Fold LC'}
+                                          </button>
+                                        ) : b.mechanism === 'rv_nss_orbit' || b.mechanism === 'astrometric_nss' ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPlotMode('rv_orbit')}
+                                            className="border border-[#1C2633] bg-[#070B10] px-2 py-1 text-[11px] font-medium text-sky-300 hover:border-sky-500/60 whitespace-nowrap"
+                                          >
+                                            RV Curve
+                                          </button>
+                                        ) : (
+                                          <span className="text-[10px] text-slate-500">—</span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {/* TTV O-C Residual Diagnostic Line */}
+                        {ttv && ttv.analyzed && (
+                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#161E29] pt-2.5 font-mono text-[11px] tabular-nums">
+                            <span className={ttv.perturberFlagged ? 'font-semibold text-amber-300' : 'text-slate-400'}>
+                              TTV O−C Diagnostics: {ttv.note}
+                            </span>
+                            {ttv.ttvRmsMinutes !== null && (
+                              <span className="text-slate-400">
+                                {ttv.transitEpochsMeasured} epochs · RMS {ttv.ttvRmsMinutes} min · Max{' '}
+                                {ttv.maxOminusCMinutes} min · {ttv.significanceSigma}σ
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Known Multi-Planet External Catalog Roster */}
+                        {knownPlanets.length >= 2 && (
+                          <div className="mt-3 border-t border-[#161E29] pt-2.5 font-mono text-[11px] text-slate-400">
+                            <span className="font-semibold text-slate-300">Archived Multi-Planet Roster: </span>
+                            {knownPlanets.map((kp, i) => (
+                              <React.Fragment key={`${kp.catalog}-${kp.name}-${i}`}>
+                                {i > 0 && <span className="mx-1.5 text-slate-600">·</span>}
+                                <span className={kp.disposition === 'CONFIRMED' ? 'text-emerald-300' : 'text-cyan-300'}>
+                                  {kp.name}
+                                  {kp.orbitalPeriodDays ? ` (${kp.orbitalPeriodDays.toFixed(2)} d` : ''}
+                                  {kp.radiusEarth ? `, ${kp.radiusEarth.toFixed(1)} R⊕` : ''}
+                                  {kp.orbitalPeriodDays ? ')' : ''}
+                                </span>
+                              </React.Fragment>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    )}
+
+                    {/* SECTION 2: CIRCUMSTELLAR DUST, DEBRIS & MID-IR DIAGNOSTICS (SEPARATED FROM PLANETS/STARS) */}
+                    {showDustSection && (
+                      <section className="border border-[#1C2633] bg-[#0B1016] p-5">
+                        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2 border-b border-[#161E29] pb-2.5">
+                          <div>
+                            <div className="font-mono text-[10px] uppercase tracking-wider text-amber-400">
+                              Circumstellar Material &amp; Infrared Diagnostics
+                            </div>
+                            <h3 className="mt-0.5 font-display text-base font-semibold text-slate-100">
+                              Dust Disks, Exocometary Dips &amp; Mid-IR Excess
+                            </h3>
+                          </div>
+                          <span
+                            className={`font-mono text-xs font-semibold ${
+                              hasDustClass ? 'text-amber-300' : 'text-slate-400'
+                            }`}
+                          >
+                            {hasDustClass
+                              ? 'Active Dust / Dipper Signature'
+                              : hasBrownDwarf
+                                ? 'No Independent Dust Belt (Companion-Attributed IR)'
+                                : 'Mid-IR Diagnostic Baseline'}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 font-mono text-xs tabular-nums md:grid-cols-3">
+                          <div className="border border-[#161E29] bg-[#070B10] p-3">
+                            <div className="text-[10px] uppercase text-slate-500">Photometric Dimming</div>
+                            <div className="mt-1 text-slate-100">
+                              {detail.dsp.aperiodicDipCount} aperiodic dip
+                              {detail.dsp.aperiodicDipCount === 1 ? '' : 's'} · max{' '}
+                              {detail.dsp.deepestDipPercent.toFixed(2)}%
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-slate-400">
+                              Asymmetry index: {detail.dsp.dipAsymmetryIndex.toFixed(3)}
+                            </div>
+                          </div>
+
+                          <div className="border border-[#161E29] bg-[#070B10] p-3">
+                            <div className="text-[10px] uppercase text-slate-500">Spectral / Mid-IR Index</div>
+                            <div className="mt-1 text-slate-100">
+                              IR Excess Index: {detail.dsp.spectralAnalysis.infraredExcessIndex.toFixed(3)}
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-slate-400">
+                              {dustBodies.length > 0
+                                ? dustBodies[0].summary
+                                : detail.dsp.spectralAnalysis.infraredExcessIndex > 0.35
+                                  ? 'Elevated long-wavelength continuum'
+                                  : 'Consistent with stellar photosphere'}
+                            </div>
+                          </div>
+
+                          <div className="border border-[#161E29] bg-[#070B10] p-3">
+                            <div className="text-[10px] uppercase text-slate-500">AllWISE Vetted Photometry</div>
+                            {obsCheck?.allWise.matched ? (
+                              <>
+                                <div className="mt-1 text-slate-100">
+                                  W1−W2 {fmt(obsCheck.allWise.w1MinusW2, 3)} · W1−W3{' '}
+                                  {obsCheck.allWise.w3Reliable ? fmt(obsCheck.allWise.w1MinusW3, 3) : 'n/a'}
+                                </div>
+                                <div className="mt-0.5 text-[10px] text-slate-400">
+                                  W1−W4:{' '}
+                                  {obsCheck.allWise.w4UpperLimit ? (
+                                    <span className="text-slate-500">
+                                      W4 upper limit (SNR {fmt(obsCheck.allWise.w4Snr, 1)}) — excluded
+                                    </span>
+                                  ) : obsCheck.allWise.w4Reliable ? (
+                                    <span className="text-amber-300">
+                                      {fmt(obsCheck.allWise.w1MinusW4, 3)} (SNR {fmt(obsCheck.allWise.w4Snr, 1)})
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">Low-SNR / unvetted</span>
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="mt-1 text-[11px] text-slate-500">
+                                Run Cross-Check or Fetch More Data to inspect vetted AllWISE W1–W4 SNR.
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {hasBrownDwarf && !hasDustClass && (
+                          <p className="mt-3 border-t border-[#161E29] pt-2.5 text-xs leading-relaxed text-slate-300">
+                            <span className="font-mono font-semibold text-orange-300">Thermal Attribution:</span> Any
+                            mild near/mid-infrared color excess in this system is naturally explained by thermal
+                            emission from the orbiting brown dwarf / cool companion rather than a separate
+                            circumstellar dust belt.
+                          </p>
+                        )}
+                      </section>
+                    )}
+                  </>
+                );
+              })()}
+
             {/* Adaptive Photometry, Keplerian Orbit & Gaia HR/SED Panel */}
             {(() => {
               const hasDet = detail.dsp.detrendedPoints.length > 0;
@@ -1061,6 +1514,39 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     detail.dsp.physicalEstimates.companionMinMassSolar ||
                     detail.dsp.physicalEstimates.planetRadiusEarth
                 );
+
+              // Identify all transiting bodies that can be phase-folded in the light curve
+              const foldableBodies = (detail.dsp.detectedBodies ?? [])
+                .map((b, idx) => ({ body: b, key: `${b.designation}-${idx}` }))
+                .filter(
+                  ({ body }) =>
+                    body.periodDays !== null &&
+                    body.periodDays > 0 &&
+                    (body.mechanism === 'transit_bls' ||
+                      body.mechanism === 'transit_bls_multipass' ||
+                      body.mechanism === 'multi_mechanism' ||
+                      body.mechanism === 'gaia_transit_catalog')
+                );
+              const activeFoldTarget =
+                selectedFoldBodyKey !== 'primary'
+                  ? foldableBodies.find((f) => f.key === selectedFoldBodyKey)?.body ?? null
+                  : null;
+
+              const activeFoldPeriod = activeFoldTarget?.periodDays ?? detail.dsp.blsPeriodDays;
+              const activeFoldEpoch = activeFoldTarget?.epochBjd ?? detail.dsp.blsEpoch;
+              const activeFoldDepth = activeFoldTarget?.transitDepthPpm ?? detail.dsp.blsDepthPpm;
+              const activeFoldDur = activeFoldTarget?.transitDurationHours ?? detail.dsp.blsDurationHours;
+
+              const foldedDetrendedPoints =
+                activeFoldTarget && activeFoldPeriod && activeFoldPeriod > 0
+                  ? detail.dsp.detrendedPoints.map((pt) => {
+                      const t0 = activeFoldEpoch ?? detail.dsp.detrendedPoints[0]?.time ?? 0;
+                      let ph = ((pt.time - t0) / activeFoldPeriod) % 1;
+                      if (ph < 0) ph += 1;
+                      if (ph > 0.5) ph -= 1;
+                      return { ...pt, phase: Number(ph.toFixed(5)) };
+                    })
+                  : detail.dsp.detrendedPoints;
 
               const tabs: Array<{
                 id: 'folded' | 'detrended' | 'raw' | 'periodogram' | 'rv_orbit' | 'hr_cmd' | 'sed';
@@ -1090,7 +1576,11 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   : 'Gaia Color-Magnitude (HR) & Multi-Band SED Diagnostics';
 
               const panelSubtitle = hasEpochPhot
-                ? `${detail.star.epochPhotometry.length} raw epochs · BLS P = ${fmt(detail.dsp.blsPeriodDays, 5, ' d')} · Depth = ${detail.dsp.blsDepthPpm ? `${detail.dsp.blsDepthPpm.toLocaleString()} ppm` : '—'} · SNR = ${detail.dsp.blsSnr.toFixed(2)}`
+                ? `${detail.star.epochPhotometry.length} raw epochs · ${
+                    activeFoldTarget ? `Folding Planet ${activeFoldTarget.designation}: ` : 'BLS '
+                  }P = ${fmt(activeFoldPeriod, 5, ' d')} · Depth = ${
+                    activeFoldDepth ? `${activeFoldDepth.toLocaleString()} ppm` : '—'
+                  } · SNR = ${(activeFoldTarget?.snrOrSignificance ?? detail.dsp.blsSnr).toFixed(2)}`
                 : hasRvOrbit
                   ? `No Gaia epoch photometry archived — auto-switched to Keplerian orbit (P = ${fmt(orbitP, 3, ' d')}, e = ${fmt(detail.star.nssOrbit?.eccentricity ?? 0, 3)}) · G = ${fmt(detail.star.photGMeanMag, 2)} mag`
                   : `No Gaia epoch photometry archived — auto-switched to Gaia HR placement & SED · G = ${fmt(detail.star.photGMeanMag, 2)} mag · BP−RP = ${fmt(detail.star.bpRp, 3)} · RUWE = ${fmt(detail.star.ruwe, 2)}`;
@@ -1120,6 +1610,30 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     </div>
                   </div>
 
+                  {effectiveMode === 'folded' && foldableBodies.length >= 2 && (
+                    <div className="mb-3 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                      <span className="text-slate-400">Fold Period:</span>
+                      {foldableBodies.map(({ body, key }, i) => {
+                        const active =
+                          selectedFoldBodyKey === key || (selectedFoldBodyKey === 'primary' && i === 0);
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setSelectedFoldBodyKey(key)}
+                            className={`px-2 py-1 transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                                : 'border border-[#1C2633] bg-[#070B10] text-slate-300 hover:border-cyan-500/60'
+                            }`}
+                          >
+                            Planet {body.designation} ({body.periodDays?.toFixed(3)} d)
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {effectiveMode === 'rv_orbit' ? (
                     <KeplerianRvPlot detail={detail} />
                   ) : effectiveMode === 'hr_cmd' ? (
@@ -1129,12 +1643,12 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   ) : (
                     <LightCurvePlot
                       mode={effectiveMode}
-                      detrended={detail.dsp.detrendedPoints}
+                      detrended={foldedDetrendedPoints}
                       rawPhotometry={detail.star.epochPhotometry}
                       periodogram={detail.dsp.periodogram}
-                      blsPeriodDays={detail.dsp.blsPeriodDays}
-                      blsDepthPpm={detail.dsp.blsDepthPpm}
-                      blsDurationHours={detail.dsp.blsDurationHours}
+                      blsPeriodDays={activeFoldPeriod}
+                      blsDepthPpm={activeFoldDepth}
+                      blsDurationHours={activeFoldDur}
                     />
                   )}
 
@@ -1219,7 +1733,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                       </div>
                       <SettingTip
                         title="Re-Run Local Light-Curve DSP"
-                        tip="Recomputes detrending, BLS periodogram, phase-folding, and binary vetting immediately on the cached photometry using your custom parameters above."
+                        tip="Recomputes detrending, BLS periodogram, sub-bin mid-transit phase-folding, sinusoidal rotator veto, and binary vetting on the cached photometry."
                       >
                         <button
                           onClick={handleReanalyze}
@@ -1230,6 +1744,9 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           <span>{reanalyzing ? 'Re-running DSP...' : 'Re-Detrend & Re-Fold'}</span>
                         </button>
                       </SettingTip>
+                      <span className="ml-auto font-mono text-[10px] text-slate-500">
+                        Auto-tuned to baseline · sub-bin epoch centered at φ = 0.000
+                      </span>
                     </div>
                   )}
                 </section>
@@ -1540,151 +2057,51 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
             </section>
           </div>
 
-          {/* Right Column: Multiple-System Hierarchy, Physical Estimates, Binary Vetting, NASA Match & Notes */}
+          {/* Right Column: Cleanly Separated Domain Cards — (1) Host Star, (2) Primary Orbiting Body, (3) Stellar Companions & Compact Remnants */}
           <aside className="space-y-6">
-            {/* Hierarchical Multiple-Star Architecture */}
+            {/* CARD 1: HOST STAR TELEMETRY & GAIA CATALOG FLAGS */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-4">
               <div className="mb-3 flex items-center justify-between border-b border-[#1C2633] pb-2">
-                <h3 className="font-display text-sm font-semibold text-slate-100">
-                  System Multiplicity & Companions
-                </h3>
-                <span
-                  className={`font-mono text-xs font-semibold ${
-                    detail.dsp.multipleSystem.champagneAlert
-                      ? 'text-amber-300'
-                      : detail.multiplicityOrder >= 3
-                        ? 'text-amber-400'
-                        : 'text-slate-300'
-                  }`}
-                >
-                  {detail.dsp.multipleSystem.multiplicityLabel} ({detail.dsp.multipleSystem.multiplicityOrder}★)
+                <div>
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-amber-400">Host Star</div>
+                  <h3 className="font-display text-sm font-semibold text-slate-100">
+                    Primary Star Telemetry
+                  </h3>
+                </div>
+                <span className="font-mono text-xs font-semibold text-amber-300">
+                  {deriveSpectralType(detail.star.teffK, detail.star.logg, detail.star.bpRp) ?? 'Unclassified'}
                 </span>
               </div>
 
-              {detail.dsp.multipleSystem.champagneAlert && (
-                <div className="mb-3 border border-amber-400/70 bg-amber-500/15 p-2.5 font-mono text-xs font-semibold text-amber-300">
-                  HIGH-ORDER HIERARCHY: {detail.dsp.multipleSystem.multiplicityOrder}-component gravitationally bound system candidate
-                </div>
-              )}
-
-              <p className="text-xs leading-relaxed text-slate-300">
-                {detail.dsp.multipleSystem.summary}
-              </p>
-
-              {detail.dsp.multipleSystem.resolvedCompanions.length > 0 && (
-                <div className="mt-3 max-h-48 divide-y divide-[#161E29] overflow-y-auto border-t border-[#1C2633] pt-2 font-mono text-[11px] tabular-nums">
-                  {detail.dsp.multipleSystem.resolvedCompanions.map((comp) => (
-                    <div key={comp.sourceId} className="py-1.5">
-                      <div className="flex items-center justify-between text-slate-200">
-                        <span className="font-semibold">{comp.label}</span>
-                        <span className="text-amber-400">{comp.projectedSepAu.toLocaleString()} AU</span>
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-slate-400">
-                        {comp.componentType === 'resolved_comoving'
-                          ? `Gaia ${comp.sourceId} · ${comp.separationArcsec}" · Δμ ${comp.pmDiffMasYr} mas/yr · Teff ${fmt(comp.teffK, 0, ' K')}`
-                          : `${comp.componentType.replace(/_/g, ' ')} · M ~ ${fmt(comp.massSolar, 2, ' M☉')}`}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-
-            {/* Derived Physical Estimates */}
-            <section className="border border-[#1C2633] bg-[#0B1016] p-4">
-              <h3 className="mb-3 border-b border-[#1C2633] pb-2 font-display text-sm font-semibold text-slate-100">
-                Derived Companion & Host Parameters
-              </h3>
               <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Orbital Period</dt>
-                  <dd className="text-slate-100">{fmt(detail.dsp.physicalEstimates.orbitalPeriodDays, 5, ' d')}</dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Semi-Major Axis</dt>
-                  <dd className="text-slate-100">{fmt(detail.dsp.physicalEstimates.semiMajorAxisAu, 4, ' AU')}</dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Est. Planet Radius</dt>
-                  <dd className="text-emerald-400">
-                    {detail.dsp.physicalEstimates.planetRadiusEarth !== null
-                      ? `${detail.dsp.physicalEstimates.planetRadiusEarth.toFixed(2)} R⊕ (${detail.dsp.physicalEstimates.planetRadiusJupiter?.toFixed(2)} RJ)`
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Plausible Mass Range</dt>
-                  <dd className="text-slate-100">
-                    {detail.dsp.physicalEstimates.massMinEarth !== null &&
-                    detail.dsp.physicalEstimates.massMaxEarth !== null
-                      ? `${detail.dsp.physicalEstimates.massMinEarth}–${detail.dsp.physicalEstimates.massMaxEarth} M⊕`
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Dark Companion M2</dt>
-                  <dd className="text-amber-400">
-                    {fmt(detail.dsp.physicalEstimates.companionMinMassSolar, 4, ' M☉')}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Binary Mass Function</dt>
-                  <dd className="text-slate-200">
-                    {detail.dsp.physicalEstimates.massFunctionSolar !== null
-                      ? `${detail.dsp.physicalEstimates.massFunctionSolar.toExponential(3)} M☉`
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Equilibrium Temp</dt>
-                  <dd className="text-slate-100">
-                    {detail.dsp.physicalEstimates.equilibriumTempK
-                      ? `${detail.dsp.physicalEstimates.equilibriumTempK} K (${
-                          detail.dsp.physicalEstimates.equilibriumTempC !== null &&
-                          detail.dsp.physicalEstimates.equilibriumTempC !== undefined
-                            ? `${detail.dsp.physicalEstimates.equilibriumTempC >= 0 ? '+' : ''}${detail.dsp.physicalEstimates.equilibriumTempC} °C`
-                            : `${detail.dsp.physicalEstimates.equilibriumTempK - 273} °C`
-                        })`
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Insolation / Zone</dt>
-                  <dd className="text-slate-200">
-                    {detail.dsp.physicalEstimates.insolationEarth !== null &&
-                    detail.dsp.physicalEstimates.insolationEarth !== undefined
-                      ? `${detail.dsp.physicalEstimates.insolationEarth.toLocaleString()} S⊕ (${detail.dsp.physicalEstimates.habitableZoneStatus ?? '—'})`
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Distance / Parallax</dt>
-                  <dd className="text-slate-100">
-                    {detail.distanceLy ? `${detail.distanceLy.toLocaleString()} ly` : '—'} ·{' '}
-                    {fmt(detail.star.parallaxMas, 2, ' mas')}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
+                <div className="flex justify-between py-1.5">
                   <dt className="text-slate-400">Host Teff / log g</dt>
-                  <dd className="text-slate-200">
+                  <dd className="text-slate-100">
                     {fmt(detail.star.teffK, 0, ' K')} / {fmt(detail.star.logg, 2)}
                   </dd>
                 </div>
-                <div className="flex justify-between py-2">
-                  <dt className="text-slate-400">Abs Mag M_G / [Fe/H]</dt>
-                  <dd className="text-slate-200">
-                    {fmt(computeAbsoluteMagG(detail.star.photGMeanMag, detail.star.distancePc), 2)} /{' '}
-                    {fmt(detail.star.feh, 2, ' dex')}
-                  </dd>
-                </div>
-                <div className="flex justify-between py-2">
+                <div className="flex justify-between py-1.5">
                   <dt className="text-slate-400">Host R★ / M★ / L★</dt>
                   <dd className="text-slate-200">
                     {fmt(detail.star.radiusSolar, 2, ' R☉')} / {fmt(detail.star.massSolar, 2, ' M☉')} /{' '}
                     {fmt(detail.star.luminositySolar, 2, ' L☉')}
                   </dd>
                 </div>
-                <div className="flex justify-between py-2">
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">Abs Mag M_G / [Fe/H]</dt>
+                  <dd className="text-slate-200">
+                    {fmt(computeAbsoluteMagG(detail.star.photGMeanMag, detail.star.distancePc), 2)} /{' '}
+                    {fmt(detail.star.feh, 2, ' dex')}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <dt className="text-slate-400">Distance / Parallax</dt>
+                  <dd className="text-slate-100">
+                    {detail.distanceLy ? `${detail.distanceLy.toLocaleString()} ly` : '—'} ·{' '}
+                    {fmt(detail.star.parallaxMas, 2, ' mas')}
+                  </dd>
+                </div>
+                <div className="flex justify-between py-1.5">
                   <dt className="text-slate-400">Gaia RUWE / RV Amp</dt>
                   <dd className="text-slate-200">
                     {fmt(detail.star.ruwe, 2)} / {fmt(detail.star.rvAmplitudeRobustKmS, 2, ' km/s')}
@@ -1692,20 +2109,34 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 </div>
               </dl>
 
-              {(detail.star.dr4ExoplanetProba !== null && detail.star.dr4ExoplanetProba !== undefined) ||
-              (detail.star.dr4Mass2Solar !== null && detail.star.dr4Mass2Solar !== undefined) ||
-              (detail.star.dr4MultiplicityPairs !== null && detail.star.dr4MultiplicityPairs !== undefined) ||
-              (detail.star.dr4CompactMassRatio !== null && detail.star.dr4CompactMassRatio !== undefined) ||
-              detail.star.dr4VariableBestClass ? (
+              {((detail.gaiaFlags && detail.gaiaFlags.length > 0) ||
+                (detail.star.dr4ExoplanetProba !== null && detail.star.dr4ExoplanetProba !== undefined) ||
+                (detail.star.dr4Mass2Solar !== null && detail.star.dr4Mass2Solar !== undefined) ||
+                (detail.star.dr4MultiplicityPairs !== null && detail.star.dr4MultiplicityPairs !== undefined) ||
+                (detail.star.dr4CompactMassRatio !== null && detail.star.dr4CompactMassRatio !== undefined) ||
+                detail.star.dr4VariableBestClass) && (
                 <div className="mt-3 border-t border-[#1C2633] pt-3">
-                  <p className="mb-1.5 font-mono text-[11px] font-semibold text-emerald-400">
-                    Gaia DR4 Extended Catalogs
+                  <p className="mb-1.5 font-mono text-[11px] font-semibold text-sky-400">
+                    Official Gaia {detail.release.toUpperCase()} Catalog Flags
                   </p>
+                  {detail.gaiaFlags && detail.gaiaFlags.length > 0 && (
+                    <ul className="mb-2 space-y-1 font-mono text-[11px] text-sky-200">
+                      {detail.gaiaFlags.map((flag) => (
+                        <li key={flag}>• {flag}</li>
+                      ))}
+                    </ul>
+                  )}
                   <dl className="divide-y divide-[#161E29] font-mono text-[11px] tabular-nums">
                     {detail.star.dr4ExoplanetProba !== null && detail.star.dr4ExoplanetProba !== undefined && (
                       <div className="flex justify-between py-1">
                         <dt className="text-slate-400">DR4 Exoplanet HRD Prob</dt>
                         <dd className="text-emerald-300">{(detail.star.dr4ExoplanetProba * 100).toFixed(1)}%</dd>
+                      </div>
+                    )}
+                    {detail.star.dr4LowMassProba !== null && detail.star.dr4LowMassProba !== undefined && (
+                      <div className="flex justify-between py-1">
+                        <dt className="text-slate-400">DR4 Low-Mass Companion Prob</dt>
+                        <dd className="text-orange-300">{(detail.star.dr4LowMassProba * 100).toFixed(1)}%</dd>
                       </div>
                     )}
                     {detail.star.dr4Mass2Solar !== null && detail.star.dr4Mass2Solar !== undefined && (
@@ -1738,8 +2169,189 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                     )}
                   </dl>
                 </div>
-              ) : null}
+              )}
             </section>
+
+            {/* CARD 2: PRIMARY PLANET / BROWN DWARF / DARK COMPANION PARAMETERS */}
+            {(detail.dsp.physicalEstimates.orbitalPeriodDays !== null ||
+              detail.dsp.physicalEstimates.planetRadiusEarth !== null ||
+              detail.dsp.physicalEstimates.companionMinMassSolar !== null) && (
+              <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+                <div className="mb-3 flex items-center justify-between border-b border-[#1C2633] pb-2">
+                  <div>
+                    <div
+                      className={`font-mono text-[10px] uppercase tracking-wider ${classToneText(detail.primaryClass)}`}
+                    >
+                      {detail.primaryClass === 'brown_dwarf'
+                        ? 'Substellar Companion'
+                        : detail.primaryClass === 'compact_binary'
+                          ? 'Dark Compact Companion'
+                          : 'Primary Orbiting Planet'}
+                    </div>
+                    <h3 className="font-display text-sm font-semibold text-slate-100">
+                      Derived Companion Parameters
+                    </h3>
+                  </div>
+                  <span className={`font-mono text-[11px] font-semibold ${detectionMethodToneText(detail.detectionMethod)}`}>
+                    {formatDetectionMethodLabel(detail.detectionMethod)}
+                  </span>
+                </div>
+
+                <dl className="divide-y divide-[#161E29] font-mono text-xs tabular-nums">
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Orbital Period</dt>
+                    <dd className="text-slate-100">{fmt(detail.dsp.physicalEstimates.orbitalPeriodDays, 5, ' d')}</dd>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Semi-Major Axis</dt>
+                    <dd className="text-slate-100">{fmt(detail.dsp.physicalEstimates.semiMajorAxisAu, 4, ' AU')}</dd>
+                  </div>
+                  {detail.star.nssOrbit && (
+                    <div className="flex justify-between py-1.5">
+                      <dt className="text-slate-400">NSS Orbit / Eccentricity</dt>
+                      <dd className="text-sky-300">
+                        {detail.star.nssOrbit.nssSolutionType} · e = {fmt(detail.star.nssOrbit.eccentricity, 3)}
+                        {detail.star.nssOrbit.semiAmplitudeKmS !== null
+                          ? ` · K1 ${detail.star.nssOrbit.semiAmplitudeKmS.toFixed(2)} km/s`
+                          : ''}
+                      </dd>
+                    </div>
+                  )}
+                  {detail.dsp.physicalEstimates.planetRadiusEarth !== null && (
+                    <div className="flex justify-between py-1.5">
+                      <dt className="text-slate-400">Est. Planet Radius</dt>
+                      <dd className="text-emerald-400">
+                        {detail.dsp.physicalEstimates.planetRadiusEarth.toFixed(2)} R⊕ (
+                        {detail.dsp.physicalEstimates.planetRadiusJupiter?.toFixed(2)} RJ)
+                      </dd>
+                    </div>
+                  )}
+                  {detail.dsp.physicalEstimates.massMinEarth !== null &&
+                    detail.dsp.physicalEstimates.massMaxEarth !== null && (
+                      <div className="flex justify-between py-1.5">
+                        <dt className="text-slate-400">Plausible Planet Mass</dt>
+                        <dd className="text-slate-100">
+                          {detail.dsp.physicalEstimates.massMinEarth}–{detail.dsp.physicalEstimates.massMaxEarth} M⊕
+                        </dd>
+                      </div>
+                    )}
+                  {detail.dsp.physicalEstimates.companionMinMassSolar !== null && (
+                    <div className="flex justify-between py-1.5">
+                      <dt className="text-slate-400">Dynamical Mass M2</dt>
+                      <dd className="text-amber-400">
+                        {detail.dsp.physicalEstimates.companionMinMassSolar.toFixed(4)} M☉ (
+                        {(detail.dsp.physicalEstimates.companionMinMassSolar * 1047.56).toFixed(1)} M_Jup)
+                      </dd>
+                    </div>
+                  )}
+                  {detail.dsp.physicalEstimates.massFunctionSolar !== null && (
+                    <div className="flex justify-between py-1.5">
+                      <dt className="text-slate-400">Binary Mass Function</dt>
+                      <dd className="text-slate-200">
+                        {detail.dsp.physicalEstimates.massFunctionSolar.toExponential(3)} M☉
+                      </dd>
+                    </div>
+                  )}
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Equilibrium Temp</dt>
+                    <dd className="text-slate-100">
+                      {detail.dsp.physicalEstimates.equilibriumTempK
+                        ? `${detail.dsp.physicalEstimates.equilibriumTempK} K (${
+                            detail.dsp.physicalEstimates.equilibriumTempC !== null &&
+                            detail.dsp.physicalEstimates.equilibriumTempC !== undefined
+                              ? `${detail.dsp.physicalEstimates.equilibriumTempC >= 0 ? '+' : ''}${detail.dsp.physicalEstimates.equilibriumTempC} °C`
+                              : `${detail.dsp.physicalEstimates.equilibriumTempK - 273} °C`
+                          })`
+                        : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Insolation / Zone</dt>
+                    <dd className="text-slate-200">
+                      {detail.dsp.physicalEstimates.insolationEarth !== null &&
+                      detail.dsp.physicalEstimates.insolationEarth !== undefined
+                        ? `${detail.dsp.physicalEstimates.insolationEarth.toLocaleString()} S⊕ (${detail.dsp.physicalEstimates.habitableZoneStatus ?? '—'})`
+                        : '—'}
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+            )}
+
+            {/* CARD 3: STELLAR COMPANIONS & COMPACT REMNANTS (MULTIPLICITY) */}
+            {(() => {
+              const compactBodies = (detail.dsp.detectedBodies ?? []).filter((b) => b.bodyType === 'compact_remnant');
+              return (
+                <section className="border border-[#1C2633] bg-[#0B1016] p-4">
+                  <div className="mb-3 flex items-center justify-between border-b border-[#1C2633] pb-2">
+                    <div>
+                      <div className="font-mono text-[10px] uppercase tracking-wider text-cyan-400">
+                        Stellar Multiplicity &amp; Remnants
+                      </div>
+                      <h3 className="font-display text-sm font-semibold text-slate-100">
+                        Stellar Companions &amp; Dark Remnants
+                      </h3>
+                    </div>
+                    <span
+                      className={`font-mono text-xs font-semibold ${
+                        detail.dsp.multipleSystem.champagneAlert
+                          ? 'text-amber-300'
+                          : detail.multiplicityOrder >= 3
+                            ? 'text-amber-400'
+                            : 'text-slate-300'
+                      }`}
+                    >
+                      {detail.dsp.multipleSystem.multiplicityLabel} ({detail.dsp.multipleSystem.multiplicityOrder}★)
+                    </span>
+                  </div>
+
+                  {detail.dsp.multipleSystem.champagneAlert && (
+                    <div className="mb-3 border border-amber-400/70 bg-amber-500/15 p-2.5 font-mono text-xs font-semibold text-amber-300">
+                      HIGH-ORDER HIERARCHY: {detail.dsp.multipleSystem.multiplicityOrder}-component gravitationally bound
+                      system candidate
+                    </div>
+                  )}
+
+                  <p className="text-xs leading-relaxed text-slate-300">{detail.dsp.multipleSystem.summary}</p>
+
+                  {compactBodies.length > 0 && (
+                    <div className="mt-3 space-y-1.5 border-t border-[#1C2633] pt-2.5 font-mono text-[11px] tabular-nums">
+                      <div className="text-[10px] uppercase text-fuchsia-400">Compact Remnant Candidates</div>
+                      {compactBodies.map((cb, idx) => (
+                        <div key={`${cb.designation}-${idx}`} className="border border-fuchsia-500/35 bg-fuchsia-950/15 p-2">
+                          <div className="flex items-center justify-between text-fuchsia-200">
+                            <span className="font-semibold">Compact Companion {cb.designation}</span>
+                            <span>{cb.massSolar !== null ? `${cb.massSolar.toFixed(2)} M☉` : '—'}</span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-slate-300">
+                            {formatDetectionMethodLabel(cb.mechanism)} · P = {fmt(cb.periodDays, 2, ' d')} · a ={' '}
+                            {fmt(cb.semiMajorAxisAu, 3, ' AU')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {detail.dsp.multipleSystem.resolvedCompanions.length > 0 && (
+                    <div className="mt-3 max-h-48 divide-y divide-[#161E29] overflow-y-auto border-t border-[#1C2633] pt-2 font-mono text-[11px] tabular-nums">
+                      {detail.dsp.multipleSystem.resolvedCompanions.map((comp) => (
+                        <div key={comp.sourceId} className="py-1.5">
+                          <div className="flex items-center justify-between text-slate-200">
+                            <span className="font-semibold">{comp.label}</span>
+                            <span className="text-amber-400">{comp.projectedSepAu.toLocaleString()} AU</span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-slate-400">
+                            {comp.componentType === 'resolved_comoving'
+                              ? `Gaia ${comp.sourceId} · ${comp.separationArcsec}" · Δμ ${comp.pmDiffMasYr} mas/yr · Teff ${fmt(comp.teffK, 0, ' K')}`
+                              : `${comp.componentType.replace(/_/g, ' ')} · M ~ ${fmt(comp.massSolar, 2, ' M☉')}`}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
 
             {/* Binary & Compact Object Vetting */}
             <section className="border border-[#1C2633] bg-[#0B1016] p-4">
@@ -2031,15 +2643,19 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   <div className="border border-[#161E29] bg-[#070B10] p-2.5">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-amber-300">NASA AllWISE Mid-Infrared</span>
-                      {obsCheck.allWise.separationArcsec !== undefined && (
-                        <span className="text-[10px] text-slate-500">{obsCheck.allWise.separationArcsec}&quot;</span>
-                      )}
+                      <span className="text-[10px] text-slate-500">
+                        {obsCheck.allWise.phQual ? `ph_qual ${obsCheck.allWise.phQual}` : ''}
+                        {obsCheck.allWise.separationArcsec !== undefined
+                          ? `${obsCheck.allWise.phQual ? ' · ' : ''}${obsCheck.allWise.separationArcsec}"`
+                          : ''}
+                      </span>
                     </div>
                     {obsCheck.allWise.matched ? (
                       <div className="mt-1 space-y-1 text-[10.5px] text-slate-300">
                         <div>
                           W1={fmt(obsCheck.allWise.w1, 2)} · W2={fmt(obsCheck.allWise.w2, 2)} · W3=
-                          {fmt(obsCheck.allWise.w3, 2)} · W4={fmt(obsCheck.allWise.w4, 2)} mag
+                          {fmt(obsCheck.allWise.w3, 2)} · W4={fmt(obsCheck.allWise.w4, 2)}
+                          {obsCheck.allWise.w4UpperLimit ? ' (upper limit)' : ' mag'}
                         </div>
                         <div className="text-slate-400">
                           W1−W2 ={' '}
@@ -2050,14 +2666,32 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                           >
                             {fmt(obsCheck.allWise.w1MinusW2, 3)}
                           </span>{' '}
-                          · W1−W4 ={' '}
+                          · W1−W3 ={' '}
                           <span
                             className={
-                              (obsCheck.allWise.w1MinusW4 ?? 0) > 0.6 ? 'font-semibold text-amber-300' : 'text-slate-200'
+                              obsCheck.allWise.w3Reliable && (obsCheck.allWise.w1MinusW3 ?? 0) > 0.4
+                                ? 'font-semibold text-amber-300'
+                                : 'text-slate-200'
                             }
                           >
-                            {fmt(obsCheck.allWise.w1MinusW4, 3)}
-                          </span>
+                            {obsCheck.allWise.w3Reliable ? fmt(obsCheck.allWise.w1MinusW3, 3) : 'upper/low-SNR'}
+                          </span>{' '}
+                          · W1−W4 ={' '}
+                          {obsCheck.allWise.w4UpperLimit ? (
+                            <span className="text-slate-500">
+                              upper limit (SNR {fmt(obsCheck.allWise.w4Snr, 1)}) — excluded
+                            </span>
+                          ) : (
+                            <span
+                              className={
+                                obsCheck.allWise.w4Reliable && (obsCheck.allWise.w1MinusW4 ?? 0) > 1.0
+                                  ? 'font-semibold text-amber-300'
+                                  : 'text-slate-200'
+                              }
+                            >
+                              {obsCheck.allWise.w4Reliable ? fmt(obsCheck.allWise.w1MinusW4, 3) : 'unvetted'}
+                            </span>
+                          )}
                         </div>
                       </div>
                     ) : (

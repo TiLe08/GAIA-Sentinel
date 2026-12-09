@@ -667,13 +667,88 @@ function mapCandidateSummary(
       : null;
 
   let binaryVetting: DspAnalysisResult['binaryVetting'] | null = null;
+  let planetCount = 0;
+  let detectionMethod: string = 'none';
+  const detectionMethodsSet = new Set<string>();
   try {
     if (row.dsp_json) {
       const parsedDsp = JSON.parse(String(row.dsp_json)) as Partial<DspAnalysisResult>;
       binaryVetting = parsedDsp.binaryVetting ?? null;
+      const peMethod = parsedDsp.physicalEstimates?.method;
+      if (peMethod && peMethod !== 'none') {
+        detectionMethod = peMethod;
+        detectionMethodsSet.add(peMethod);
+      }
+      if (Array.isArray(parsedDsp.detectedBodies)) {
+        planetCount = parsedDsp.detectedBodies.filter((b) => b.bodyType !== 'dust_clump').length;
+        for (const b of parsedDsp.detectedBodies) {
+          if (b.mechanism) detectionMethodsSet.add(b.mechanism);
+          if (Array.isArray(b.corroboratingMechanisms)) {
+            for (const cm of b.corroboratingMechanisms) detectionMethodsSet.add(cm);
+          }
+        }
+        const firstOrbiting = parsedDsp.detectedBodies.find((b) => b.bodyType !== 'dust_clump');
+        if (firstOrbiting?.mechanism) {
+          detectionMethod = firstOrbiting.mechanism;
+        } else if (parsedDsp.detectedBodies[0]?.mechanism && detectionMethod === 'none') {
+          detectionMethod = parsedDsp.detectedBodies[0].mechanism;
+        }
+      } else if (
+        primaryClass === 'transit_planet' ||
+        primaryClass === 'rv_astrometric_planet' ||
+        primaryClass === 'brown_dwarf' ||
+        primaryClass === 'compact_binary'
+      ) {
+        planetCount = 1;
+      }
+      if (detectionMethod === 'none') {
+        if (primaryClass === 'multiple_system') {
+          detectionMethod = 'comoving_astrometry';
+          detectionMethodsSet.add('comoving_astrometry');
+        } else if (primaryClass === 'dust_dipper') {
+          detectionMethod = 'aperiodic_dip';
+          detectionMethodsSet.add('aperiodic_dip');
+        } else if (primaryClass === 'spectral_anomaly') {
+          detectionMethod = 'spectral';
+          detectionMethodsSet.add('spectral');
+        }
+      }
     }
   } catch {
     binaryVetting = null;
+  }
+
+  // Extract official Gaia DR3/DR4 catalog flags from either optionalStar or the joined gaia_stars JSON columns
+  const relLabel = String(row.release) === 'gaiadr4' ? 'Gaia DR4' : 'Gaia DR3';
+  const starNssType =
+    optionalStar?.nssOrbit?.nssSolutionType ??
+    (typeof row.star_nss_type === 'string' && row.star_nss_type.trim() ? row.star_nss_type.trim() : null);
+  const starDr4Exo =
+    optionalStar?.dr4ExoplanetProba ??
+    (row.star_dr4_exo !== null && row.star_dr4_exo !== undefined ? Number(row.star_dr4_exo) : null);
+  const starDr4LowMass =
+    optionalStar?.dr4LowMassProba ??
+    (row.star_dr4_lowmass !== null && row.star_dr4_lowmass !== undefined ? Number(row.star_dr4_lowmass) : null);
+  const starGaiaTransitP =
+    optionalStar?.gaiaTransitHint?.transitPeriodDays ??
+    (row.star_gaia_transit_p !== null && row.star_gaia_transit_p !== undefined
+      ? Number(row.star_gaia_transit_p)
+      : null);
+
+  if (starNssType && (detectionMethod === 'rv_nss_orbit' || detectionMethod === 'astrometric_nss')) {
+    detectionMethod = `${detectionMethod}:${starNssType}`;
+  }
+
+  const gaiaFlags: string[] = [];
+  if (starNssType) gaiaFlags.push(`${relLabel} NSS (${starNssType})`);
+  if (starDr4Exo !== null && starDr4Exo >= 0.4) {
+    gaiaFlags.push(`Gaia DR4 Exoplanet Flag (${Math.round(starDr4Exo * 100)}%)`);
+  }
+  if (starDr4LowMass !== null && starDr4LowMass >= 0.4) {
+    gaiaFlags.push(`Gaia DR4 Low-Mass Flag (${Math.round(starDr4LowMass * 100)}%)`);
+  }
+  if (starGaiaTransitP !== null && starGaiaTransitP > 0) {
+    gaiaFlags.push(`${relLabel} vari_planetary_transit`);
   }
 
   let catalogHits: NasaExoplanetMatch['catalogHits'] = [];
@@ -682,7 +757,7 @@ function mapCandidateSummary(
     if (row.nasa_json) {
       const parsedNasa = JSON.parse(String(row.nasa_json)) as Partial<NasaExoplanetMatch>;
       if (Array.isArray(parsedNasa.catalogHits)) {
-        catalogHits = parsedNasa.catalogHits;
+        catalogHits = [...parsedNasa.catalogHits];
       }
       if (Array.isArray(parsedNasa.designations)) {
         designations = parsedNasa.designations.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
@@ -691,6 +766,50 @@ function mapCandidateSummary(
   } catch {
     catalogHits = [];
     designations = [];
+  }
+
+  // Ensure Gaia catalog flags are visible even on legacy cached DB rows & correct stale 'novel' novelty
+  const nssCatalogName = String(row.release) === 'gaiadr4' ? 'Gaia DR4 NSS' : 'Gaia DR3 NSS';
+  if (starNssType && !catalogHits.some((h) => h.catalog === 'Gaia DR4 NSS' || h.catalog === 'Gaia DR3 NSS')) {
+    catalogHits.push({
+      catalog: nssCatalogName,
+      identifier: starNssType,
+      objectType:
+        primaryClass === 'brown_dwarf'
+          ? `${relLabel} NSS Substellar / Low-Mass Flag`
+          : `${relLabel} Published NSS Orbit`,
+      category: primaryClass === 'brown_dwarf' ? 'brown_dwarf' : 'planet_candidate',
+      disposition: 'GAIA_NSS_PUBLISHED',
+      details: row.orbital_period_days ? `P=${Number(row.orbital_period_days).toFixed(3)} d` : null,
+      separationArcsec: 0,
+    });
+  }
+  if (starGaiaTransitP !== null && starGaiaTransitP > 0 && !catalogHits.some((h) => h.catalog === 'Gaia Transit')) {
+    catalogHits.push({
+      catalog: 'Gaia Transit',
+      identifier: `vari_planetary_transit (${starGaiaTransitP.toFixed(2)} d)`,
+      objectType: `${relLabel} Published Planetary Transit Flag`,
+      category: 'planet_candidate',
+      disposition: 'GAIA_TRANSIT_FLAGGED',
+      details: null,
+      separationArcsec: 0,
+    });
+  }
+
+  let effectiveNoveltyStatus = noveltyStatus;
+  if (effectiveNoveltyStatus === 'novel') {
+    const gaiaFlaggedNss =
+      Boolean(starNssType) || (starDr4Exo !== null && starDr4Exo >= 0.4) || (starDr4LowMass !== null && starDr4LowMass >= 0.4);
+    const gaiaFlaggedTransit = starGaiaTransitP !== null && starGaiaTransitP > 0;
+    if (
+      (gaiaFlaggedNss &&
+        (primaryClass === 'brown_dwarf' ||
+          primaryClass === 'rv_astrometric_planet' ||
+          primaryClass === 'compact_binary')) ||
+      (gaiaFlaggedTransit && primaryClass === 'transit_planet')
+    ) {
+      effectiveNoveltyStatus = 'known_candidate';
+    }
   }
 
   let detectedJobIds: string[] = [];
@@ -709,12 +828,12 @@ function mapCandidateSummary(
 
   const conf = computeDiscoveryConfidence({
     primaryClass,
-    noveltyStatus,
+    noveltyStatus: effectiveNoveltyStatus,
     dspScore,
     mlScore,
     blsSnr,
     multiplicityOrder,
-    nasaMatched: noveltyStatus === 'known_planet' || Boolean(row.nasa_planet_name),
+    nasaMatched: effectiveNoveltyStatus === 'known_planet' || Boolean(row.nasa_planet_name),
     binaryVetting,
     star: optionalStar ?? null,
   });
@@ -728,7 +847,11 @@ function mapCandidateSummary(
     detectedCategories: parseDetectedCategories(row.detected_categories_json, primaryClass),
     multiplicityOrder,
     multiplicityLabel,
-    noveltyStatus,
+    planetCount,
+    detectionMethod,
+    detectionMethods: Array.from(detectionMethodsSet),
+    gaiaFlags,
+    noveltyStatus: effectiveNoveltyStatus,
     triageStatus: String(row.triage_status) as TriageStatus,
     dspScore,
     mlScore,
@@ -893,6 +1016,7 @@ export function listCandidates(filters: {
   minConfidence?: number;
   minMultiplicity?: number;
   multiHitOnly?: boolean;
+  multiPlanetOnly?: boolean;
   search?: string;
   sortBy?: string;
   sortDir?: 'asc' | 'desc';
@@ -920,8 +1044,12 @@ export function listCandidates(filters: {
     params.push(filters.release);
   }
   if (filters.noveltyStatus && filters.noveltyStatus !== 'all') {
-    where.push('novelty_status = ?');
-    params.push(filters.noveltyStatus);
+    if (filters.noveltyStatus === 'known_candidate') {
+      where.push(`novelty_status IN ('known_candidate', 'novel')`);
+    } else {
+      where.push('novelty_status = ?');
+      params.push(filters.noveltyStatus);
+    }
   }
   if (filters.triageStatus && filters.triageStatus !== 'all') {
     where.push('triage_status = ?');
@@ -965,19 +1093,25 @@ export function listCandidates(filters: {
     newest: `updated_at ${dir}`,
   };
   const orderClause = orderMap[sortBy] ?? `combined_score ${dir}`;
-  const limit = Math.min(Math.max(Number(filters.limit ?? 250), 1), 1000);
+  const limit = Math.min(Math.max(Number(filters.limit ?? 1000), 1), 5000);
   const needsPostFilterOrSort =
     sortBy === 'confidence' ||
     sortBy === 'catalog' ||
     sortBy === 'radius_mass' ||
+    Boolean(filters.multiPlanetOnly) ||
+    Boolean(filters.noveltyStatus && filters.noveltyStatus !== 'all') ||
     (typeof filters.minConfidence === 'number' && !Number.isNaN(filters.minConfidence) && filters.minConfidence > 0);
-  const sqlLimit = needsPostFilterOrSort ? Math.min(1000, Math.max(limit * 3, 500)) : limit;
+  const sqlLimit = needsPostFilterOrSort ? Math.min(5000, Math.max(limit * 2, 1500)) : limit;
 
   const sql = `
     SELECT
       candidates.*,
       json_extract(gs.payload_json, '$.logg') AS star_logg,
-      json_extract(gs.payload_json, '$.bpRp') AS star_bp_rp
+      json_extract(gs.payload_json, '$.bpRp') AS star_bp_rp,
+      json_extract(gs.payload_json, '$.nssOrbit.nssSolutionType') AS star_nss_type,
+      json_extract(gs.payload_json, '$.dr4ExoplanetProba') AS star_dr4_exo,
+      json_extract(gs.payload_json, '$.dr4LowMassProba') AS star_dr4_lowmass,
+      json_extract(gs.payload_json, '$.gaiaTransitHint.transitPeriodDays') AS star_gaia_transit_p
     FROM candidates
     LEFT JOIN gaia_stars gs ON gs.source_id = candidates.source_id
     ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
@@ -988,8 +1122,14 @@ export function listCandidates(filters: {
   const rows = db.prepare(sql).all(...params, sqlLimit) as Record<string, unknown>[];
   let mapped = rows.map((r) => mapCandidateSummary(r));
 
+  if (filters.noveltyStatus && filters.noveltyStatus !== 'all') {
+    mapped = mapped.filter((c) => c.noveltyStatus === filters.noveltyStatus);
+  }
   if (typeof filters.minConfidence === 'number' && !Number.isNaN(filters.minConfidence) && filters.minConfidence > 0) {
     mapped = mapped.filter((c) => c.confidencePercent >= filters.minConfidence!);
+  }
+  if (filters.multiPlanetOnly) {
+    mapped = mapped.filter((c) => (c.planetCount ?? 0) >= 2);
   }
   const sign = dir === 'ASC' ? 1 : -1;
   if (sortBy === 'confidence') {

@@ -99,7 +99,9 @@ function gaussianRand(rng: () => number): number {
 
 function normalizeFeatures(raw: number[], mean: number[], std: number[]): number[] {
   return mean.map((m, i) => {
-    const z = ((raw[i] ?? 0) - m) / (std[i] > 1e-6 ? std[i] : 1);
+    // Unbiased mean imputation (z = 0.0) when scoring/training legacy shorter feature vectors
+    if (i >= raw.length || raw[i] === undefined || !Number.isFinite(raw[i])) return 0;
+    const z = (raw[i] - m) / (std[i] > 1e-6 ? std[i] : 1);
     // Clip extreme astronomical outliers (> 6 sigma) to keep gradients stable
     return Math.max(-6, Math.min(6, z));
   });
@@ -111,24 +113,33 @@ function computeStandardization(
 ): { mean: number[]; std: number[] } {
   const mean = new Array<number>(inputDim).fill(0);
   const std = new Array<number>(inputDim).fill(0);
-  const n = Math.max(1, samples.length);
+  const counts = new Array<number>(inputDim).fill(0);
 
   for (const s of samples) {
-    for (let i = 0; i < inputDim; i++) {
-      mean[i] += s.features[i] ?? 0;
+    const limit = Math.min(inputDim, s.features.length);
+    for (let i = 0; i < limit; i++) {
+      const v = s.features[i];
+      if (Number.isFinite(v)) {
+        mean[i] += v;
+        counts[i]++;
+      }
     }
   }
   for (let i = 0; i < inputDim; i++) {
-    mean[i] /= n;
+    mean[i] = counts[i] >= 5 ? mean[i] / counts[i] : 0;
   }
   for (const s of samples) {
-    for (let i = 0; i < inputDim; i++) {
-      const d = (s.features[i] ?? 0) - mean[i];
-      std[i] += d * d;
+    const limit = Math.min(inputDim, s.features.length);
+    for (let i = 0; i < limit; i++) {
+      const v = s.features[i];
+      if (Number.isFinite(v)) {
+        const d = v - mean[i];
+        std[i] += d * d;
+      }
     }
   }
   for (let i = 0; i < inputDim; i++) {
-    std[i] = Math.sqrt(std[i] / n);
+    std[i] = counts[i] >= 5 ? Math.sqrt(std[i] / counts[i]) : 1;
     if (std[i] < 1e-5) std[i] = 1;
   }
   return { mean, std };
@@ -220,9 +231,9 @@ function predictFromWeights(featureVector: number[], weights: AnySavedWeights): 
   prob: number;
   uncertainty: number;
 } | null {
-  if (featureVector.length < weights.inputDim) return null;
+  if (!Array.isArray(featureVector) || featureVector.length === 0) return null;
   const aligned =
-    featureVector.length === weights.inputDim ? featureVector : featureVector.slice(0, weights.inputDim);
+    featureVector.length > weights.inputDim ? featureVector.slice(0, weights.inputDim) : featureVector;
 
   if (isEnsembleWeights(weights)) {
     if (weights.members.length === 0) return null;
@@ -989,7 +1000,7 @@ function validateAndPrepareTrainingSetup(params: TrainNeuralParams) {
     }
     try {
       const parsed = JSON.parse(active.weightsJson) as AnySavedWeights;
-      if (isEnsembleWeights(parsed) && parsed.inputDim === inputDim && parsed.members.length > 0) {
+      if (isEnsembleWeights(parsed) && parsed.inputDim > 0 && parsed.inputDim <= inputDim && parsed.members.length > 0) {
         parentWeights = parsed;
         parentModelName = active.record.name;
         generation = (parsed.generation ?? active.record.metrics.generation ?? 1) + 1;

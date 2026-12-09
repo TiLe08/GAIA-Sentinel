@@ -140,9 +140,9 @@ async function queryMastTic(ra: number, dec: number): Promise<ObservatoryCrossCh
   };
 }
 
-// 3. NASA/IPAC IRSA AllWISE Mid-Infrared (W1..W4 dust/IR excess verification)
+// 3. NASA/IPAC IRSA AllWISE Mid-Infrared (W1..W4 dust/IR excess verification with strict SNR & upper-limit vetting)
 async function queryAllWise(ra: number, dec: number): Promise<ObservatoryCrossCheckResult['allWise']> {
-  const adql = `SELECT TOP 3 designation,ra,dec,w1mpro,w2mpro,w3mpro,w4mpro,j_m_2mass,h_m_2mass,k_m_2mass FROM allwise_p3as_psd WHERE CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',${ra.toFixed(6)},${dec.toFixed(6)},0.0025))=1`;
+  const adql = `SELECT TOP 3 designation,ra,dec,w1mpro,w2mpro,w3mpro,w4mpro,w1sigmpro,w2sigmpro,w3sigmpro,w4sigmpro,w1snr,w2snr,w3snr,w4snr,ph_qual,cc_flags,j_m_2mass,h_m_2mass,k_m_2mass FROM allwise_p3as_psd WHERE CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',${ra.toFixed(6)},${dec.toFixed(6)},0.0025))=1`;
   const url = `https://irsa.ipac.caltech.edu/TAP/sync?QUERY=${encodeURIComponent(adql)}&FORMAT=json`;
   const raw = await fetchJsonWithTimeout<{
     VOTABLE?: {
@@ -159,7 +159,7 @@ async function queryAllWise(ra: number, dec: number): Promise<ObservatoryCrossCh
   if (!table) {
     return { checked: false, matched: false, error: 'IRSA AllWISE TAP unavailable.' };
   }
-  const fields = (table.FIELD_ARRAY ?? []).map((f) => (f['<xmlattr>']?.name ?? '').toLowerCase());
+  const fields = (table.FIELD_ARRAY ?? []).map((f) => (f['<xmlattr>' ]?.name ?? '').toLowerCase());
   const rows = table.DATA?.TABLEDATA ?? [];
   if (rows.length === 0) return { checked: true, matched: false };
 
@@ -180,8 +180,43 @@ async function queryAllWise(ra: number, dec: number): Promise<ObservatoryCrossCh
   const w2 = numOrNull(o.w2mpro);
   const w3 = numOrNull(o.w3mpro);
   const w4 = numOrNull(o.w4mpro);
-  const w1MinusW2 = w1 !== null && w2 !== null ? Number((w1 - w2).toFixed(3)) : null;
-  const w1MinusW4 = w1 !== null && w4 !== null ? Number((w1 - w4).toFixed(3)) : null;
+  const w1Sig = numOrNull(o.w1sigmpro);
+  const w2Sig = numOrNull(o.w2sigmpro);
+  const w3Sig = numOrNull(o.w3sigmpro);
+  const w4Sig = numOrNull(o.w4sigmpro);
+  const w1Snr = numOrNull(o.w1snr);
+  const w2Snr = numOrNull(o.w2snr);
+  const w3Snr = numOrNull(o.w3snr);
+  const w4Snr = numOrNull(o.w4snr);
+  const phQual = strOrNull(o.ph_qual);
+  const ccFlags = strOrNull(o.cc_flags);
+
+  // In AllWISE, undetected bands (ph_qual = 'U', sigmpro = null, or SNR < 3) still carry a 95% confidence
+  // magnitude UPPER LIMIT in w3mpro/w4mpro. Treating an upper limit as a detection creates huge fake W1-W4 dust excesses!
+  const isBandReliable = (
+    mag: number | null,
+    sig: number | null,
+    snr: number | null,
+    bandIdx: number
+  ): boolean => {
+    if (mag === null || sig === null || sig <= 0) return false;
+    if (snr !== null && snr < 3.0) return false;
+    const pq = phQual && phQual.length > bandIdx ? phQual[bandIdx].toUpperCase() : null;
+    if (pq && pq !== 'A' && pq !== 'B') return false;
+    const cc = ccFlags && ccFlags.length > bandIdx ? ccFlags[bandIdx] : null;
+    if (cc && cc !== '0') return false;
+    return true;
+  };
+
+  const w1Reliable = isBandReliable(w1, w1Sig, w1Snr, 0);
+  const w2Reliable = isBandReliable(w2, w2Sig, w2Snr, 1);
+  const w3Reliable = isBandReliable(w3, w3Sig, w3Snr, 2);
+  const w4Reliable = isBandReliable(w4, w4Sig, w4Snr, 3);
+  const w4UpperLimit = w4 !== null && !w4Reliable;
+
+  const w1MinusW2 = w1Reliable && w2Reliable && w1 !== null && w2 !== null ? Number((w1 - w2).toFixed(3)) : null;
+  const w1MinusW3 = w1Reliable && w3Reliable && w1 !== null && w3 !== null ? Number((w1 - w3).toFixed(3)) : null;
+  const w1MinusW4 = w1Reliable && w4Reliable && w1 !== null && w4 !== null ? Number((w1 - w4).toFixed(3)) : null;
 
   return {
     checked: true,
@@ -192,7 +227,17 @@ async function queryAllWise(ra: number, dec: number): Promise<ObservatoryCrossCh
     w2,
     w3,
     w4,
+    w1Snr,
+    w2Snr,
+    w3Snr,
+    w4Snr,
+    phQual,
+    ccFlags,
+    w3Reliable,
+    w4Reliable,
+    w4UpperLimit,
     w1MinusW2,
+    w1MinusW3,
     w1MinusW4,
   };
 }
@@ -414,17 +459,35 @@ export async function runObservatoryCrossCheck(params: {
   }
 
   if (allWise.matched) {
-    if (allWise.w1MinusW4 != null && allWise.w1MinusW4 > 0.6) {
+    const isBdHost = gaiaPrimaryClass === 'brown_dwarf';
+    if (allWise.w4Reliable && allWise.w1MinusW4 != null && allWise.w1MinusW4 > 0.8) {
+      if (isBdHost && allWise.w1MinusW4 < 2.2) {
+        findings.push(
+          `AllWISE moderate mid-IR color (W1−W4 = ${allWise.w1MinusW4.toFixed(2)} mag, W4 SNR ${allWise.w4Snr?.toFixed(1) ?? '—'}) — plausible thermal IR contribution from the orbiting brown dwarf companion rather than an independent dust belt.`
+        );
+      } else {
+        findings.push(
+          `Vetted AllWISE mid-IR excess detected (W1−W4 = ${allWise.w1MinusW4.toFixed(2)} mag, W4 SNR ${allWise.w4Snr?.toFixed(1) ?? '—'}, qual ${allWise.phQual ?? '—'}) — supports warm circumstellar dust/debris emission.`
+        );
+      }
+    } else if (allWise.w3Reliable && allWise.w1MinusW3 != null && allWise.w1MinusW3 > 0.5) {
       findings.push(
-        `AllWISE mid-IR excess detected (W1−W4 = ${allWise.w1MinusW4.toFixed(2)} mag) — supports warm circumstellar dust/debris disk hypothesis.`
+        isBdHost
+          ? `AllWISE W1−W3 = ${allWise.w1MinusW3.toFixed(2)} mag (W3 SNR ${allWise.w3Snr?.toFixed(1) ?? '—'}) — mild warm IR glow consistent with a cool brown dwarf companion.`
+          : `AllWISE W1−W3 = ${allWise.w1MinusW3.toFixed(2)} mag (W3 SNR ${allWise.w3Snr?.toFixed(1) ?? '—'}) shows warm 12 μm excess (possible warm dust or cool companion).`
       );
     } else if (allWise.w1MinusW2 != null && allWise.w1MinusW2 > 0.25) {
       findings.push(
-        `AllWISE W1−W2 = ${allWise.w1MinusW2.toFixed(2)} mag shows mild warm IR excess (check for hot dust, cool companion, or YSO disk).`
+        isBdHost
+          ? `AllWISE W1−W2 = ${allWise.w1MinusW2.toFixed(2)} mag — mild near-IR excess consistent with thermal emission from the brown dwarf companion.`
+          : `AllWISE W1−W2 = ${allWise.w1MinusW2.toFixed(2)} mag shows mild warm IR excess (check for hot dust, cool companion, or YSO disk).`
       );
     } else if (allWise.w1MinusW2 != null) {
+      const upperNote = allWise.w4UpperLimit
+        ? ` (W4 is a non-detection upper limit, qual ${allWise.phQual ?? 'U'} — rejected as dust excess)`
+        : '';
       findings.push(
-        `AllWISE mid-IR colors are photospheric (W1−W2 = ${allWise.w1MinusW2.toFixed(2)}${allWise.w1MinusW4 != null ? `, W1−W4 = ${allWise.w1MinusW4.toFixed(2)}` : ''} mag) — no strong warm dust excess.`
+        `AllWISE mid-IR colors are photospheric (W1−W2 = ${allWise.w1MinusW2.toFixed(2)}${allWise.w1MinusW4 != null ? `, W1−W4 = ${allWise.w1MinusW4.toFixed(2)}` : ''} mag)${upperNote} — no circumstellar dust excess.`
       );
     }
   }

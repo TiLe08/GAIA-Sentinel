@@ -557,6 +557,7 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     hasXpSampled: toBool(row.has_xp_sampled),
     hasRvs: toBool(row.has_rvs),
     nssOrbit,
+    nssOrbits: nssOrbit ? [nssOrbit] : undefined,
     gaiaTransitHint,
     coMovingCompanions: [],
     dr4ExoplanetProba,
@@ -576,6 +577,42 @@ function mapTapRowToBaseStar(row: Record<string, unknown>, release: GaiaRelease)
     fetchedAt: new Date().toISOString(),
     dataSource: 'esa_live',
   };
+}
+
+function appendUniqueNssOrbit(list: NssOrbitData[], orbit: NssOrbitData | null): void {
+  if (!orbit || !orbit.periodDays || orbit.periodDays <= 0) return;
+  const dup = list.some(
+    (existing) =>
+      existing.periodDays !== null &&
+      Math.abs(existing.periodDays - orbit.periodDays!) / Math.max(0.1, existing.periodDays) < 0.025 &&
+      existing.nssSolutionType === orbit.nssSolutionType
+  );
+  if (!dup) list.push(orbit);
+}
+
+function mergeTapRowsToBaseStars(rows: Array<Record<string, unknown>>, release: GaiaRelease): GaiaStarRecord[] {
+  const byId = new Map<string, GaiaStarRecord>();
+  for (const row of rows) {
+    const star = mapTapRowToBaseStar(row, release);
+    const existing = byId.get(star.sourceId);
+    if (!existing) {
+      byId.set(star.sourceId, star);
+      continue;
+    }
+    const mergedOrbits: NssOrbitData[] = [...(existing.nssOrbits ?? (existing.nssOrbit ? [existing.nssOrbit] : []))];
+    appendUniqueNssOrbit(mergedOrbits, star.nssOrbit);
+    mergedOrbits.sort((a, b) => (b.significance ?? 0) - (a.significance ?? 0));
+
+    const preferNew =
+      (star.dr4ExoplanetProba ?? 0) > (existing.dr4ExoplanetProba ?? 0) ||
+      (star.nssOrbit && !existing.nssOrbit);
+    const chosen = preferNew ? { ...existing, ...star } : { ...existing };
+    chosen.nssOrbits = mergedOrbits.length > 0 ? mergedOrbits : undefined;
+    chosen.nssOrbit = mergedOrbits[0] ?? chosen.nssOrbit;
+    if (!chosen.gaiaTransitHint && star.gaiaTransitHint) chosen.gaiaTransitHint = star.gaiaTransitHint;
+    byId.set(star.sourceId, chosen);
+  }
+  return Array.from(byId.values());
 }
 
 // Splits one CSV line, respecting double-quoted fields (Gaia's array columns such as
@@ -1611,7 +1648,7 @@ export async function fetchGaiaBatchMetadata(
 
   try {
     const rows = await runGaiaTapQuery(adql);
-    return rows.map((row) => mapTapRowToBaseStar(row, release));
+    return mergeTapRowsToBaseStars(rows, release);
   } catch (esaErr) {
     if (canUseIrsa) {
       console.warn(
@@ -1703,6 +1740,26 @@ async function hydrateDr4StarsViaAri(chunk: string[]): Promise<GaiaStarRecord[]>
     return map;
   };
 
+  const nssListById = new Map<string, NssOrbitData[]>();
+  for (const r of nssRows) {
+    const id = String(r.source_id ?? '');
+    const p = toNum(r.nss_period);
+    if (!id || p === null || p <= 0) continue;
+    const list = nssListById.get(id) ?? [];
+    appendUniqueNssOrbit(list, {
+      nssSolutionType: String(r.nss_solution_type ?? 'Orbital'),
+      periodDays: p,
+      periodError: toNum(r.nss_period_error),
+      eccentricity: toNum(r.nss_eccentricity),
+      semiAmplitudeKmS: toNum(r.nss_semi_amplitude_primary),
+      aThieleInnes: toNum(r.a_thiele_innes),
+      bThieleInnes: toNum(r.b_thiele_innes),
+      fThieleInnes: toNum(r.f_thiele_innes),
+      gThieleInnes: toNum(r.g_thiele_innes),
+      significance: toNum(r.nss_significance),
+    });
+    nssListById.set(id, list);
+  }
   const nssById = indexBest(nssRows, 'nss_significance');
   const transitById = indexBest(transitRows, 'num_in_transit');
   const massById = indexBest(massRows, 'dr4_exoplanet_proba');
@@ -1719,7 +1776,14 @@ async function hydrateDr4StarsViaAri(chunk: string[]): Promise<GaiaStarRecord[]>
       ...(multById.get(id) ?? {}),
       ...(compactById.get(id) ?? {}),
     };
-    return mapTapRowToBaseStar(merged, 'gaiadr4');
+    const star = mapTapRowToBaseStar(merged, 'gaiadr4');
+    const allOrbits = nssListById.get(id);
+    if (allOrbits && allOrbits.length > 0) {
+      allOrbits.sort((a, b) => (b.significance ?? 0) - (a.significance ?? 0));
+      star.nssOrbits = allOrbits;
+      star.nssOrbit = allOrbits[0];
+    }
+    return star;
   });
 }
 
@@ -1817,20 +1881,7 @@ export async function fetchStarsBySourceIds(
     `;
     try {
       const rows = await runGaiaTapQuery(adql);
-      // Deduplicate by source_id in case a star has multiple NSS rows (keep richest row)
-      const byId = new Map<string, GaiaStarRecord>();
-      for (const row of rows) {
-        const star = mapTapRowToBaseStar(row, release);
-        const existing = byId.get(star.sourceId);
-        if (
-          !existing ||
-          (star.dr4ExoplanetProba ?? 0) > (existing.dr4ExoplanetProba ?? 0) ||
-          (star.nssOrbit && !existing.nssOrbit)
-        ) {
-          byId.set(star.sourceId, star);
-        }
-      }
-      allStars.push(...byId.values());
+      allStars.push(...mergeTapRowsToBaseStars(rows, release));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       lastTapError = msg;

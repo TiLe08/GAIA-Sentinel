@@ -465,19 +465,32 @@ function hashSourceId32(sourceId: string): number {
 function computeStandardization(samples: MlTrainingSampleRecord[], inputDim: number) {
   const mean = new Array<number>(inputDim).fill(0);
   const std = new Array<number>(inputDim).fill(0);
-  const n = Math.max(1, samples.length);
+  const counts = new Array<number>(inputDim).fill(0);
   for (const s of samples) {
-    for (let i = 0; i < inputDim; i++) mean[i] += s.features[i] ?? 0;
-  }
-  for (let i = 0; i < inputDim; i++) mean[i] /= n;
-  for (const s of samples) {
-    for (let i = 0; i < inputDim; i++) {
-      const d = (s.features[i] ?? 0) - mean[i];
-      std[i] += d * d;
+    const limit = Math.min(inputDim, s.features.length);
+    for (let i = 0; i < limit; i++) {
+      const v = s.features[i];
+      if (Number.isFinite(v)) {
+        mean[i] += v;
+        counts[i]++;
+      }
     }
   }
   for (let i = 0; i < inputDim; i++) {
-    std[i] = Math.sqrt(std[i] / n);
+    mean[i] = counts[i] >= 5 ? mean[i] / counts[i] : 0;
+  }
+  for (const s of samples) {
+    const limit = Math.min(inputDim, s.features.length);
+    for (let i = 0; i < limit; i++) {
+      const v = s.features[i];
+      if (Number.isFinite(v)) {
+        const d = v - mean[i];
+        std[i] += d * d;
+      }
+    }
+  }
+  for (let i = 0; i < inputDim; i++) {
+    std[i] = counts[i] >= 5 ? Math.sqrt(std[i] / counts[i]) : 1;
     if (std[i] < 1e-5) std[i] = 1;
   }
   return { mean, std };
@@ -495,8 +508,12 @@ function packFlatDataset(
     const feat = samples[s].features;
     const base = s * inputDim;
     for (let i = 0; i < inputDim; i++) {
-      const z = ((feat[i] ?? 0) - mean[i]) / (std[i] > 1e-6 ? std[i] : 1);
-      X[base + i] = Math.max(-6, Math.min(6, z));
+      if (i >= feat.length || !Number.isFinite(feat[i])) {
+        X[base + i] = 0;
+      } else {
+        const z = (feat[i] - mean[i]) / (std[i] > 1e-6 ? std[i] : 1);
+        X[base + i] = Math.max(-6, Math.min(6, z));
+      }
     }
     Y[s] = samples[s].label === 'planet_or_exotic' ? 1 : 0;
   }
@@ -851,7 +868,8 @@ class WebGpuTrainingController {
       const parentWeights =
         req.continueFromActiveModel &&
         datasetRes.activeWeights?.version === 2 &&
-        datasetRes.activeWeights.inputDim === inputDim
+        datasetRes.activeWeights.inputDim > 0 &&
+        datasetRes.activeWeights.inputDim <= inputDim
           ? datasetRes.activeWeights
           : null;
       const generation = parentWeights ? (parentWeights.generation ?? 1) + 1 : 1;

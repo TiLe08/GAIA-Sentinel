@@ -292,8 +292,9 @@ export const MlTrainerView: React.FC<MlTrainerViewProps> = ({ onModelsUpdated })
             const s = res.progress.lastSummary;
             const b = s.breakdown;
             const stoppedNote = s.stoppedEarly ? ' (stopped early — saved all harvested stars)' : '';
+            const multiNote = b.multiPlanetHosts ? ` incl. ${b.multiPlanetHosts} multi-planet` : '';
             setNotice(
-              `Harvested ${s.addedCount.toLocaleString()} live Gaia ${harvestRelease === 'gaiadr4' ? 'DR4' : 'DR3'} + NASA stars${stoppedNote} (${b.confirmedPlanets} planets · ${b.compactBinaries} BH · ${b.eclipsingBinaries} EB · ${b.variableDecoys} variables · ${b.ordinaryBinaries} SB1 · ${b.quietControls} quiet). Pool now holds ${res.poolSummary.total.toLocaleString()} stars.`
+              `Harvested ${s.addedCount.toLocaleString()} live Gaia ${harvestRelease === 'gaiadr4' ? 'DR4' : 'DR3'} + NASA stars${stoppedNote} (${b.confirmedPlanets} planets${multiNote} · ${b.compactBinaries} BH · ${b.eclipsingBinaries} EB · ${b.variableDecoys} variables · ${b.ordinaryBinaries} SB1 · ${b.quietControls} quiet). Pool now holds ${res.poolSummary.total.toLocaleString()} stars.`
             );
           }
           void loadStatus();
