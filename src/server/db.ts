@@ -463,6 +463,18 @@ export function saveScanJobState(job: ScanJobRecord): void {
   );
 }
 
+export function deleteScanJob(id: string): boolean {
+  // Foreign key ON DELETE CASCADE removes associated scan_checkpoints automatically,
+  // while candidates remain preserved in Curated Discoveries.
+  const res = db.prepare(`DELETE FROM scan_jobs WHERE id = ?`).run(id);
+  return Number(res.changes ?? 0) > 0;
+}
+
+export function deleteInactiveScanJobs(): number {
+  const res = db.prepare(`DELETE FROM scan_jobs WHERE status != 'running'`).run();
+  return Number(res.changes ?? 0);
+}
+
 export function recordBatchCheckpoint(params: {
   jobId: string;
   batchIndex: number;

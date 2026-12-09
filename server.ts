@@ -274,6 +274,20 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/scans/inactive', (_req, res) => {
+    const deletedCount = scanOrchestrator.deleteInactiveJobs();
+    res.json({ deletedCount });
+  });
+
+  app.delete('/api/scans/:id', (req, res) => {
+    const deleted = scanOrchestrator.deleteJob(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Scan job not found' });
+      return;
+    }
+    res.json({ deleted: true, id: req.params.id });
+  });
+
   app.get('/api/scans/:id/stream', (req, res) => {
     const jobId = req.params.id;
     res.setHeader('Content-Type', 'text/event-stream');

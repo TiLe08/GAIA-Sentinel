@@ -13,6 +13,7 @@ interface ScannerViewProps {
   liveEvents: ScanStreamEvent[];
   onSelectJob: (jobId: string) => void;
   onJobCreatedAndStarted: (job: ScanJobRecord) => void;
+  onJobDeleted: (deletedJobId?: string) => void;
   onRefresh: () => void;
   onNavigateDiscoveries: () => void;
   onNavigateBenchmark: () => void;
@@ -85,6 +86,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   liveEvents,
   onSelectJob,
   onJobCreatedAndStarted,
+  onJobDeleted,
   onRefresh,
   onNavigateDiscoveries,
   onNavigateBenchmark,
@@ -97,6 +99,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const [pruning, setPruning] = useState(false);
   const [pruneNotice, setPruneNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+  const [confirmClearInactive, setConfirmClearInactive] = useState(false);
+  const [clearingInactive, setClearingInactive] = useState(false);
   const [cohortCursor, setCohortCursor] = useState<{
     lastSourceId: string;
     totalJobs: number;
@@ -211,6 +217,56 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Reset failed');
     }
   };
+
+  useEffect(() => {
+    if (!confirmDeleteJobId) return;
+    const t = window.setTimeout(() => setConfirmDeleteJobId(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmDeleteJobId]);
+
+  useEffect(() => {
+    if (!confirmClearInactive) return;
+    const t = window.setTimeout(() => setConfirmClearInactive(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmClearInactive]);
+
+  const handleDeleteJob = async (job: ScanJobRecord) => {
+    if (confirmDeleteJobId !== job.id) {
+      setConfirmDeleteJobId(job.id);
+      return;
+    }
+    setErrorMsg(null);
+    setDeletingJobId(job.id);
+    try {
+      await api.deleteScan(job.id);
+      setConfirmDeleteJobId(null);
+      onJobDeleted(job.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete scan job');
+    } finally {
+      setDeletingJobId(null);
+    }
+  };
+
+  const handleClearInactiveJobs = async () => {
+    if (!confirmClearInactive) {
+      setConfirmClearInactive(true);
+      return;
+    }
+    setErrorMsg(null);
+    setClearingInactive(true);
+    try {
+      await api.deleteInactiveScans();
+      setConfirmClearInactive(false);
+      onJobDeleted();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to clear inactive scan jobs');
+    } finally {
+      setClearingInactive(false);
+    }
+  };
+
+  const inactiveJobCount = jobs.filter((j) => j.status !== 'running').length;
 
   const progressPct =
     activeJob && activeJob.config.maxStars > 0
@@ -920,6 +976,30 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>Reset Cursor</span>
                   </button>
+                  <SettingTip
+                    title="Delete Scan Job & Checkpoints"
+                    tip="Stops (if running) and deletes this scan job and its SQLite checkpoint history. All discovered candidates remain safely preserved in Discoveries."
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteJob(activeJob)}
+                      disabled={deletingJobId === activeJob.id}
+                      className={`inline-flex items-center gap-1.5 border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                        confirmDeleteJobId === activeJob.id
+                          ? 'border-rose-500 bg-rose-600 font-semibold text-white'
+                          : 'border-[#1C2633] bg-[#111822] text-slate-300 hover:border-rose-500/60 hover:text-rose-300'
+                      }`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>
+                        {deletingJobId === activeJob.id
+                          ? 'Deleting...'
+                          : confirmDeleteJobId === activeJob.id
+                            ? 'Confirm Delete?'
+                            : 'Delete'}
+                      </span>
+                    </button>
+                  </SettingTip>
                 </div>
               </div>
 
@@ -1009,34 +1089,96 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         {/* Bottom Split: Saved Checkpointed Jobs + Recent SQLite Checkpoints */}
         <section className="grid grid-cols-1 gap-6 xl:grid-cols-2">
           <div className="border border-[#1C2633] bg-[#0B1016] p-4">
-            <div className="mb-3 flex items-center justify-between border-b border-[#1C2633] pb-2">
-              <h3 className="font-display text-sm font-semibold text-slate-100">
-                Checkpointed Scan Jobs
-              </h3>
-              <span className="font-mono text-xs text-slate-500">{jobs.length} saved</span>
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-[#1C2633] pb-2">
+              <div className="flex items-center gap-2">
+                <h3 className="font-display text-sm font-semibold text-slate-100">
+                  Checkpointed Scan Jobs
+                </h3>
+                <span className="font-mono text-xs text-slate-500">{jobs.length} saved</span>
+              </div>
+              {inactiveJobCount > 0 && (
+                <SettingTip
+                  title="Clear Inactive Checkpointed Jobs"
+                  tip="Deletes all completed, paused, idle, or errored scan jobs and their checkpoint rows while preserving all discovered targets in Discoveries."
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleClearInactiveJobs()}
+                    disabled={clearingInactive}
+                    className={`inline-flex items-center gap-1 border px-2 py-0.5 font-mono text-[10px] transition-colors disabled:opacity-50 ${
+                      confirmClearInactive
+                        ? 'border-rose-500 bg-rose-600 font-semibold text-white'
+                        : 'border-[#1C2633] bg-[#111822] text-slate-400 hover:border-rose-500/60 hover:text-rose-300'
+                    }`}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>
+                      {clearingInactive
+                        ? 'Clearing...'
+                        : confirmClearInactive
+                          ? `Confirm Clear (${inactiveJobCount})?`
+                          : `Clear Inactive (${inactiveJobCount})`}
+                    </span>
+                  </button>
+                </SettingTip>
+              )}
             </div>
             {jobs.length === 0 ? (
               <p className="py-4 text-xs text-slate-500">No batch scan jobs recorded yet.</p>
             ) : (
               <div className="max-h-56 divide-y divide-[#161E29] overflow-y-auto">
-                {jobs.map((job) => (
-                  <button
-                    key={job.id}
-                    onClick={() => onSelectJob(job.id)}
-                    className={`flex w-full items-center justify-between px-2.5 py-2.5 text-left transition-colors ${
-                      activeJob?.id === job.id ? 'bg-[#111822]' : 'hover:bg-[#0F151E]'
-                    }`}
-                  >
-                    <div className="min-w-0 pr-3">
-                      <p className="truncate text-xs font-medium text-slate-100">{job.config.name}</p>
-                      <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
-                        {job.processedCount}/{job.config.maxStars} stars · {job.anomaliesFound} anomalies ·{' '}
-                        {job.status}
-                      </p>
+                {jobs.map((job) => {
+                  const isConfirming = confirmDeleteJobId === job.id;
+                  const isDeleting = deletingJobId === job.id;
+                  return (
+                    <div
+                      key={job.id}
+                      className={`flex w-full items-center justify-between gap-2 px-2.5 py-2 transition-colors ${
+                        activeJob?.id === job.id ? 'bg-[#111822]' : 'hover:bg-[#0F151E]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectJob(job.id)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <p className="truncate text-xs font-medium text-slate-100">{job.config.name}</p>
+                        <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
+                          {job.processedCount}/{job.config.maxStars} stars · {job.anomaliesFound} anomalies ·{' '}
+                          {job.status}
+                        </p>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectJob(job.id)}
+                          className="font-mono text-[11px] text-emerald-400 hover:text-emerald-300"
+                        >
+                          {activeJob?.id === job.id ? 'Active' : 'Select'}
+                        </button>
+                        <SettingTip
+                          title="Delete Checkpointed Job"
+                          tip="Removes this scan job and its checkpoint history from SQLite. Any discovered targets remain in Curated Discoveries."
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteJob(job)}
+                            disabled={isDeleting}
+                            aria-label={`Delete scan job ${job.config.name}`}
+                            className={`inline-flex items-center gap-1 border px-1.5 py-1 font-mono text-[10px] transition-colors disabled:opacity-50 ${
+                              isConfirming
+                                ? 'border-rose-500 bg-rose-600 font-semibold text-white'
+                                : 'border-[#1C2633] bg-[#05070A] text-slate-400 hover:border-rose-500/60 hover:text-rose-300'
+                            }`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            {isConfirming && <span>{isDeleting ? '...' : 'Confirm?'}</span>}
+                          </button>
+                        </SettingTip>
+                      </div>
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] text-emerald-400">Select</span>
-                  </button>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

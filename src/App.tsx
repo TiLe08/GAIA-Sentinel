@@ -99,7 +99,10 @@ export default function App() {
       const [statsRes, jobsRes] = await Promise.all([api.getStats(), api.listScans()]);
       setStats(statsRes);
       setJobs(jobsRes.jobs);
-      setActiveJobId((prev) => prev ?? jobsRes.jobs[0]?.id ?? null);
+      setActiveJobId((prev) => {
+        if (prev && jobsRes.jobs.some((j) => j.id === prev)) return prev;
+        return jobsRes.jobs[0]?.id ?? null;
+      });
     } catch {
       // Transient backend reload
     }
@@ -325,6 +328,14 @@ export default function App() {
             onJobCreatedAndStarted={(job) => {
               setActiveJobId(job.id);
               setActiveJob(job);
+              void refreshGlobalState();
+            }}
+            onJobDeleted={(deletedJobId) => {
+              if (!deletedJobId || deletedJobId === activeJobId) {
+                setActiveJob(null);
+                setCheckpoints([]);
+                setLiveEvents([]);
+              }
               void refreshGlobalState();
             }}
             onRefresh={() => {

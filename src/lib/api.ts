@@ -114,6 +114,16 @@ export const api = {
       method: 'POST',
     }),
 
+  deleteScan: (id: string) =>
+    requestJson<{ deleted: boolean; id: string }>(`/api/scans/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  deleteInactiveScans: () =>
+    requestJson<{ deletedCount: number }>('/api/scans/inactive', {
+      method: 'DELETE',
+    }),
+
   listCandidates: (params: Record<string, string | number | boolean | undefined>) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {

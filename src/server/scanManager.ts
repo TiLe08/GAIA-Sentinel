@@ -2,6 +2,8 @@ import { EventEmitter } from 'events';
 import {
   clearSeededMlTrainingSamples,
   createScanJob,
+  deleteInactiveScanJobs,
+  deleteScanJob,
   deleteSeededMlTrainingSample,
   getCandidateDetail,
   getScanJob,
@@ -151,6 +153,19 @@ class ScanOrchestrator extends EventEmitter {
     return job;
   }
 
+  public deleteJob(jobId: string): boolean {
+    const handle = this.activeLoops.get(jobId);
+    if (handle) {
+      handle.abortRequested = true;
+      this.activeLoops.delete(jobId);
+    }
+    return deleteScanJob(jobId);
+  }
+
+  public deleteInactiveJobs(): number {
+    return deleteInactiveScanJobs();
+  }
+
   private async processSingleStar(
     starBase: GaiaStarRecord,
     jobId: string,
@@ -293,6 +308,7 @@ class ScanOrchestrator extends EventEmitter {
             job.lastSourceId
           );
         } catch (err) {
+          if (handle.abortRequested || !getScanJob(jobId)) break;
           const msg = err instanceof Error ? err.message : 'ESA Gaia TAP query failed';
           job.status = 'error';
           job.lastError = msg;
@@ -315,6 +331,8 @@ class ScanOrchestrator extends EventEmitter {
           });
           break;
         }
+
+        if (handle.abortRequested || !getScanJob(jobId)) break;
 
         if (batchStars.length === 0) {
           job.status = 'completed';
@@ -403,6 +421,8 @@ class ScanOrchestrator extends EventEmitter {
           // Fast pacing when ESA DataLink is bypassed via CDN77 edge; polite delay when hitting live DataLink
           await new Promise((r) => setTimeout(r, isDataLinkCircuitOpen() ? 15 : 180));
         }
+
+        if (handle.abortRequested || !getScanJob(jobId)) break;
 
         job.batchIndex = batchNumber;
         saveScanJobState(job);
